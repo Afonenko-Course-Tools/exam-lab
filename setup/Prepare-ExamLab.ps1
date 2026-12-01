@@ -10,6 +10,8 @@ Prepare (Apply) и Verify требуют PowerShell 7.6 x64 и повышенн�
 Отчёт Check. Prepare сверяет действия, версии и пути перед изменениями.
 .PARAMETER ReplaceIdeaPath
 Явное согласие на удаление одной зарегистрированной машинной установки IDEA по её полному пути.
+.PARAMETER ResolveIdeaConflict
+Разрешает заменить единственную подтверждённую конфликтующую установку IDEA. Check показывает действие в плане.
 .PARAMETER UsePublishedInstallers
 Внутренний режим локального пилота. Требует защищённый CacheDirectory с готовой HTTPS-поставкой.
 .PARAMETER HumanOutput
@@ -30,6 +32,8 @@ param(
     [switch]$UsePublishedInstallers,
     [string]$ExpectedPlanPath,
     [string]$ReplaceIdeaPath,
+    [switch]$ResolveIdeaConflict,
+    [switch]$RequireEdge,
     [switch]$HumanOutput
 )
 $ErrorActionPreference = 'Stop'
@@ -62,6 +66,10 @@ $pins = @{
         Uri='https://github.com/windirstat/windirstat/releases/download/release/v2.9.3/WinDirStat-x64.msi';
         Hash='96c4c4beb63c7c5ad6b1a206f96560d7a9a2b6063f3cd175a82f392977a9af5d';
         PayloadBytes=2486272; InstalledBytes=16MB; ScratchBytes=8MB }
+    Edge = @{ File='MicrosoftEdgeEnterprise-158.0.4370.45-x64.msi'; Version='158.0.4370.45'; Publisher='O=Microsoft Corporation';
+        Uri='https://msedge.sf.dl.delivery.mp.microsoft.com/filestreamingservice/files/c2bf670e-30a9-46a9-b0e2-9ec403428385/MicrosoftEdgeEnterpriseX64.msi';
+        Hash='8bfccaf626627e37b72e3e57108530b1479fac5710f939e528866cc1095ca172';
+        PayloadBytes=294813696; InstalledBytes=768MB; ScratchBytes=512MB }
 }
 
 function Invoke-Native([string]$Executable, [string[]]$Arguments, [string]$WorkingDirectory) {
@@ -175,6 +183,10 @@ function Get-JdkDestination {
     Join-Path $env:ProgramFiles 'ExamLab-JDK-25'
 }
 
+function Get-EdgeDestination {
+    Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Microsoft\Edge\Application'
+}
+
 function ConvertTo-ToolRoot([string]$Path, [string]$Kind) {
     $fullPath = [IO.Path]::GetFullPath($Path.Trim().Trim('"'))
     if ($fullPath -ne [IO.Path]::GetPathRoot($fullPath)) { $fullPath = $fullPath.TrimEnd('\', '/') }
@@ -281,6 +293,10 @@ function Get-Tool([string]$Kind, [string]$ExplicitPath, [object[]]$Entries, [swi
                 foreach ($entry in $registered) { if ($entry.Location) { $paths.Add($entry.Location) } }
                 $paths.Add("$env:ProgramFiles\WinDirStat")
             }
+            Edge {
+                $paths.Add((Get-EdgeDestination))
+                $paths.Add((Join-Path $env:ProgramFiles 'Microsoft\Edge\Application'))
+            }
         }
     }
     $candidates = [Collections.Generic.List[object]]::new()
@@ -379,6 +395,20 @@ function Get-Tool([string]$Kind, [string]$ExplicitPath, [object[]]$Entries, [swi
                     $compatible = $version -and [version]$version -ge [version]$pins.WinDirStat.Version
                     $probe = "PE: ProductVersion=$($metadata.ProductVersion); FileVersion=$($metadata.FileVersion)"
                 }
+                Edge {
+                    $exe = Join-Path $path 'msedge.exe'
+                    if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { continue }
+                    if (-not (Test-TrustedExecutable $exe)) { throw 'Путь Edge не защищён от записи обычным пользователем.' }
+                    $metadata = (Get-Item -LiteralPath $exe).VersionInfo
+                    $version = [regex]::Match($metadata.ProductVersion, '\d+(?:\.\d+){3}').Value
+                    $probe = "PE: ProductVersion=$($metadata.ProductVersion)"
+                    $compatible = [bool]$version
+                    if ($compatible -and $VerifyVersion) {
+                        $signature = Get-AuthenticodeSignature -LiteralPath $exe
+                        $compatible = $signature.Status -eq 'Valid' -and
+                            $signature.SignerCertificate.Subject -match [regex]::Escape($pins.Edge.Publisher)
+                    }
+                }
             }
         } catch { $errorText = $_.Exception.Message }
         $candidates.Add([pscustomobject]@{ Path=$path; Version=$version; Compatible=[bool]$compatible; Probe=$probe; Error=$errorText })
@@ -402,14 +432,16 @@ function Get-Tool([string]$Kind, [string]$ExplicitPath, [object[]]$Entries, [swi
 
 function Get-Inventory([switch]$VerifyVersions) {
     $entries = @(Get-UninstallEntries)
-    [pscustomobject]@{ IDEA=(Get-Tool IDEA $IdeaPath $entries); JDK=(Get-Tool JDK $JdkPath $entries -VerifyVersion:$VerifyVersions);
+    $inventory = [ordered]@{ IDEA=(Get-Tool IDEA $IdeaPath $entries); JDK=(Get-Tool JDK $JdkPath $entries -VerifyVersion:$VerifyVersions);
         Git=(Get-Tool Git $GitPath $entries -VerifyVersion:$VerifyVersions); Gradle=(Get-Tool Gradle $GradlePath $entries);
         WinDirStat=(Get-Tool WinDirStat '' $entries) }
+    if ($RequireEdge) { $inventory.Edge=Get-Tool Edge '' $entries -VerifyVersion:$VerifyVersions }
+    [pscustomobject]$inventory
 }
 
-function Get-IdeaReplacement($Inventory) {
-    if ($ReplaceIdeaPath -notmatch '^[A-Za-z]:[\\/]') { throw 'Conflict: -ReplaceIdeaPath требует полный локальный путь.' }
-    $target = ConvertTo-ToolRoot $ReplaceIdeaPath IDEA
+function Get-IdeaReplacement($Inventory, [string]$Path) {
+    if ($Path -notmatch '^[A-Za-z]:[\\/]') { throw 'Conflict: замена IDEA требует полный локальный путь.' }
+    $target = ConvertTo-ToolRoot $Path IDEA
     $candidate = @($Inventory.IDEA.Candidates | Where-Object Path -ieq $target)
     if ($candidate.Count -and $candidate[0].Compatible -and $candidate[0].Version -eq $pins.IDEA.Version) { return }
     $launcher = Join-Path $target 'bin\idea64.exe'
@@ -427,6 +459,12 @@ function Get-IdeaReplacement($Inventory) {
         ($matches[0].Location -and (ConvertTo-ToolRoot $matches[0].Location IDEA) -ine $target) -or
         -not (Test-Path -LiteralPath $uninstaller -PathType Leaf) -or -not (Test-TrustedExecutable $uninstaller)) {
         throw "Conflict: для $target нужна единственная машинная запись со штатным защищённым bin\uninstall.exe."
+    }
+    if ($ResolveIdeaConflict -and -not $ReplaceIdeaPath) {
+        $signature = Get-AuthenticodeSignature -LiteralPath $uninstaller
+        if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'JetBrains') {
+            throw "Conflict: не подтверждена подпись JetBrains штатного деинсталлятора в $target."
+        }
     }
     $environment = Get-EnvironmentObservation
     $registeredPaths = @($environment.MachinePath -split ';') + @($environment.UserPath -split ';')
@@ -457,16 +495,22 @@ function Get-SoftwarePlan($Inventory) {
     if ($ReplaceIdeaPath) {
         try {
             if ($IdeaPath) { throw 'Conflict: -IdeaPath и -ReplaceIdeaPath задают несовместимые действия.' }
-            $replacement = Get-IdeaReplacement $Inventory
+            $replacement = Get-IdeaReplacement $Inventory $ReplaceIdeaPath
         } catch { $blockers.Add($_.Exception.Message) }
+    } elseif ($ResolveIdeaConflict -and -not ($IdeaPath -or $InstallAlongside) -and $Inventory.IDEA.State -eq 'Conflict') {
+        $conflicts = @($Inventory.IDEA.Candidates | Where-Object { -not $_.Compatible -and $_.Version })
+        if ($conflicts.Count -eq 1) {
+            try { $replacement = Get-IdeaReplacement $Inventory $conflicts[0].Path }
+            catch { $blockers.Add($_.Exception.Message) }
+        }
     }
     foreach ($name in $installOrder) {
         $pin = $pins[$name]
         $tool = $Inventory.$name
         $selected = $tool.Selected
         $remove = $null
-        $explicitIdeaReplacement = $name -eq 'IDEA' -and $ReplaceIdeaPath -and -not $blockers.Count
-        if ($explicitIdeaReplacement) {
+        $replaceIdea = $name -eq 'IDEA' -and ($ReplaceIdeaPath -or $replacement) -and -not $blockers.Count
+        if ($replaceIdea) {
             $remove = $replacement
             $selected = $tool.Candidates | Where-Object { $_.Compatible -and $_.Version -eq $pins.IDEA.Version -and
                 (-not $remove -or $_.Path -ine $remove.Path) } | Select-Object -First 1
@@ -483,14 +527,15 @@ function Get-SoftwarePlan($Inventory) {
                 $_.Name -match 'Temurin' -and ($_.Version -match '^25(?:\.|$)' -or $_.Name -match '\b25(?:\.|\s|$)')
             }).Count -gt 0
             $destination = $destinations[$name]
+            if ($name -eq 'Edge') { $destination = Get-EdgeDestination }
             $reason = $null
             if ($existingTemurin25) {
                 $reason = 'Непригодный Temurin 25 уже зарегистрирован. Второй MSI этой версии может изменить прежний JDK.'
             } elseif ($name -eq 'WinDirStat' -and $tool.State -eq 'Conflict') {
                 $reason = 'Обнаружена машинная установка WinDirStat, пригодность которой не подтверждена. Проверьте её перед установкой.'
-            } elseif ($tool.State -eq 'Conflict' -and -not ($alongside -or $explicitIdeaReplacement)) {
+            } elseif ($tool.State -eq 'Conflict' -and -not ($alongside -or $replaceIdea)) {
                 $reason = "Выберите подходящий каталог через -${name}Path. IDEA и Gradle можно установить рядом с -InstallAlongside."
-            } elseif (Test-Path -LiteralPath $destination) {
+            } elseif ($name -ne 'Edge' -and (Test-Path -LiteralPath $destination) -and (-not $remove -or $remove.Path -ine $destination)) {
                 $reason = "Занят каталог назначения $destination."
             }
             if ($reason) {
@@ -564,16 +609,43 @@ function Confirm-SoftwareDiskSpace($Space, [switch]$Apply) {
 
 function Remove-ReplacedIdea($Approved) {
     $inventory = Get-Inventory
-    $current = Get-IdeaReplacement $inventory
+    $current = Get-IdeaReplacement $inventory $Approved.Path
     if (-not $current -or ($current | ConvertTo-Json -Compress) -cne ($Approved | ConvertTo-Json -Compress)) {
         throw 'Conflict: экземпляр IDEA или штатный деинсталлятор изменился после проверки.'
     }
-    Write-Host "Удаление IDEA $($Approved.Version) по согласованному пути $($Approved.Path)."
+    Write-Warning "Удаляется конфликтующая IDEA $($Approved.Version) по пути $($Approved.Path) штатным деинсталлятором JetBrains."
     $process = Start-Process -FilePath $Approved.Uninstaller -ArgumentList '/S' -WorkingDirectory (Split-Path $Approved.Uninstaller -Parent) -Wait -PassThru
     $script:Changes.Add([pscustomobject]@{ Tool='IDEA'; Operation='Uninstall'; Path=$Approved.Path; Version=$Approved.Version; ExitCode=$process.ExitCode })
     if ($process.ExitCode -ne 0 -or (Test-Path -LiteralPath (Join-Path $Approved.Path 'bin\idea64.exe')) -or
         (Test-Path -LiteralPath $Approved.RegistryPath)) {
         throw "Деинсталляция IDEA в $($Approved.Path) не подтверждена, код $($process.ExitCode)."
+    }
+    if ((Test-Path -LiteralPath $Approved.Path -PathType Container) -and
+        (Test-TrustedExecutable $Approved.Path) -and -not @(Get-ChildItem -LiteralPath $Approved.Path -Force).Count) {
+        [IO.Directory]::Delete($Approved.Path)
+    }
+}
+
+function Get-PhysicalMemoryAssessment {
+    $minimum = 8GB
+    try {
+        $modules = @(Get-CimInstance -ClassName Win32_PhysicalMemory -Property Capacity -OperationTimeoutSec 8 -ErrorAction Stop)
+        if (-not $modules.Count -or @($modules | Where-Object { $_.Capacity -le 0 }).Count) {
+            throw 'Windows не вернула ёмкость всех установленных модулей.'
+        }
+        $installed = [uint64](($modules | Measure-Object -Property Capacity -Sum).Sum)
+        $status = if ($installed -ge $minimum) { 'Sufficient' } else { 'Insufficient' }
+        $detail = if ($status -eq 'Insufficient') {
+            'Установлено {0:0.##} ГиБ ОЗУ. Для подготовки ExamLab требуется минимум 8 ГиБ.' -f ($installed / 1GB)
+        } else { $null }
+    } catch {
+        $installed = $null
+        $status = 'Unknown'
+        $detail = 'Не удалось подтвердить минимум 8 ГиБ установленной ОЗУ. ' + $_.Exception.Message
+    }
+    [pscustomobject]@{
+        Status=$status; InstalledBytes=$installed; MinimumBytes=$minimum
+        Source='Win32_PhysicalMemory.Capacity'; Detail=$detail
     }
 }
 
@@ -629,7 +701,8 @@ public static class ExamLabNativePlatform {
         SoftwareEligible=($x64 -and $client -and $build -ge 17763);
         SharedPCPlatformEligible=($client -and $build -ge 14393 -and $editionEligible); SharedPCBridge=$bridge;
         SharedPCEditionRecognition=$(if ($editionEligible) { 'KnownSupportedFamily' } elseif ($edition -match '^Core') { 'HomeUnsupported' } else { 'UnknownEdition' });
-        PartOfDomain=$domain; FreeMemoryGiB=$memory; OptionalObservations=@($observations.ToArray());
+        PartOfDomain=$domain; PhysicalMemory=(Get-PhysicalMemoryAssessment);
+        FreeMemoryGiB=$memory; OptionalObservations=@($observations.ToArray());
         MatchesTestedOsBuild=($edition -eq 'EnterpriseEval' -and $build -eq 19045 -and [int]$registry.UBR -eq 2006);
         OsBuildMatchMeaning='Совпадает с ОС испытательного стенда; это не приёмка данного ПК и не проверка Guest/IDEA/USB/network.' }
 }
@@ -640,7 +713,7 @@ function Get-EarlyPreflight($Platform, [switch]$InspectOnly) {
     $specifications = @(
         @{ Name='NetSecurity'; Commands=@('Get-NetFirewallRule','Get-NetFirewallProfile','New-NetFirewallRule','Set-NetFirewallProfile') },
         @{ Name='ScheduledTasks'; Commands=@('Get-ScheduledTask','Register-ScheduledTask','Start-ScheduledTask') },
-        @{ Name='Microsoft.PowerShell.LocalAccounts'; Commands=@('Get-LocalUser','Get-LocalGroup','Get-LocalGroupMember') }
+        @{ Name='Microsoft.PowerShell.LocalAccounts'; Commands=@('Get-LocalUser','Get-LocalGroup') }
     )
     foreach ($specification in $specifications) {
         $folder = Join-Path $system ('WindowsPowerShell\v1.0\Modules\' + $specification.Name)
@@ -736,7 +809,7 @@ function Get-Installer([string]$Kind) {
 }
 
 function Install-Tool([string]$Kind, [string]$Installer, [string]$Destination) {
-    if (Test-Path -LiteralPath $Destination) { throw "Каталог назначения уже существует: $Destination; автоматическая перезапись запрещена" }
+    if ($Kind -ne 'Edge' -and (Test-Path -LiteralPath $Destination)) { throw "Каталог назначения уже существует: $Destination; автоматическая перезапись запрещена" }
     $arguments = @(); $exe = $Installer
     $logDirectory = $script:WorkingDirectory
     if ($UsePublishedInstallers -and $env:EXAMLAB_DIAGNOSTICS_DIR) {
@@ -776,6 +849,10 @@ function Install-Tool([string]$Kind, [string]$Installer, [string]$Destination) {
             $arguments = @('/i', "`"$Installer`"", '/qn','/norestart', 'ENABLE_SHORTCUT=0',
                 'DISABLE_CONTEXTMENU=1', 'ENABLE_ADD_TO_PATH=0', "INSTALLFOLDER=`"$Destination`"",
                 '/L*v', "`"$logDirectory\windirstat-install.log`"")
+        }
+        Edge {
+            $exe = "$env:SystemRoot\System32\msiexec.exe"
+            $arguments = @('/i', "`"$Installer`"", '/qn', '/norestart', '/L*v', "`"$logDirectory\edge-install.log`"")
         }
         Git { $arguments = @('/VERYSILENT','/NORESTART','/ALLUSERS','/SP-','/o:PathOption=BashOnly', '/COMPONENTS=',"/DIR=`"$Destination`"", "/LOG=`"$logDirectory\git-install.log`"") }
         IDEA {
@@ -855,6 +932,7 @@ $report = [ordered]@{ Timestamp=[DateTime]::UtcNow.ToString('o'); ScriptSHA256=(
         'Gradle с JDK 25: запуск и сборка исходного проекта в IDEA из Guest',
         'Moodle и PrairieLearn','Физические флешки','Локальное завершение и сохранность обычных занятий') }
 $installOrder = @('JDK','Git','IDEA','Gradle','WinDirStat')
+if ($RequireEdge) { $installOrder += 'Edge' }
 $exitCode = 0
 try {
     if (-not [Environment]::Is64BitProcess) { throw 'Conflict: запустите 64-битный PowerShell.' }
@@ -863,6 +941,9 @@ try {
     }
     if ($UsePublishedInstallers) { Write-Host 'Checking Windows prerequisites...' }
     $report.Platform = Get-Platform
+    if ($Action -ne 'Verify' -and $report.Platform.PhysicalMemory.Status -ne 'Sufficient') {
+        throw ('Conflict: ' + $report.Platform.PhysicalMemory.Detail)
+    }
     $report.Preflight = Get-EarlyPreflight $report.Platform -InspectOnly:$inspectOnly
     if (-not $report.Platform.SoftwareEligible) {
         throw 'Conflict: нужна клиентская Windows 10 1809+ x64.'
@@ -891,7 +972,7 @@ try {
             -not (Test-Path -LiteralPath $CacheDirectory -PathType Container) -or -not (Test-TrustedExecutable $CacheDirectory))) {
             throw 'Для локального пилота укажите защищённый каталог опубликованных установщиков.'
         }
-        foreach ($actionItem in @($report.Plan.Actions | Where-Object { $_.Operation -eq 'Keep' -and $_.Name -in @('JDK','Git') })) {
+        foreach ($actionItem in @($report.Plan.Actions | Where-Object { $_.Operation -eq 'Keep' -and $_.Name -in @('JDK','Git','Edge') })) {
             $observed = Get-Tool $actionItem.Name $actionItem.ExistingPath @() -VerifyVersion
             if ($observed.State -ne 'Compatible' -or $observed.Selected.Version -ne $actionItem.ExistingVersion) {
                 throw "Conflict: проба $($actionItem.Name) не подтвердила план. См. Before и After."
@@ -923,7 +1004,8 @@ try {
         if (-not $script:RebootRequired) {
             foreach ($package in $pending) {
                 $name = $package.Name
-                $installed = Get-Tool $name $package.Destination @() -VerifyVersion
+                $location = if ($name -eq 'Edge') { '' } else { $package.Destination }
+                $installed = Get-Tool $name $location @() -VerifyVersion
                 if ($installed.State -ne 'Compatible' -or $installed.Selected.Version -ne $pins[$name].Version) {
                     throw "Не подтверждена версия $name $($pins[$name].Version) в $($package.Destination)."
                 }

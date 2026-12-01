@@ -58,6 +58,8 @@
    launcher_dir=$(mktemp -d)
    python3 scripts/build-windows-release.py --output "$release_dir" \
      --launcher "$launcher_dir/Start-ExamLab.cmd" --tools-dir "$tools_dir" \
+     --check-launcher "$launcher_dir/Check-ExamLab.cmd" \
+     --check-script-base-url 'http://10.135.250.231/c-release' \
      --controller-ca "$controller_ca_der" --squid-ca "$squid_ca_der" \
      --moodle-activity-url 'https://moodle.exam-server-20261119.test:21643/mod/lti/view.php?id=2'
    ```
@@ -93,9 +95,25 @@
    `/install/` и прежнюю авторизацию панели преподавателя.
    Маршрут контроллера и порты учебных служб задаёт действующая конфигурация.
 
-5. Опубликуйте CMD через `vm/proxmox/publish-http-bootstrap.sh` для адресов
-   пилотных Windows-клиентов. Передайте SHA-256 и ссылку на HTTP-загрузку по
-   административному SSH с закреплённым ключом хоста. Для отправки отчётов
+5. Опубликуйте оба CMD со служебным сценарием из одного выпуска.
+   При первичной настройке после двух CMD укажите сети Windows-клиентов в
+   CIDR. При обновлении на настроенной VM достаточно двух файлов.
+
+   ```bash
+   bash vm/proxmox/publish-http-bootstrap.sh \
+     "$launcher_dir/Start-ExamLab.cmd" "$launcher_dir/Check-ExamLab.cmd"
+   ```
+
+   Пользовательские адреса — [установка](http://10.135.250.231/) и
+   [проверка](http://10.135.250.231/c). Передайте эти адреса и SHA-256 по
+   административному SSH с закреплённым ключом хоста. После проверки выдачи
+   обоих CMD и файлов текущего выпуска снимите прежние выпуски с публикации.
+
+   ```bash
+   sudo bash vm/proxmox/retire-windows-releases.sh "$(git rev-parse HEAD)"
+   ```
+
+   Для отправки отчётов
    создайте `/var/lib/exam-lab-controller/diagnostics` с владельцем
    `examcontroller` и режимом `0700`. Подключите HTTPS-фрагмент
    `exam-lab-diagnostics.nginx.conf.example` с точными CIDR пилота.

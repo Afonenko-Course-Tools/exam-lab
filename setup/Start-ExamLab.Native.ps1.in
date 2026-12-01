@@ -19,14 +19,16 @@ if (@CHECK_ONLY@) {
     $options = @()
 } else {
     $action = if ($env:EXAMLAB_ARG1) { $env:EXAMLAB_ARG1 } else { 'Apply' }
-    $options = @($env:EXAMLAB_ARG2, $env:EXAMLAB_ARG3 | Where-Object { $_ })
-    if ($action -notin 'Check', 'Prefetch', 'Apply', 'Verify' -or $env:EXAMLAB_ARG4 -or
-        @($options | Where-Object { $_ -notin '--offline', '--elevated' }).Count -or
+    $options = @($env:EXAMLAB_ARG2, $env:EXAMLAB_ARG3, $env:EXAMLAB_ARG4 | Where-Object { $_ })
+    if ($action -notin 'Check', 'Prefetch', 'Apply', 'Verify' -or $env:EXAMLAB_ARG5 -or
+        @($options | Where-Object { $_ -notin '--offline', '--elevated', '--clean' }).Count -or
+        ($options -contains '--clean' -and $action -notin 'Check', 'Apply') -or
         @($options | Select-Object -Unique).Count -ne $options.Count) {
-        throw 'Usage: Start-ExamLab.cmd [Check|Prefetch|Apply|Verify] [--offline]'
+        throw 'Usage: Start-ExamLab.cmd [Check|Prefetch|Apply|Verify] [--offline] [--clean]'
     }
 }
 $offline = $options -contains '--offline'
+$clean = $options -contains '--clean'
 if ($action -eq 'Check' -and [Console]::IsOutputRedirected) {
     try { [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false) }
     catch [IO.IOException] { }
@@ -34,15 +36,17 @@ if ($action -eq 'Check' -and [Console]::IsOutputRedirected) {
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $admin = [Security.Principal.WindowsPrincipal]::new($identity).IsInRole(
     [Security.Principal.WindowsBuiltInRole]::Administrator)
-if (-not $admin -and $action -ne 'Check') {
+if (-not $admin -and ($action -ne 'Check' -or $clean)) {
     if ($options -contains '--elevated') { throw 'Run the verified Start-ExamLab.cmd as an administrator.' }
     $arguments = "$action --elevated"
     if ($offline) { $arguments += ' --offline' }
+    if ($clean) { $arguments += ' --clean' }
     Start-Process -FilePath $env:EXAMLAB_LAUNCHER -ArgumentList $arguments -Verb RunAs
     exit 100
 }
 
 @BOOTSTRAP_PRIVATE_PATHS@
+@SIGN_IN_POLICY@
 
 $release = '@REVISION@'
 $baseUrl = '@PREFETCH_BASE_URL@'
@@ -70,6 +74,8 @@ $transcribing = $false
 $lock = $null
 $attemptLock = $null
 $result = 1
+$memoryBlocked = $false
+$inventoryReport = $null
 $sharedCacheRead = $false
 $transportStarted = $false
 $bootstrapTypesLoaded = $false
@@ -81,80 +87,7 @@ function Initialize-BootstrapTypes {
     try {
         $env:TEMP = $env:TMP = $work
         Add-Type -TypeDefinition @'
-using System;
-using System.ComponentModel;
-using System.Runtime.InteropServices;
-using System.Text;
-using System.Net;
-using System.Net.Security;
-using System.Security.Cryptography.X509Certificates;
-
-public sealed class ExamLabBootstrapVolume {
-    public string Id { get; private set; }
-    public string MountPath { get; private set; }
-    public long FreeBytes { get; private set; }
-
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    private static extern bool GetVolumePathName(string path, StringBuilder mountPath, uint size);
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    private static extern bool GetVolumeNameForVolumeMountPoint(string mountPath, StringBuilder name, uint size);
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    private static extern bool GetDiskFreeSpaceEx(string path, out ulong callerFree, out ulong total, out ulong totalFree);
-
-    public static ExamLabBootstrapVolume Read(string directory) {
-        var mountPath = new StringBuilder(32768);
-        var identity = new StringBuilder(64);
-        ulong available, total, free;
-        if (!GetVolumePathName(directory, mountPath, (uint)mountPath.Capacity) ||
-            !GetVolumeNameForVolumeMountPoint(mountPath.ToString(), identity, (uint)identity.Capacity) ||
-            !GetDiskFreeSpaceEx(directory, out available, out total, out free))
-            throw new Win32Exception(Marshal.GetLastWin32Error());
-        return new ExamLabBootstrapVolume {
-            Id = identity.ToString(), MountPath = mountPath.ToString(), FreeBytes = checked((long)available)
-        };
-    }
-}
-
-public sealed class ExamLabBootstrapTransport : IDisposable {
-    private readonly X509Certificate2 root;
-
-    public ExamLabBootstrapTransport(byte[] certificate) {
-        root = new X509Certificate2(certificate);
-    }
-
-    private bool ValidateServer(object sender, X509Certificate certificate, X509Chain supplied, SslPolicyErrors errors) {
-        if (certificate == null || (errors & ~SslPolicyErrors.RemoteCertificateChainErrors) != 0) return false;
-        using (var leaf = new X509Certificate2(certificate))
-        using (var chain = new X509Chain()) {
-            chain.ChainPolicy.ExtraStore.Add(root);
-            if (supplied != null)
-                foreach (X509ChainElement element in supplied.ChainElements)
-                    chain.ChainPolicy.ExtraStore.Add(element.Certificate);
-            chain.ChainPolicy.VerificationFlags = X509VerificationFlags.AllowUnknownCertificateAuthority;
-            chain.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
-            chain.ChainPolicy.ApplicationPolicy.Add(new System.Security.Cryptography.Oid("1.3.6.1.5.5.7.3.1"));
-            if (!chain.Build(leaf) || chain.ChainElements.Count < 2) return false;
-            foreach (var status in chain.ChainStatus)
-                if ((status.Status & ~X509ChainStatusFlags.UntrustedRoot) != 0) return false;
-            var anchor = chain.ChainElements[chain.ChainElements.Count - 1].Certificate;
-            return Convert.ToBase64String(anchor.RawData) == Convert.ToBase64String(root.RawData);
-        }
-    }
-
-    public HttpWebRequest Request(string url) {
-        var uri = new Uri(url);
-        if (uri.Scheme != Uri.UriSchemeHttps) throw new ArgumentException("HTTPS is required.");
-        var request = (HttpWebRequest)WebRequest.Create(uri);
-        request.AllowAutoRedirect = false;
-        request.Proxy = null;
-        request.ServerCertificateValidationCallback = ValidateServer;
-        request.Timeout = 30000;
-        request.ReadWriteTimeout = 120000;
-        return request;
-    }
-
-    public void Dispose() { root.Dispose(); }
-}
+@BOOTSTRAP_NATIVE_CS@
 '@
     } finally {
         $env:TEMP = $previousTemp
@@ -259,6 +192,22 @@ function Receive-Artifact($Artifact, [string]$Partial) {
     }
 }
 
+function Invoke-ArtifactCacheCommit([scriptblock]$Commit) {
+    $retryDelayMs = @(250, 500, 1000, 2000, 4000, 8000, 8000, 8000)
+    for ($attempt = 0; ; $attempt++) {
+        try {
+            & $Commit
+            return
+        } catch [IO.IOException] {
+            $cause = $_.Exception.GetBaseException()
+            # ERROR_SHARING_VIOLATION or ERROR_LOCK_VIOLATION.
+            if ($attempt -ge $retryDelayMs.Count -or $cause.HResult -notin 0x80070020, 0x80070021) { throw }
+            if ($attempt -eq 0) { Write-Host 'The verified package is temporarily locked while saving it to the cache. Retrying.' }
+            Start-Sleep -Milliseconds $retryDelayMs[$attempt]
+        }
+    }
+}
+
 function Save-Artifact($Artifact) {
     $target = Join-Path $cache $Artifact.Name
     if (Test-Path -LiteralPath $target) {
@@ -285,8 +234,10 @@ function Save-Artifact($Artifact) {
         [IO.File]::Delete($partial)
         throw "Package size or SHA-256 does not match: $($Artifact.Name)."
     }
-    if ([IO.File]::Exists($target)) { [IO.File]::Replace($partial, $target, [NullString]::Value) }
-    else { [IO.File]::Move($partial, $target) }
+    Invoke-ArtifactCacheCommit {
+        if ([IO.File]::Exists($target)) { [IO.File]::Replace($partial, $target, [NullString]::Value) }
+        else { [IO.File]::Move($partial, $target) }
+    }
 }
 
 function Complete-DiagnosticArchive([string]$Directory) {
@@ -413,13 +364,15 @@ function Invoke-EarlyCheck {
     $checkScript = Join-Path $work 'Prepare-ExamLab.ps1'
     [IO.File]::WriteAllBytes($checkScript, (Read-EmbeddedPowerShell 'EXAMLAB_EARLY_CHECK'))
     $checkReport = Join-Path $report 'early-check.json'
+    $checkArguments = @()
+    if (@EDGE_REQUIRED@) { $checkArguments += '-RequireEdge' }
     $previousTemp = $env:TEMP
     $previousTmp = $env:TMP
     try {
         $env:TEMP = $env:TMP = $work
         $ErrorActionPreference = 'Continue'
         & (Join-Path $PSHOME 'powershell.exe') -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass `
-            -File $checkScript -Action Check -HumanOutput -ReportPath $checkReport 2>&1 |
+            -File $checkScript -Action Check -ResolveIdeaConflict -HumanOutput -ReportPath $checkReport @checkArguments 2>&1 |
             ForEach-Object { [string]$_ } | Tee-Object -FilePath (Join-Path $report 'early-check.log') | Out-Host
         $script:checkExit = $LASTEXITCODE
     } finally {
@@ -607,28 +560,48 @@ function Test-ReleaseSpace($ReleasePlan, [bool]$RuntimeReady, [string]$Phase) {
     return (-not @($rows | Where-Object Status -eq 'InsufficientSpace').Count)
 }
 
-function Remove-CachedReleaseInstallers {
-    $records = foreach ($artifact in $tools | Where-Object { $_.Name -match '\.exe$' }) {
-        $path = Join-Path $cache $artifact.Name
-        $state = 'Absent'
-        $reason = $null
-        try {
-            if (Test-Path -LiteralPath $path) {
-                Assert-ExamLabProtectedPath $path
-                if (-not (Test-Artifact $path $artifact)) { throw 'The file does not match the pinned release installer.' }
-                [IO.File]::Delete($path)
-                $state = 'Removed'
-                Write-Host "Removed cached installer $($artifact.Name)."
+function Remove-CachedReleaseInstallers([switch]$Abandoned, [switch]$IncludePartials, [switch]$KeepCachePackages,
+    [string]$ReportName = 'installer-cleanup.json') {
+    $directories = @($cache)
+    if ($Abandoned) {
+        $directories += @(Get-ChildItem -LiteralPath $programFiles -Directory -Force |
+            Where-Object Name -Match '\AExamLab-?Setup-[0-9a-f]{32}\z' | ForEach-Object FullName)
+    }
+    $records = foreach ($directory in $directories) {
+        foreach ($artifact in $tools | Where-Object { $_.Name -match '\.exe$' }) {
+            $paths = @()
+            if ($directory -ne $cache -or -not $KeepCachePackages) { $paths += Join-Path $directory $artifact.Name }
+            if ($IncludePartials -and $directory -eq $cache) {
+                $paths += Join-Path $directory "$($artifact.Name).$($artifact.SHA256).partial"
             }
-        } catch {
-            $state = 'Retained'
-            $reason = $_.Exception.Message
-            Write-Warning "Cached installer cleanup left $($artifact.Name): $reason"
+            foreach ($path in $paths) {
+                $state = 'Absent'
+                $reason = $null
+                $bytes = 0L
+                try {
+                    if (Test-Path -LiteralPath $path) {
+                        Assert-ExamLabProtectedPath $directory
+                        Assert-ExamLabProtectedPath $path
+                        if (-not [IO.File]::Exists($path) -or
+                            (-not $path.EndsWith('.partial') -and -not (Test-Artifact $path $artifact))) {
+                            throw 'The file does not match the pinned release installer.'
+                        }
+                        $bytes = (Get-Item -LiteralPath $path).Length
+                        [IO.File]::Delete($path)
+                        $state = 'Removed'
+                        Write-Host "Removed installer file $path."
+                    }
+                } catch {
+                    $state = 'Retained'
+                    $reason = $_.Exception.Message
+                    Write-Warning "Installer file retained at ${path}: $reason"
+                }
+                [pscustomobject]@{ Name=$artifact.Name; Path=$path; Status=$state; Bytes=$bytes; Reason=$reason }
+            }
         }
-        [pscustomobject]@{ Name=$artifact.Name; Status=$state; Bytes=$artifact.Bytes; Reason=$reason }
     }
     ConvertTo-Json -InputObject @($records) |
-        Set-Content -LiteralPath (Join-Path $report 'installer-cleanup.json') -Encoding UTF8
+        Set-Content -LiteralPath (Join-Path $report $ReportName) -Encoding UTF8
 }
 
 function Get-ReleasePlan($Check, [bool]$RuntimeReady) {
@@ -744,8 +717,357 @@ function Test-PowerShellRuntimeMetadata {
     } catch { return $false }
 }
 
+function Select-ExamLabMaintenance {
+    if (@CHECK_ONLY@ -or -not $admin -or $clean -or $action -notin 'Check', 'Apply' -or
+        $env:EXAMLAB_NO_PAUSE -or [Console]::IsInputRedirected) { return }
+    $taskNames = @('ExamLab-Local-prepare', 'ExamLab-Local-check', 'ExamLab-Local-exam',
+        'ExamLab-Local-normal', 'ExamLab-Controller-Poll')
+    try {
+        $existing = @(Get-ScheduledTask -TaskPath '\' | Where-Object TaskName -In $taskNames)
+        if (-not $existing.Count) { return }
+        $stamp = Join-Path $reports 'install-final.json'
+        if (Test-Path -LiteralPath $stamp) {
+            Assert-ExamLabProtectedPath $stamp
+            $completion = [IO.File]::ReadAllText($stamp) | ConvertFrom-Json
+            if ($completion.PSObject.Properties['version'] -and $completion.version -ceq $release) { return }
+        }
+    } catch {
+        Write-Warning "Could not check for obsolete ExamLab tasks: $_"
+        return
+    }
+    Write-Host 'Обнаружены задачи прежней или незавершённой установки ExamLab.'
+    Write-Host '1. Очистить подтверждённые остатки и запустить установку.'
+    Write-Host '2. Очистить подтверждённые остатки и запустить Check.'
+    Write-Host 'Enter. Продолжить выбранную операцию как обычно.'
+    $choice = [Console]::ReadLine()
+    if ($choice -in '1', '2') {
+        $script:clean = $true
+        $script:action = if ($choice -eq '1') { 'Apply' } else { 'Check' }
+    }
+}
+
+function Invoke-VerifiedInstallerEntry([string]$EntryAction) {
+    $entry = Join-Path $cache $installer.Name
+    Assert-ExamLabProtectedPath $entry
+    $localEntry = Join-Path $work 'Install-ExamLab.ps1'
+    [IO.File]::Copy($entry, $localEntry)
+    if (-not (Test-Artifact $localEntry $installer)) { throw 'The cached installer failed SHA-256 verification.' }
+    $arguments = @('-Action', $EntryAction)
+    if ($offline) { $arguments += '-Offline' }
+    if ($clean -and $EntryAction -eq 'Apply') { $arguments += '-Clean' }
+    $ErrorActionPreference = 'Continue'
+    $modulePath = $env:PSModulePath
+    $diagnosticDirectory = $env:EXAMLAB_DIAGNOSTICS_DIR
+    try {
+        $env:EXAMLAB_DIAGNOSTICS_DIR = $work
+        $env:PSModulePath = (Join-Path ([IO.Path]::GetDirectoryName($pwsh)) 'Modules') + ';' + (Join-Path $PSHOME 'Modules')
+        & $pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $localEntry @arguments 2>&1 |
+            ForEach-Object { [string]$_ } | Tee-Object -FilePath (Join-Path $report 'powershell-console.log') | Out-Host
+        return $LASTEXITCODE
+    } finally {
+        $env:PSModulePath = $modulePath
+        $env:EXAMLAB_DIAGNOSTICS_DIR = $diagnosticDirectory
+    }
+}
+
+function Save-ExamLabSecurityDiagnostics {
+    $since = (Get-Date).AddHours(-12)
+    $names = @('ExamLab', 'LGPO.exe', 'PowerShell\7\pwsh.exe', $runtime.Name) + @($tools | ForEach-Object { $_.Name })
+    $relevant = ($names | ForEach-Object { [regex]::Escape($_) }) -join '|'
+    $sources = [ordered]@{
+        'Microsoft-Windows-Windows Defender/Operational' = @(1116, 1117, 1118, 1121, 1122, 1123, 1124)
+        'Microsoft-Windows-CodeIntegrity/Operational' = @(3033, 3034, 3076, 3077)
+        'Microsoft-Windows-AppLocker/EXE and DLL' = @(8003, 8004)
+        'Microsoft-Windows-AppLocker/MSI and Script' = @(8006, 8007, 8028, 8029)
+    }
+    $channels = foreach ($source in $sources.GetEnumerator()) {
+        $status = 'Read'
+        $reason = $null
+        $events = [Collections.Generic.List[object]]::new()
+        try {
+            $log = Get-WinEvent -ListLog $source.Key -ErrorAction Stop
+            if (-not $log.IsEnabled) { $status = 'Disabled' }
+            Get-WinEvent -FilterHashtable @{ LogName=$source.Key; Id=$source.Value; StartTime=$since } -MaxEvents 500 -ErrorAction Stop |
+                ForEach-Object {
+                    try {
+                        $xml = $_.ToXml()
+                        if ($xml -match $relevant) {
+                            $events.Add([pscustomobject]@{ Id=$_.Id; TimeUtc=$_.TimeCreated.ToUniversalTime(); Xml=$xml })
+                        }
+                    } finally { $_.Dispose() }
+                }
+        } catch {
+            if ($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound,*') {
+                $status = 'Unavailable'
+                $reason = $_.Exception.Message
+            }
+        }
+        [pscustomobject]@{ Channel=$source.Key; Status=$status; Reason=$reason; Events=$events.ToArray() }
+    }
+    $products = @()
+    $productError = $null
+    try {
+        $products = @(Get-CimInstance -Namespace root/SecurityCenter2 -ClassName AntiVirusProduct -OperationTimeoutSec 10 |
+            Select-Object DisplayName, ProductState)
+    } catch { $productError = $_.Exception.Message }
+    [ordered]@{ SinceUtc=$since.ToUniversalTime(); Channels=@($channels); Antivirus=$products; AntivirusError=$productError } |
+        ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $report 'windows-security-events.json') -Encoding UTF8
+}
+
+function Read-SeatEvidence([scriptblock]$Probe) {
+    try { [pscustomobject]@{ Status='Observed'; Value=(& $Probe); Error=$null } }
+    catch { [pscustomobject]@{ Status='Unavailable'; Value=$null; Error=$_.Exception.Message } }
+}
+
+function Get-ExamLabPackageEvidence([string]$Path) {
+    try { $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop }
+    catch [Management.Automation.ItemNotFoundException] { return }
+    if ($item -isnot [IO.FileInfo] -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        return [pscustomobject]@{ Path=$Path; State='UnexpectedFileType'; Bytes=$null }
+    }
+    $stream = $null
+    try {
+        $stream = [IO.File]::Open($item.FullName, 'Open', 'Read', [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)
+        [pscustomobject]@{ Path=$item.FullName; State='Readable'; Bytes=$item.Length }
+    } catch {
+        $code = $_.Exception.GetBaseException().HResult
+        $state = if ($code -in -2147024864, -2147024863) { 'SharingViolation' } else { 'Unreadable' }
+        [pscustomobject]@{ Path=$item.FullName; State=$state; Bytes=$item.Length; HResult=$code }
+    } finally { if ($stream) { $stream.Dispose() } }
+}
+
+function Get-ExamLabDownloadEvidence {
+    if ($offline) { return [pscustomobject]@{ Status='SkippedOffline'; Http=$null; Detail=$null } }
+    Start-BootstrapTransport
+    $request = $transport.Request("$baseUrl/$($installer.Name)")
+    $request.Method = 'HEAD'
+    $request.Timeout = $request.ReadWriteTimeout = 8000
+    try {
+        $response = $request.GetResponse()
+        try {
+            $status = if ($response.ContentLength -eq $installer.Bytes) { 'Available' } else { 'UnexpectedLength' }
+            [pscustomobject]@{ Status=$status; Http=[int]$response.StatusCode; Detail=$response.ContentLength }
+        } finally { $response.Dispose() }
+    } catch [Net.WebException] {
+        $response = $_.Exception.Response
+        try {
+            $http = if ($response) { [int]$response.StatusCode }
+            [pscustomobject]@{ Status='Unavailable'; Http=$http; Detail=[string]$_.Exception.Status }
+        } finally { if ($response) { $response.Dispose() } }
+    }
+}
+
+function Get-ExamLabSessionPlan($Sessions, [uint32]$CurrentId, [string]$CurrentAccount) {
+    $current = @($Sessions | Where-Object Id -eq $CurrentId)
+    if ($CurrentId -gt 0 -and ($current.Count -ne 1 -or $current[0].Account -ine $CurrentAccount)) {
+        return [pscustomobject]@{
+            Targets=@(); Error='Войдите непосредственно в административный сеанс Windows. Запуск через UAC из чужого сеанса не позволяет безопасно завершить другие сеансы.'
+        }
+    }
+    [pscustomobject]@{
+        Targets=@($Sessions | Where-Object { $_.Id -ne 0 -and $_.Id -ne $CurrentId -and $_.Account -ine $CurrentAccount })
+        Error=$null
+    }
+}
+
+function Invoke-ExamLabSessionPreflight([switch]$Apply) {
+    $process = [Diagnostics.Process]::GetCurrentProcess()
+    try { $currentId = [uint32]$process.SessionId }
+    finally { $process.Dispose() }
+    $account = $identity.Name
+    $sessionReport = [ordered]@{
+        CurrentId=$currentId; CurrentAccount=$account; Targets=@(); Requested=@(); Remaining=@(); Error=$null
+    }
+    try {
+        Initialize-BootstrapTypes
+        $plan = Get-ExamLabSessionPlan ([ExamLabBootstrapSession]::Read()) $currentId $account
+        $sessionReport.Targets = $plan.Targets
+        if ($plan.Error) { throw $plan.Error }
+        if (-not $plan.Targets.Count) { return }
+        $names = $plan.Targets.Account -join ', '
+        if (-not $Apply) {
+            Write-Host "Другие сеансы Windows перед Apply: $names."
+            return
+        }
+        Write-Warning "Завершаются другие сеансы Windows: $names. Несохранённые данные в этих сеансах могут быть потеряны."
+        foreach ($session in $plan.Targets) {
+            if ([ExamLabBootstrapSession]::LogOffIfUnchanged($session.Id, $session.Account, $currentId, $account)) {
+                $sessionReport.Requested += $session
+            }
+        }
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        do {
+            $remaining = Get-ExamLabSessionPlan ([ExamLabBootstrapSession]::Read()) $currentId $account
+            if ($remaining.Error) { throw $remaining.Error }
+            $sessionReport.Remaining = $remaining.Targets
+            if (-not $remaining.Targets.Count) { return }
+            Start-Sleep -Milliseconds 500
+        } while ($clock.Elapsed.TotalSeconds -lt 30)
+        throw "Windows не завершила все другие сеансы за 30 секунд: $($sessionReport.Remaining.Account -join ', ')."
+    } catch { $sessionReport.Error = $_.Exception.Message }
+    finally {
+        $sessionReport | ConvertTo-Json -Depth 5 |
+            Set-Content -LiteralPath (Join-Path $report 'windows-sessions.json') -Encoding UTF8
+        [pscustomobject]$sessionReport
+    }
+}
+
+function Get-ExamLabLoadedNonAdminProfiles($Profiles, $LocalAccounts, [string[]]$AdminSids) {
+    foreach ($profile in $Profiles) {
+        if (-not $profile.Loaded -or $profile.Special -or $profile.SID -in $AdminSids) { continue }
+        $account = $LocalAccounts | Where-Object { $_.SID.Value -eq $profile.SID } | Select-Object -First 1
+        $name = if ($account) { $account.Name } elseif ($profile.LocalPath) {
+            [IO.Path]::GetFileName($profile.LocalPath)
+        } else { $profile.SID }
+        [pscustomobject]@{ Name=$name; Sid=$profile.SID }
+    }
+}
+
+function Read-ExamLabRecordedMode {
+    if (-not $admin) { return }
+    $data = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'ExamLab'
+    $modePath = Join-Path $data 'mode.json'
+    if (Test-Path -LiteralPath $modePath) {
+        Assert-ExamLabProtectedPath $data
+        Assert-ExamLabProtectedPath $modePath
+        Get-Content -LiteralPath $modePath -Raw | ConvertFrom-Json | Select-Object Prepared, LastCompletedMode
+    }
+}
+
+function Read-ExamLabSeatAccounts {
+    Read-SeatEvidence {
+        $local = @(Get-LocalUser -ErrorAction Stop)
+        $sids = @(Get-ExamLabAdministratorSids -CompilerTempPath $work)
+        $profiles = @(Get-CimInstance Win32_UserProfile -Property SID,Loaded,Special,LocalPath -OperationTimeoutSec 10)
+        $loaded = @(Get-ExamLabLoadedNonAdminProfiles $profiles $local $sids)
+        $setup = @($local | Where-Object Name -eq 'defaultuser0')
+        [pscustomobject]@{
+            DirectAdministratorSidCount=$sids.Count
+            NonLocalAdministratorSidCount=@($sids | Where-Object { $_ -notin @($local.SID.Value) }).Count
+            LoadedNonAdminProfileCount=$loaded.Count
+            LoadedNonAdminProfiles=$loaded
+            DefaultUser0=@($setup | ForEach-Object {
+                $sid = $_.SID.Value
+                [pscustomobject]@{ Enabled=$_.Enabled; Loaded=@($profiles | Where-Object { $_.SID -eq $sid -and $_.Loaded }).Count -gt 0 }
+            })
+        }
+    }
+}
+
+function Read-ExamLabSeatLocalInstall {
+    Read-SeatEvidence {
+        $data = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'ExamLab'
+        $enrollment = Join-Path $reports 'Enrollment'
+        [pscustomobject]@{
+            StateDirectoryVisible=Test-Path -LiteralPath $data -PathType Container
+            RecordedLocalMode=(Read-ExamLabRecordedMode)
+            PendingInstallJournalVisible=Test-Path -LiteralPath (Join-Path $reports 'installation-pending.json') -PathType Leaf
+            CompletionReportVisible=Test-Path -LiteralPath (Join-Path $reports 'install-final.json') -PathType Leaf
+            EnrollmentDirectoryVisible=Test-Path -LiteralPath $enrollment -PathType Container
+            EnrollmentRecordVisible=Test-Path -LiteralPath (Join-Path $enrollment 'enrollment.json') -PathType Leaf
+            WazuhService=[string](Get-Service WazuhSvc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Status)
+        }
+    }
+}
+
+function Save-ExamLabSeatPreflight($Members, $Installation) {
+    $mdmService = Read-SeatEvidence {
+        $service = Get-Service -Name 'dmwappushservice' -ErrorAction Stop
+        [pscustomobject]@{ Name=$service.Name; StartType=[string]$service.StartType; Status=[string]$service.Status }
+    }
+    $mdmDisabled = $mdmService.Status -eq 'Observed' -and $mdmService.Value.StartType -eq 'Disabled'
+    $sharedPc = if ($mdmDisabled) {
+        [pscustomobject]@{ Status='NotProbed'; Value=$null; Error='Windows device management service dmwappushservice is disabled.' }
+    } else { Read-SeatEvidence {
+        $values = @(Get-CimInstance -Namespace root\cimv2\mdm\dmmap -ClassName MDM_SharedPC -OperationTimeoutSec 10 |
+            Select-Object EnableSharedPCMode, EnableAccountManager, AccountModel, DeletionPolicy, SetEduPolicies, SetPowerPolicies, RestrictLocalStorage)
+        [pscustomobject]@{ InstanceCount=$values.Count; Values=$values }
+    } }
+    $policy = Read-SeatEvidence {
+        $policyPath = Join-Path ([Environment]::GetFolderPath('System')) 'GroupPolicy\Machine\Registry.pol'
+        $file = Get-Item -LiteralPath $policyPath -Force -ErrorAction SilentlyContinue
+        $policyBytes = if ($file -is [IO.FileInfo]) { $file.Length }
+        $policyHash = if ($file -is [IO.FileInfo] -and -not ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            try { (Get-FileHash -LiteralPath $policyPath -Algorithm SHA256 -ErrorAction Stop).Hash }
+            catch { $null }
+        }
+        [pscustomobject]@{
+            MachineRegistryPolBytes=$policyBytes
+            MachineRegistryPolSHA256=$policyHash
+            SharedPCNodeValuesPresent=Test-Path -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\SharedPC\NodeValues'
+            SharedPCPolicyManagerPresent=Test-Path -LiteralPath 'HKLM:\SOFTWARE\Microsoft\PolicyManager\current\device\SharedPC'
+        }
+    }
+    $tasks = Read-SeatEvidence {
+        $scheduler = New-Object -ComObject 'Schedule.Service'
+        $scheduler.Connect()
+        $scheduler.GetFolder('\').GetTasks(1) | Where-Object Name -in @(
+            'ExamLab-Local-prepare', 'ExamLab-Local-check', 'ExamLab-Local-exam', 'ExamLab-Local-normal', 'ExamLab-Controller-Poll'
+        ) | ForEach-Object {
+            [pscustomobject]@{ Name=$_.Name; Enabled=$_.Enabled; State=[int]$_.State
+                LastRunUtc=$_.LastRunTime.ToUniversalTime().ToString('o'); LastTaskResult=$_.LastTaskResult
+                MissedRuns=$_.NumberOfMissedRuns; ExecutionTimeLimit=$_.Definition.Settings.ExecutionTimeLimit }
+        }
+    }
+    $packages = Read-SeatEvidence {
+        $idea = $tools | Where-Object Name -like 'ideaIC-*.exe'
+        if ($admin -and (Test-Path -LiteralPath $cache -PathType Container)) {
+            Assert-ExamLabProtectedPath $cache
+            Get-ExamLabPackageEvidence (Join-Path $cache $idea.Name)
+            Get-ExamLabPackageEvidence (Join-Path $cache "$($idea.Name).$($idea.SHA256).partial")
+        }
+        Get-ChildItem -LiteralPath $programFiles -Directory -Filter 'ExamLab*Setup-*' -Force |
+            Where-Object { $_.Name -match '\AExamLab-?Setup-[0-9a-f]{32}\z' -and
+                -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) } |
+            ForEach-Object { Get-ExamLabPackageEvidence (Join-Path $_.FullName $idea.Name) }
+    }
+    $download = Read-SeatEvidence { Get-ExamLabDownloadEvidence }
+    $findings = @(
+        if ($mdmDisabled) { 'SharedPCServiceDisabled' }
+        if ($members.Status -eq 'Observed') {
+            if ($members.Value.LoadedNonAdminProfileCount) { 'NonAdminProfilesLoaded' }
+            if (@($members.Value.DefaultUser0 | Where-Object { $_.Enabled -or $_.Loaded }).Count) { 'WindowsSetupAccountActive' }
+        }
+        if ($tasks.Status -eq 'Observed' -and @($tasks.Value | Where-Object {
+            $_.Name -eq 'ExamLab-Local-prepare' -and $_.LastTaskResult -eq 267014
+        }).Count) { 'PreviousPrepareTerminated' }
+        if ($installation.Status -eq 'Observed' -and $installation.Value.PendingInstallJournalVisible) {
+            'PreviousInstallRecoveryPending'
+        }
+        if ($packages.Status -eq 'Observed' -and @($packages.Value | Where-Object State -eq 'SharingViolation').Count) {
+            'IdeaInstallerSharingViolation'
+        }
+        if ($download.Status -eq 'Unavailable' -or
+            ($download.Status -eq 'Observed' -and $download.Value.Status -in 'Unavailable', 'UnexpectedLength')) {
+            'ReleaseDownloadUnavailable'
+        }
+    )
+    [ordered]@{
+        Schema=1; Release=$release; Attempt=$attempt; ComputerName=[Environment]::MachineName
+        ObservedUtc=[DateTime]::UtcNow; Elevated=$admin; Accounts=$members; SharedPC=$sharedPc; SharedPCService=$mdmService
+        LocalPolicy=$policy; SignInPolicy=(Get-ExamLabSignInPolicy)
+        ScheduledTasks=$tasks; LocalInstall=$installation; IdeaInstallers=$packages
+        ReleaseDownload=$download; Findings=$findings; EnrollmentPermission='NotProbed'; PrepareAsSystem='NotRun'; ExamMode='NotRun'
+    } | ConvertTo-Json -Depth 8 |
+        Set-Content -LiteralPath (Join-Path $report 'seat-preflight.json') -Encoding UTF8
+}
+
 function Invoke-Bootstrap {
     $check = Invoke-EarlyCheck
+    if ($action -ne 'Verify' -and $check.Platform -and $check.Platform.PhysicalMemory.Status -ne 'Sufficient') {
+        $script:memoryBlocked = $true
+        Write-Host $check.Platform.PhysicalMemory.Detail
+        Write-Host "Check report: $report"
+        return 2
+    }
+    if ($clean -and $action -eq 'Check') {
+        Remove-CachedReleaseInstallers -Abandoned -IncludePartials
+        if (-not (Test-PowerShellRuntime)) { throw 'PowerShell 7 x64 is needed to clean previously installed ExamLab tasks.' }
+        Save-Artifact $installer
+        $cleanupExit = Invoke-VerifiedInstallerEntry 'Cleanup'
+        if ($cleanupExit -ne 0) { return $cleanupExit }
+        $check = Invoke-EarlyCheck
+    }
     $bootCheck = [Collections.Generic.List[string]]::new()
     if ($check.Platform) {
         $platform = $check.Platform
@@ -767,16 +1089,53 @@ function Invoke-Bootstrap {
         }
     }
     $setupAccount = $null
-    $accountObservation = 'Unknown'
-    try {
-        $localAccounts = @(Get-LocalUser -ErrorAction Stop)
-        $placeholder = $localAccounts | Where-Object Name -eq 'defaultuser0'
-        if ($placeholder) {
-            $setupAccount = [pscustomobject]@{ Present=$true; Enabled=[bool]$placeholder.Enabled }
-            Write-Host 'Check: found the Windows Setup placeholder account. Enrollment will check Windows Setup state.'
-        } else { $setupAccount = [pscustomobject]@{ Present=$false; Enabled=$null } }
-        $accountObservation = 'Observed'
-    } catch { $accountObservation = "Unknown: $_" }
+    $accountObservation = 'NotProbed'
+    $members = $null
+    $installation = $null
+    if ($action -in 'Apply', 'Check') {
+        $members = Read-ExamLabSeatAccounts
+        $installation = Read-ExamLabSeatLocalInstall
+        try { Save-ExamLabSeatPreflight $members $installation }
+        catch { Write-Warning "Seat preflight unavailable: $_" }
+        if ($members.Status -eq 'Observed') {
+            $accountObservation = 'Observed'
+            $placeholder = $members.Value.DefaultUser0 | Select-Object -First 1
+            $setupAccount = [pscustomobject]@{ Present=[bool]$placeholder; Enabled=$null }
+            if ($placeholder) {
+                $setupAccount.Enabled = [bool]$placeholder.Enabled
+                Write-Host 'Check: found the Windows Setup placeholder account. Enrollment will check Windows Setup state.'
+            }
+        } else { $accountObservation = "Unknown: $($members.Error)" }
+    }
+    $sessionResult = $null
+    if ($action -eq 'Check' -or ($action -eq 'Apply' -and $checkExit -eq 0 -and -not $bootCheck.Count)) {
+        $sessionResult = Invoke-ExamLabSessionPreflight -Apply:($action -eq 'Apply')
+        if ($sessionResult.Error) {
+            if ($action -eq 'Apply') { $bootCheck.Add($sessionResult.Error) }
+            else { Write-Warning $sessionResult.Error }
+        }
+    }
+    $loadedProfiles = $null
+    if ($action -in 'Apply', 'Check') {
+        $profileClock = [Diagnostics.Stopwatch]::StartNew()
+        if ($sessionResult -and $sessionResult.Requested.Count -and -not $sessionResult.Error) {
+            do {
+                $members = Read-ExamLabSeatAccounts
+                if ($members.Status -ne 'Observed' -or -not $members.Value.LoadedNonAdminProfileCount) { break }
+                Start-Sleep -Milliseconds 500
+            } while ($profileClock.Elapsed.TotalSeconds -lt 20)
+        }
+        $current = if ($members.Status -eq 'Observed') { $members.Value.LoadedNonAdminProfiles } else { @() }
+        $loadedProfiles = [pscustomobject]@{ Status=$members.Status; Value=$current; Error=$members.Error }
+        if ($current) {
+            $mode = if ($installation.Status -eq 'Observed') { $installation.Value.RecordedLocalMode } else { $null }
+            if ($clean -or -not ($mode -and $mode.Prepared -is [bool] -and $mode.Prepared)) {
+                $message = "Загружены обычные профили Windows: $($current.Name -join ', '). Завершите их сеансы командой «Выйти». Затем войдите в Windows как администратор."
+                if ($action -eq 'Apply') { $bootCheck.Add($message) }
+                else { Write-Warning $message }
+            }
+        }
+    }
     $taskObservation = 'NotCheckedWithoutElevation'
     if ($admin) {
         try {
@@ -794,13 +1153,16 @@ function Invoke-Bootstrap {
     $bootCheck | ForEach-Object { Write-Host "Check: $_" }
     [ordered]@{
         Blockers=$bootCheck.ToArray(); NativeCheckExit=$checkExit; InstalledTasks=$taskObservation
-        LocalAccounts=$accountObservation; WindowsSetupAccount=$setupAccount
-    } | ConvertTo-Json |
+        LocalAccounts=$accountObservation; WindowsSetupAccount=$setupAccount; LoadedNonAdminProfiles=$loadedProfiles
+    } | ConvertTo-Json -Depth 5 |
         Set-Content -LiteralPath (Join-Path $report 'pilot-preflight.json') -Encoding UTF8
     if ($action -ne 'Verify' -and ($checkExit -ne 0 -or $bootCheck.Count)) {
         Write-Host "Check report: $report"
         if ($checkExit -ne 0) { return $checkExit }
         return 2
+    }
+    if ($clean -and $action -eq 'Apply') {
+        Remove-CachedReleaseInstallers -Abandoned -IncludePartials -KeepCachePackages:$offline
     }
     $runtimeReady = if ($action -eq 'Check') { Test-PowerShellRuntimeMetadata } else { Test-PowerShellRuntime }
     if ($action -ne 'Verify') {
@@ -833,22 +1195,17 @@ function Invoke-Bootstrap {
         if (-not (Test-PowerShellRuntime)) { throw 'The PowerShell 7 MSI ran, but the specified runtime did not pass verification.' }
         if (-not (Test-ReleaseSpace $releasePlan $true 'AfterRuntimeInstall')) { return 2 }
     }
-    $entry = Join-Path $cache $installer.Name
-    Assert-ExamLabProtectedPath $entry
-    $localEntry = Join-Path $work 'Install-ExamLab.ps1'
-    [IO.File]::Copy($entry, $localEntry)
-    if (-not (Test-Artifact $localEntry $installer)) { throw 'The cached installer failed SHA-256 verification.' }
-    $env:EXAMLAB_DIAGNOSTICS_DIR = $work
-    $env:PSModulePath = (Join-Path ([IO.Path]::GetDirectoryName($pwsh)) 'Modules') + ';' + (Join-Path $PSHOME 'Modules')
-    $arguments = @('-Action', $action)
-    if ($offline) { $arguments += '-Offline' }
-    $ErrorActionPreference = 'Continue'
-    & $pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $localEntry @arguments 2>&1 |
-        ForEach-Object { [string]$_ } | Tee-Object -FilePath (Join-Path $report 'powershell-console.log') | Out-Host
-    $applyExit = $LASTEXITCODE
-    if ($action -eq 'Apply' -and $applyExit -eq 0) {
-        try { Remove-CachedReleaseInstallers }
-        catch { Write-Warning "Cached installer cleanup report unavailable: $_" }
+    $applyExit = Invoke-VerifiedInstallerEntry $action
+    if ($action -eq 'Apply') {
+        try {
+            $softwareReport = Join-Path $report 'software.json'
+            $softwareReady = (Test-Path -LiteralPath $softwareReport -PathType Leaf) -and
+                ((Get-Content -LiteralPath $softwareReport -Raw | ConvertFrom-Json).SoftwareReady -eq $true)
+            if ($applyExit -eq 0 -or $softwareReady) {
+                $cleanupReport = if ($clean) { 'installer-cleanup-after-apply.json' } else { 'installer-cleanup.json' }
+                Remove-CachedReleaseInstallers -Abandoned -ReportName $cleanupReport
+            }
+        } catch { Write-Warning "Cached installer cleanup report unavailable: $_" }
     }
     return $applyExit
 }
@@ -867,13 +1224,14 @@ try {
     [void][IO.Directory]::CreateDirectory($report)
     [IO.File]::WriteAllText((Join-Path $work 'delivery-target.txt'), $receiver)
     $attemptLock = [IO.File]::Open((Join-Path $work 'attempt.lock'), 'CreateNew', 'ReadWrite', 'None')
+    Select-ExamLabMaintenance
     [ordered]@{ Attempt=$attempt; Release=$release; Action=$action; StartedUtc=[DateTime]::UtcNow } | ConvertTo-Json |
         Set-Content -LiteralPath (Join-Path $work 'attempt-start.json') -Encoding UTF8
     Start-Transcript -LiteralPath (Join-Path $report 'bootstrap.log') | Out-Null
     $transcribing = $true
     Write-Host "ExamLab $release, $action, attempt $attempt"
     if ($admin) {
-        if ($action -in 'Prefetch', 'Apply') {
+        if ($action -in 'Prefetch', 'Apply' -or $clean) {
             $lockPath = Join-Path $programFiles '.exam-lab-bootstrap.lock'
             if (Test-Path -LiteralPath $lockPath) { Assert-ExamLabProtectedPath $lockPath -Readable }
             $lock = [IO.File]::Open($lockPath, 'OpenOrCreate', 'ReadWrite', 'None')
@@ -883,6 +1241,7 @@ try {
         }
         if (Test-Path -LiteralPath $reports) { Assert-ExamLabProtectedPath $reports }
         if (Test-Path -LiteralPath $cache) { Assert-ExamLabProtectedPath $cache }
+        if ($action -eq 'Check') { $null = Get-ExamLabTrustedSids }
         $sharedCacheRead = $true
     }
     $result = Invoke-Bootstrap
@@ -895,7 +1254,11 @@ try {
     [Console]::Error.WriteLine($failure.ToString())
 } finally {
     if (Test-Path -LiteralPath $report) {
-        if ($action -eq 'Check') {
+        if ($action -eq 'Check' -and -not $memoryBlocked) {
+            if (-not (Test-Path -LiteralPath (Join-Path $report 'seat-preflight.json'))) {
+                try { Save-ExamLabSeatPreflight (Read-ExamLabSeatAccounts) (Read-ExamLabSeatLocalInstall) }
+                catch { Write-Warning "Seat preflight unavailable: $_" }
+            }
             Write-Host 'Собирается сводка Windows…'
             $inventoryReport = Join-Path $report 'inventory.txt'
             try { Invoke-ExamLabInventory $inventoryReport }
@@ -906,7 +1269,7 @@ try {
             }
         }
         try {
-            if (-not (Test-Path -LiteralPath (Join-Path $report 'powershell-transcript.log'))) {
+            if (-not $memoryBlocked -and -not (Test-Path -LiteralPath (Join-Path $report 'powershell-transcript.log'))) {
                 $eventLog = Join-Path ([Environment]::GetFolderPath('System')) 'wevtutil.exe'
                 $ErrorActionPreference = 'Continue'
                 & $eventLog qe Application "/q:*[System[Provider[@Name='MsiInstaller'] and TimeCreated[timediff(@SystemTime) <= 900000]]]" `
@@ -916,16 +1279,19 @@ try {
                 $ErrorActionPreference = 'Stop'
             }
         } catch { Write-Warning "Native Windows events unavailable: $_" }
+        try { if (-not $memoryBlocked) { Save-ExamLabSecurityDiagnostics } }
+        catch { Write-Warning "Windows security events unavailable: $_" }
         Write-Host "Attempt $attempt finished with exit $result."
         if ($transcribing) { try { Stop-Transcript | Out-Null } catch { Write-Warning $_ } }
         $archive = Join-Path $work 'diagnostics.zip'
         $currentReceipt = $null
         try {
-            [ordered]@{ Attempt=$attempt; Release=$release; Action=$action; ExitCode=$result; EndedUtc=[DateTime]::UtcNow } |
+            [ordered]@{ Attempt=$attempt; Release=$release; Action=$action; ExitCode=$result
+                ComputerName=[Environment]::MachineName; EndedUtc=[DateTime]::UtcNow } |
                 ConvertTo-Json | Set-Content -LiteralPath (Join-Path $report 'attempt.json') -Encoding UTF8
             Add-Type -AssemblyName System.IO.Compression.FileSystem
             Complete-DiagnosticArchive $work
-            $retryPrevious = -not $offline
+            $retryPrevious = -not $offline -and -not $memoryBlocked
             try { $currentReceipt = Send-Diagnostics $work }
             catch {
                 Write-Warning "Diagnostic delivery is pending: $_"
@@ -960,7 +1326,7 @@ try {
                 }
                 if ($currentReceipt) { "Номер принятого архива $currentReceipt" }
                 elseif ([IO.File]::Exists($archive)) { 'Архив не отправлен. Передайте его владельцу стенда закрытым способом.' }
-                if ([IO.File]::Exists($inventoryReport)) { "Сводка $inventoryReport" }
+                if ($inventoryReport -and [IO.File]::Exists($inventoryReport)) { "Сводка $inventoryReport" }
                 if ([IO.File]::Exists($archive)) { "Локальный ZIP $archive" }
                 else { "Локальные материалы $work" }
             )

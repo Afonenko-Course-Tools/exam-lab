@@ -39,7 +39,7 @@ $state = $null
 . (Join-Path $PSScriptRoot 'ExamLabMaintenance.Core.ps1')
 $sources = [Collections.Generic.List[object]]::new()
 $actions = @($examLabTaskNames | Where-Object { $_ -cne $examLabPollTask } | ForEach-Object { $_.Substring('ExamLab-Local-'.Length) })
-$codeFiles = @('ExamLab.Usb.psm1','ExamNetwork.psm1','ExamLab.Controller.psm1','ExamLab.psm1','exam-lab.ps1')
+$codeFiles = @('ExamLab.LocalAccounts.ps1','ExamLab.Usb.psm1','ExamNetwork.psm1','ExamLab.Controller.psm1','ExamLab.psm1','exam-lab.ps1')
 $maintenanceFiles = @('ExamLabMaintenance.ps1', 'ExamLabMaintenance.Core.ps1', 'ExamLabRootTrust.ps1')
 $pollTask = $examLabPollTask
 $roots = @()
@@ -165,7 +165,7 @@ function Assert-SafeDirectory([string]$Path, [switch]$Readable, [switch]$TrackCr
         }
         [void][IO.FileSystemAclExtensions]::CreateDirectory($acl, $Path)
     }
-    $trusted = @('S-1-5-18','S-1-5-32-544') + @(Get-LocalGroupMember -SID 'S-1-5-32-544' | ForEach-Object { $_.SID.Value })
+    $trusted = @(Get-ExamLabAdministratorSids -IncludeBuiltIn)
     $mutation = [Security.AccessControl.FileSystemRights]::Write -bor [Security.AccessControl.FileSystemRights]::Delete -bor
         [Security.AccessControl.FileSystemRights]::DeleteSubdirectoriesAndFiles -bor [Security.AccessControl.FileSystemRights]::ChangePermissions -bor
         [Security.AccessControl.FileSystemRights]::TakeOwnership
@@ -243,6 +243,7 @@ try {
         throw 'Нужен повышенный административный UAC token'
     }
     if ($env:OS -ne 'Windows_NT' -or -not [Environment]::Is64BitProcess -or $PSVersionTable.PSEdition -ne 'Core' -or $PSVersionTable.PSVersion -lt [version]'7.6') { throw 'Нужен native64 PowerShell 7' }
+    . (Join-Path $SourceDirectory 'ExamLab.LocalAccounts.ps1')
     Assert-NativeAMD64
     $machine = Get-CimInstance Win32_ComputerSystem
     $os = Get-CimInstance Win32_OperatingSystem

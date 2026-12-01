@@ -8,13 +8,76 @@ $source = [IO.File]::ReadAllText($launcher) -creplace '@[A-Z0-9_]+@', '0'
 $parseErrors = $null
 $ast = [Management.Automation.Language.Parser]::ParseInput($source, [ref]$null, [ref]$parseErrors)
 if ($parseErrors.Count) { throw ($parseErrors | Out-String) }
-foreach ($name in 'Test-Artifact', 'New-SpaceNeed', 'Test-ReleaseSpace', 'Remove-CachedReleaseInstallers', 'Send-Diagnostics') {
+foreach ($table in $ast.FindAll({ param($node) $node -is [Management.Automation.Language.HashtableAst] }, $true)) {
+    foreach ($pair in $table.KeyValuePairs) {
+        # Older PowerShell parsers lose the newline following a bare if with no else in a hash literal.
+        if ($pair.Item2 -is [Management.Automation.Language.IfStatementAst] -and -not $pair.Item2.ElseClause) {
+            throw "Несовместимый синтаксис Windows PowerShell возле ключа $($pair.Item1.Extent.Text)."
+        }
+    }
+}
+foreach ($name in 'Test-Artifact', 'New-SpaceNeed', 'Test-ReleaseSpace', 'Remove-CachedReleaseInstallers',
+    'Invoke-ArtifactCacheCommit', 'Save-Artifact', 'Send-Diagnostics', 'Get-ExamLabPackageEvidence', 'Read-SeatEvidence',
+    'Invoke-Bootstrap', 'Get-ExamLabSessionPlan', 'Get-ExamLabLoadedNonAdminProfiles') {
     $definition = $ast.EndBlock.Statements | Where-Object {
         $_ -is [Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -ceq $name
     }
     if (-not $definition) { throw "Не найдена функция $name." }
     . ([ScriptBlock]::Create($definition.Extent.Text))
 }
+
+& {
+    $report = 'test report'
+    $offline = $false
+    $clean = $true
+    function Invoke-EarlyCheck {
+        [pscustomobject]@{ Platform=[pscustomobject]@{PhysicalMemory=$memoryFixture} }
+    }
+    function Save-Artifact { throw 'Загрузка запущена до проверки ОЗУ.' }
+    function Remove-CachedReleaseInstallers { throw 'Очистка запущена до проверки ОЗУ.' }
+    foreach ($action in 'Check','Apply','Prefetch') {
+        foreach ($status in 'Insufficient','Unknown') {
+            $memoryFixture = [pscustomobject]@{ Status=$status; Detail='Требуется 8 ГиБ ОЗУ.' }
+            $script:memoryBlocked = $false
+            if ((Invoke-Bootstrap) -ne 2 -or -not $script:memoryBlocked) {
+                throw "$action не завершился с кодом 2 при результате проверки ОЗУ $status."
+            }
+        }
+    }
+}
+'PASS Check, Apply и Prefetch останавливаются до очистки и загрузки, если ОЗУ недостаточно или не подтверждена.'
+
+$sessions = @(
+    [pscustomobject]@{ Id=0; Account='NT AUTHORITY\SYSTEM' },
+    [pscustomobject]@{ Id=1; Account='LAB\Admin' },
+    [pscustomobject]@{ Id=2; Account='LAB\Student' },
+    [pscustomobject]@{ Id=3; Account='lab\ADMIN' },
+    [pscustomobject]@{ Id=4; Account='LAB\Test' }
+)
+$sessionPlan = Get-ExamLabSessionPlan $sessions 1 'LAB\Admin'
+if ($sessionPlan.Error -or ($sessionPlan.Targets.Id -join ',') -ne '2,4') {
+    throw 'План должен сохранять все сеансы текущей учётной записи, включая консоль.'
+}
+$sessionPlan = Get-ExamLabSessionPlan $sessions 2 'LAB\Admin'
+if (-not $sessionPlan.Error -or $sessionPlan.Targets.Count) {
+    throw 'Запуск через UAC из Student не должен завершать чужие сеансы.'
+}
+$sessionPlan = Get-ExamLabSessionPlan $sessions 0 'LAB\Admin'
+if ($sessionPlan.Error -or ($sessionPlan.Targets.Id -join ',') -ne '2,4') {
+    throw 'При удалённом запуске нужно сохранить сеансы текущей учётной записи.'
+}
+$accounts = @([pscustomobject]@{ Name='Student'; SID=[pscustomobject]@{ Value='student-sid' } })
+$profiles = @(
+    [pscustomobject]@{ Loaded=$true; Special=$true; SID='system-sid' },
+    [pscustomobject]@{ Loaded=$true; Special=$false; SID='admin-sid' },
+    [pscustomobject]@{ Loaded=$true; Special=$false; SID='student-sid' },
+    [pscustomobject]@{ Loaded=$false; Special=$false; SID='other-sid' }
+)
+$loaded = @(Get-ExamLabLoadedNonAdminProfiles $profiles $accounts @('admin-sid'))
+if ($loaded.Count -ne 1 -or $loaded[0].Name -ne 'Student') {
+    throw 'Отчёт должен показывать имя только загруженного обычного профиля.'
+}
+'PASS Завершение сеансов: текущий пользователь защищён, запуск из чужого сеанса отклоняется.'
 
 function Get-ReleaseVolume([string]$Path) {
     if (-not $script:fixtureVolumes.ContainsKey($Path)) { throw "Неожиданный путь тома $Path." }
@@ -32,7 +95,8 @@ function Read-InstallVolumeReport {
 }
 
 function Assert-ExamLabProtectedPath([string]$Path) {
-    if ([IO.Path]::GetDirectoryName($Path) -cne $cache -or -not [IO.File]::Exists($Path)) {
+    $item = Get-Item -LiteralPath $Path
+    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
         throw "Неожиданный файл тестового кэша $Path."
     }
 }
@@ -103,8 +167,103 @@ try {
     if (($cleanup | Where-Object Name -CEQ 'renamed.exe').Status -cne 'Retained') {
         throw 'В отчёте очистки отсутствует сохранённый EXE с другим SHA-256.'
     }
+    $programFiles = $temporary
+    $legacy = Join-Path $programFiles 'ExamLabSetup-0123456789abcdef0123456789abcdef'
+    $unrelated = Join-Path $programFiles 'ExamLabSetup-Other'
+    [void][IO.Directory]::CreateDirectory($legacy)
+    [void][IO.Directory]::CreateDirectory($unrelated)
+    $oldPackage = Join-Path $legacy 'release.exe'
+    $otherPackage = Join-Path $unrelated 'release.exe'
+    $oldLog = Join-Path $legacy 'error.log'
+    $partial = Join-Path $cache "release.exe.$($tools[0].SHA256).partial"
+    foreach ($path in $oldPackage, $otherPackage, $oldLog, $partial) { [IO.File]::WriteAllText($path, 'known') }
+    $probe = Read-SeatEvidence { Get-ExamLabPackageEvidence $oldPackage }
+    if ($probe.Status -cne 'Observed' -or $probe.Value.State -cne 'Readable' -or
+        $probe.Value.Bytes -ne 5 -or [IO.File]::ReadAllText($oldPackage) -cne 'known') {
+        throw 'Check должен измерить пакет без его изменения.'
+    }
+    if ((Read-SeatEvidence { throw 'Проверка недоступна.' }).Status -cne 'Unavailable') {
+        throw 'Недоступная проверка не должна пропадать из отчёта.'
+    }
+    Remove-CachedReleaseInstallers -Abandoned
+    if (Test-Path -LiteralPath $oldPackage) { throw 'Проверенная копия EXE прежней установки осталась на диске.' }
+    foreach ($path in $otherPackage, $oldLog, $partial) {
+        if (-not (Test-Path -LiteralPath $path)) { throw "Автоматическая очистка удалила $path." }
+    }
+    Remove-CachedReleaseInstallers -Abandoned -IncludePartials
+    if (Test-Path -LiteralPath $partial) { throw 'Явная очистка оставила прерванную загрузку.' }
     'PASS: раздельные тома, отказ при подтверждённой нехватке, оценочный риск и адресная очистка EXE.'
 } finally { Remove-Item -LiteralPath $temporary -Recurse -Force }
+
+& {
+    Add-Type -TypeDefinition @'
+using System.IO;
+public static class ExamLabCacheCommitFixture
+{
+    public static int Calls, FailuresRemaining, ErrorCode;
+    public static void BeforeCommit()
+    {
+        Calls++;
+        if (FailuresRemaining > 0) {
+            FailuresRemaining--;
+            throw new IOException("Simulated cache commit failure", ErrorCode);
+        }
+    }
+}
+'@
+    $realCommit = (Get-Command Invoke-ArtifactCacheCommit -CommandType Function).ScriptBlock
+    function Invoke-ArtifactCacheCommit([scriptblock]$Operation) {
+        & $realCommit { [ExamLabCacheCommitFixture]::BeforeCommit(); & $Operation }
+    }
+    $waits = [Collections.Generic.List[int]]::new()
+    function Start-Sleep([int]$Milliseconds) { $waits.Add($Milliseconds) }
+    function Get-SuppliedArtifact { throw 'Проверенная часть не должна загружаться заново.' }
+    function Receive-Artifact { throw 'Проверенная часть не должна загружаться заново.' }
+    $offline = $false
+    $cache = Join-Path ([IO.Path]::GetTempPath()) ('exam-lab-cache-commit-' + [Guid]::NewGuid().ToString('N'))
+    [void][IO.Directory]::CreateDirectory($cache)
+    try {
+        $artifact = New-TestPackage 'release.exe'
+        $target = Join-Path $cache $artifact.Name
+        $partial = "$target.$($artifact.SHA256).partial"
+        [IO.File]::Move($target, $partial)
+        [ExamLabCacheCommitFixture]::ErrorCode = 0x80070020
+        [ExamLabCacheCommitFixture]::FailuresRemaining = 2
+        Save-Artifact $artifact
+        if ([ExamLabCacheCommitFixture]::Calls -ne 3 -or ($waits -join ',') -cne '250,500' -or
+            -not (Test-Artifact $target $artifact) -or [IO.File]::Exists($partial)) {
+            throw 'Временная блокировка помешала переносу проверенного пакета.'
+        }
+
+        [IO.File]::Copy($target, $partial)
+        [IO.File]::WriteAllText($target, 'wrong')
+        foreach ($failure in @(
+            @{ Code=0x80070021; ExpectedCalls=9; ExpectedWaits=8 },
+            @{ Code=0x80070070; ExpectedCalls=1; ExpectedWaits=0 }
+        )) {
+            [ExamLabCacheCommitFixture]::Calls = 0
+            [ExamLabCacheCommitFixture]::ErrorCode = $failure.Code
+            [ExamLabCacheCommitFixture]::FailuresRemaining = 20
+            $waits.Clear()
+            $caught = $null
+            try { Save-Artifact $artifact }
+            catch [IO.IOException] { $caught = $_.Exception.GetBaseException() }
+            if ($null -eq $caught -or $caught.HResult -ne $failure.Code -or
+                [ExamLabCacheCommitFixture]::Calls -ne $failure.ExpectedCalls -or $waits.Count -ne $failure.ExpectedWaits -or
+                ($waits | Measure-Object -Sum).Sum -gt 32000 -or
+                -not (Test-Artifact $partial $artifact) -or [IO.File]::ReadAllText($target) -cne 'wrong') {
+                throw 'Сбой переноса скрыл причину или повредил файлы кэша.'
+            }
+        }
+
+        [ExamLabCacheCommitFixture]::FailuresRemaining = 0
+        Save-Artifact $artifact
+        if (-not (Test-Artifact $target $artifact) -or [IO.File]::Exists($partial)) {
+            throw 'Повторный запуск не использовал сохранённую проверенную часть.'
+        }
+        'PASS: перенос в кэш переживает краткую блокировку, сохраняет пакет после отказа и не повторяет прочие ошибки.'
+    } finally { Remove-Item -LiteralPath $cache -Recurse -Force }
+}
 
 & {
     $offline = $admin = $false

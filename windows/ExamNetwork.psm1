@@ -2,6 +2,10 @@
 # Экспериментальный компонент localhost GPO. HTTPS policy принадлежит серверному proxy.
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
+$localAccountsSource = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'ExamLab.LocalAccounts.ps1')).Replace("`r`n", "`n")
+$localAccountsHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($localAccountsSource)))
+if ($localAccountsHash -cne '878916593CF413CC26E8053D70932476892895E790E4D82B059D06F22B89D7E2') { throw 'ExamLab.LocalAccounts.ps1 failed SHA-256 verification.' }
+. ([ScriptBlock]::Create($localAccountsSource))
 $script:CodeRoot=Join-Path $env:ProgramFiles 'ExamLab'
 $script:DataRoot=Join-Path $env:ProgramData 'ExamLab'
 $script:MetaPath=Join-Path $script:DataRoot 'network-owned.json'
@@ -61,7 +65,7 @@ function Assert-NetPath([string]$Path,[switch]$Readable){
  $item=Get-Item -LiteralPath $Path -Force
  if($item.Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'Reparse point в network paths.'}
  $acl=Get-Acl -LiteralPath $Path
- $trusted=@('S-1-5-18','S-1-5-32-544')+@(Get-LocalGroupMember -SID 'S-1-5-32-544'|ForEach-Object{$_.SID.Value})
+ $trusted = @(Get-ExamLabAdministratorSids -IncludeBuiltIn)
  if($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin $trusted){throw 'Чужой owner network path.'}
  $write=[Security.AccessControl.FileSystemRights]::Write -bor [Security.AccessControl.FileSystemRights]::Delete -bor [Security.AccessControl.FileSystemRights]::DeleteSubdirectoriesAndFiles -bor [Security.AccessControl.FileSystemRights]::ChangePermissions -bor [Security.AccessControl.FileSystemRights]::TakeOwnership
  foreach($ace in $acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])){
@@ -105,6 +109,7 @@ function Read-NetContext($Config,[string]$Revision){
  if($PSScriptRoot -ine $script:CodeRoot -or (Get-FileHash -LiteralPath (Join-Path $script:CodeRoot 'ExamNetwork.psm1')).Hash -cne $script:LoadedHash){throw 'Network source не установлен либо изменился после загрузки.'}
  Assert-NetPath $script:CodeRoot -Readable;Assert-NetPath $script:DataRoot
  Assert-NetPath (Join-Path $script:CodeRoot 'ExamNetwork.psm1') -Readable
+ Assert-NetPath (Join-Path $script:CodeRoot 'ExamLab.LocalAccounts.ps1') -Readable
  $pc=Join-Path $script:DataRoot 'pc.json';Assert-NetPath $pc
  if($Revision -notmatch '^[0-9a-fA-F]{64}$' -or (Get-FileHash -LiteralPath $pc).Hash -ine $Revision){throw 'Network ConfigRevision не совпала с pc.json.'}
  $current=[IO.File]::ReadAllText($pc)|ConvertFrom-Json -DateKind String

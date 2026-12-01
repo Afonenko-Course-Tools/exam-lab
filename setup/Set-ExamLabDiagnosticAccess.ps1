@@ -4,15 +4,16 @@
 
 <#
 .SYNOPSIS
-Создаёт временную конечную точку WinRM для чтения диагностики ExamLab на стенде.
+Создаёт временную конечную точку WinRM для чтения диагностики ExamLab.
 .DESCRIPTION
-Запускается локальным администратором в одноразовой Windows VM до первого
+Запускается локальным администратором на выделенном Windows-ПК до первого
 обращения за регистрацией ExamLab. Использует уже работающий WinRM с шифрованием
 и входящим правилом для IPv4-адреса оператора. Временное правило блокирует
 остальные источники на порте слушателя. При включении перезапускает WinRM, чтобы новая конечная точка вступила в силу. Выполняйте это из локального
 административного сеанса. Пароль вводится в закрытом виде.
 Отдельная учётная запись работает через конечную точку ExamLab-Diagnostics.
-Доступная ей команда Get-ExamLabDiagnosticSnapshot читает задачи и события.
+Доступная ей команда Get-ExamLabDiagnosticSnapshot читает задачи, события и
+локальную компьютерную политику Registry.pol.
 Закройте сеанс диагностики и выполните Disable до регистрации ExamLab.
 .EXAMPLE
 .\Set-ExamLabDiagnosticAccess.ps1 -Action Enable -SourceIPv4 10.0.2.2
@@ -59,7 +60,7 @@ function Assert-ScopedWinRM {
         throw 'Specify one unicast IPv4 address as seen by the VM.'
     }
     if ((Get-Service WinRM).Status -ne 'Running') {
-        throw 'Start the existing VM WinRM transport before enabling diagnostic access.'
+        throw 'The Windows WinRM service is stopped.'
     }
     if ((Get-Item WSMan:\localhost\Service\AllowUnencrypted).Value -ne 'false' -or
         (Get-Item WSMan:\localhost\Service\Auth\Basic).Value -ne 'false' -or
@@ -73,7 +74,7 @@ function Assert-ScopedWinRM {
         }
         if ($settings.Enabled -eq 'true') { [int]$settings.Port }
     })
-    if ($ports.Count -ne 1) { throw 'Expected one active WinRM listener on the VM.' }
+    if ($ports.Count -ne 1) { throw 'Expected one active WinRM listener on this PC.' }
     $port = $ports[0]
 
     $profiles = Get-NetFirewallProfile -PolicyStore ActiveStore
@@ -222,12 +223,12 @@ try {
     $machine = Get-CimInstance Win32_ComputerSystem
     $os = Get-CimInstance Win32_OperatingSystem
     if ($machine.PartOfDomain -or $os.ProductType -ne 1) {
-        throw 'This endpoint is intended for a standalone Windows client VM.'
+        throw 'This endpoint is intended for a standalone Windows client.'
     }
     $commonData = [Environment]::GetFolderPath('CommonApplicationData')
     if ((Test-Path -LiteralPath (Join-Path $commonData 'ExamLab\controller-registration.json')) -or
         (Test-Path -LiteralPath (Join-Path $programFiles 'ExamLabSetupReports\Enrollment\enrollment.json'))) {
-        throw 'Use the temporary diagnostic account before preparing ExamLab registration on this VM.'
+        throw 'Use the temporary diagnostic account before preparing ExamLab registration.'
     }
     $port = Assert-ScopedWinRM
     if ((Test-Path -LiteralPath $directory) -or (Get-DiagnosticAccount) -or (Get-DiagnosticEndpoint)) {
@@ -268,7 +269,7 @@ try {
         $snapshot = @{
             Name = 'Get-ExamLabDiagnosticSnapshot'
             ScriptBlock = {
-                param([ValidateSet('Task','Events')][string]$Section = 'Task')
+                param([ValidateSet('Task','Events','Policy')][string]$Section = 'Task')
 
                 $programFiles = [Environment]::GetFolderPath('ProgramFiles')
                 $lease = Join-Path (Join-Path $programFiles 'ExamLabDiagnosticAccess') $ExamLabDiagnosticLeaseName
@@ -291,6 +292,34 @@ try {
                                 Dacl = $task.GetSecurityDescriptor(4)
                             }
                         }
+                    }
+                    return
+                }
+
+                if ($Section -eq 'Policy') {
+                    $system = [Environment]::GetFolderPath('System')
+                    $path = Join-Path $system 'GroupPolicy\Machine\Registry.pol'
+                    try { $item = Get-Item -LiteralPath $path -Force -ErrorAction Stop }
+                    catch [Management.Automation.ItemNotFoundException] {
+                        [pscustomobject]@{ ComputerName=$env:COMPUTERNAME; Present=$false }
+                        return
+                    }
+                    if ($item -isnot [IO.FileInfo] -or $item.Length -gt 65536) {
+                        throw 'Expected a regular Registry.pol file of at most 64 KiB.'
+                    }
+                    foreach ($entry in $item, $item.Directory, $item.Directory.Parent) {
+                        if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                            throw 'The local policy path contains a reparse point.'
+                        }
+                    }
+                    $bytes = [IO.File]::ReadAllBytes($item.FullName)
+                    if ($bytes.Length -gt 65536) { throw 'Registry.pol grew while being read.' }
+                    $sha = [Security.Cryptography.SHA256]::Create()
+                    try { $hash = [BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-', '') }
+                    finally { $sha.Dispose() }
+                    [pscustomobject]@{
+                        ComputerName=$env:COMPUTERNAME; Present=$true; Bytes=$bytes.Length
+                        SHA256=$hash; RegistryPolBase64=[Convert]::ToBase64String($bytes)
                     }
                     return
                 }

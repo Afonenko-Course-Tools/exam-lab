@@ -49,11 +49,51 @@ Assert-Expected (Test-ExamLabStoppedAssignment $state) $false 'неизвест�
 
 $path = Join-Path $PSScriptRoot '..\setup\Install-FromHttps.ps1.in'
 $enrollment = Join-Path $PSScriptRoot '..\setup\ExamLabEnrollment.ps1'
+$signIn = Join-Path $PSScriptRoot '..\setup\ExamLabSignInPolicy.ps1'
 $rendered = [IO.File]::ReadAllText($path).Replace('@MAINTENANCE_CORE@', [IO.File]::ReadAllText($core)).
-    Replace('@ENROLLMENT_CORE@', [IO.File]::ReadAllText($enrollment)).Replace('@TOOLS_SHA256@', '@{}')
-$null = [Management.Automation.Language.Parser]::ParseInput($rendered, [ref]$null, [ref]$errors)
+    Replace('@ENROLLMENT_CORE@', [IO.File]::ReadAllText($enrollment)).
+    Replace('@SIGN_IN_POLICY@', [IO.File]::ReadAllText($signIn)).Replace('@TOOLS_SHA256@', '@{}')
+$installerAst = [Management.Automation.Language.Parser]::ParseInput($rendered, [ref]$null, [ref]$errors)
 if ($errors.Count) { throw ($errors | Out-String) }
 'PASS: защитный переход и синтаксис шаблона установки.'
+
+& {
+    $startServiceFunction = $installerAst.Find({
+        param($node)
+        $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Start-PilotSharedPCService'
+    }, $true)
+    . ([ScriptBlock]::Create($startServiceFunction.Extent.Text))
+    $service = [pscustomobject]@{ StartType='Disabled'; Status='Stopped'; Fail=$false }
+    $reports = [Collections.Generic.List[object]]::new()
+    $service | Add-Member -MemberType ScriptMethod -Name WaitForStatus -Value {
+        param($Expected,$Timeout)
+        if ($this.Status -ne $Expected) { throw 'Unexpected status.' }
+    }
+    function Get-Service([string]$Name) {
+        if ($Name -ne 'dmwappushservice') { throw "Unexpected service $Name." }
+        $service
+    }
+    function Set-Service([string]$Name,[string]$StartupType) {
+        $service.StartType=$StartupType
+    }
+    function Start-Service([string]$Name) {
+        if ($service.Fail) { throw 'Simulated service failure.' }
+        if ($service.StartType -eq 'Disabled') { throw 'Service is disabled.' }
+        $service.Status='Running'
+    }
+    function Save-InstallReport($Name,$Value) { $reports.Add($Value) }
+    Start-PilotSharedPCService
+    Assert-Expected ($reports[-1].PreviousStartType -eq 'Disabled' -and
+        $reports[-1].StartType -eq 'Manual' -and $reports[-1].Status -eq 'Running') $true 'восстановления MDM'
+    $service.StartType='Disabled'
+    $service.Status='Stopped'
+    $service.Fail=$true
+    $failed=$false
+    try { Start-PilotSharedPCService } catch { $failed=$_.Exception.Message -ceq 'Simulated service failure.' }
+    $restored = $reports[-1].StartType -eq 'Disabled' -and $reports[-1].Status -eq 'Stopped'
+    Assert-Expected ($failed -and $restored) $true 'возврата исходного типа запуска при отказе службы'
+}
+'PASS: восстановление отключённой службы Shared PC и сохранение результата.'
 
 # Имитируется обрыв после принятого запроса. Проверяется настоящий формат файлов,
 # ACL и сеть Windows в этом тесте не используются.

@@ -22,6 +22,8 @@ PWSH_MSI = f"PowerShell-{PWSH_VERSION}-win-x64.msi"
 PWSH_SHA256 = "7d8daea48b450d4d62fcd1ac4d6faa7ac2db5e11aba5061ee81b7496adca8c07"
 # https://github.com/windirstat/windirstat/releases/tag/release/v2.9.3
 WINDIRSTAT_MSI = "WinDirStat-2.9.3-x64.msi"
+EDGE_MSI = "MicrosoftEdgeEnterprise-158.0.4370.45-x64.msi"
+EDGE_SHA256 = "8bfccaf626627e37b72e3e57108530b1479fac5710f939e528866cc1095ca172"
 WINDIRSTAT_SHA256 = "96c4c4beb63c7c5ad6b1a206f96560d7a9a2b6063f3cd175a82f392977a9af5d"
 SOURCES = (
     "setup/Prepare-ExamLab.ps1",
@@ -78,6 +80,8 @@ def published_tools(git, revision, tools_dir):
         raise ValueError(f"{PWSH_MSI} не соответствует SHA-256 опубликованного выпуска PowerShell")
     if WINDIRSTAT_MSI in hashes and hashes[WINDIRSTAT_MSI] != WINDIRSTAT_SHA256:
         raise ValueError(f"{WINDIRSTAT_MSI} не соответствует SHA-256 опубликованного выпуска WinDirStat")
+    if EDGE_MSI in hashes and hashes[EDGE_MSI] != EDGE_SHA256:
+        raise ValueError(f"{EDGE_MSI} не соответствует SHA-256 опубликованного выпуска Edge")
     return hashes
 
 
@@ -202,6 +206,18 @@ def main():
     revision = git("rev-parse", "--verify", "--end-of-options", f"{args.revision}^{{commit}}").decode("ascii").strip()
     trace_sources = TRACE_SOURCES if git("ls-tree", revision, "windows/trace") else LEGACY_TRACE_SOURCES
     files = {path: git("show", f"{revision}:{path}") for path in (*SOURCES, *trace_sources)}
+    accounts_path = "windows/ExamLab.LocalAccounts.ps1"
+    sign_in_policy_path = "setup/ExamLabSignInPolicy.ps1"
+    winrm_setup_path = "setup/Prepare-ExamLabWinRM.ps1"
+    if git("ls-tree", revision, winrm_setup_path):
+        files[winrm_setup_path] = git("show", f"{revision}:{winrm_setup_path}")
+    local_accounts = ""
+    if git("ls-tree", revision, accounts_path):
+        files[accounts_path] = git("show", f"{revision}:{accounts_path}")
+        local_accounts = files[accounts_path].decode("utf-8-sig") + "\n"
+    sign_in_policy = ""
+    if git("ls-tree", revision, sign_in_policy_path):
+        sign_in_policy = git("show", f"{revision}:{sign_in_policy_path}").decode("utf-8-sig")
     files["windows/file-trace-exam.txt"] = args.file_trace_exam.encode("utf-8")
     response_pin = re.search(rb"(?m)^\$expectedResponseSha256 = '([0-9A-F]{64})'\r?$",
                              files["setup/Install-ExamLabWazuh.ps1"])
@@ -263,8 +279,9 @@ def main():
         "PFE_URL": f"{tools_url}/PolicyFileEditor-3.0.1.zip",
         "WAZUH_URL": f"{tools_url}/wazuh-agent-4.14.10-1.msi",
         "MOODLE_ACTIVITY_URL": args.moodle_activity_url,
-        "MAINTENANCE_CORE": files["setup/ExamLabMaintenance.Core.ps1"].decode("utf-8-sig"),
+        "MAINTENANCE_CORE": local_accounts + files["setup/ExamLabMaintenance.Core.ps1"].decode("utf-8-sig"),
         "ENROLLMENT_CORE": files["setup/ExamLabEnrollment.ps1"].decode("utf-8-sig"),
+        "SIGN_IN_POLICY": sign_in_policy,
     })
     load_roots = "\n    ".join(
         "$examLabStartCertificates.Add((ConvertFrom-PinnedRoot "
@@ -312,15 +329,24 @@ def main():
         "BUNDLE_SHA256": digest,
         "BOOTSTRAP_TOOLS": "@(" + ", ".join(bootstrap_tools) + ")",
         "EARLY_CHECK_PAYLOAD": bootstrap_payload("EARLY_CHECK", files["setup/Prepare-ExamLab.ps1"]),
+        "EDGE_REQUIRED": "$true" if args.moodle_activity_url else "$false",
+        "SIGN_IN_POLICY": sign_in_policy,
     }
     if "@BOOTSTRAP_PRIVATE_PATHS@" in (native or cmd):
-        cmd_substitutions["BOOTSTRAP_PRIVATE_PATHS"] = bootstrap_private_paths(files["setup/ExamLabMaintenance.Core.ps1"])
+        cmd_substitutions["BOOTSTRAP_PRIVATE_PATHS"] = local_accounts + bootstrap_private_paths(
+            files["setup/ExamLabMaintenance.Core.ps1"]
+        )
+    if "@BOOTSTRAP_NATIVE_CS@" in native:
+        cmd_substitutions["BOOTSTRAP_NATIVE_CS"] = git(
+            "show", f"{revision}:setup/ExamLab.Bootstrap.Native.cs"
+        ).decode("utf-8-sig").rstrip()
     if "@INVENTORY_PAYLOAD@" in cmd:
         inventory = git("show", f"{revision}:setup/ExamLabInventory.ps1")
         cmd_substitutions["INVENTORY_PAYLOAD"] = bootstrap_payload("INVENTORY", inventory)
         cmd_substitutions["CHECK_ONLY"] = "$false"
         cmd_substitutions["BOOTSTRAP_ARGUMENTS"] = "\n".join(
-            f'set "EXAMLAB_ARG{number}=%~{number}"' for number in range(1, 5)
+            f'set "EXAMLAB_ARG{number}=%~{number}"'
+            for number in range(1, 6 if "$env:EXAMLAB_ARG5" in native else 5)
         )
     if native:
         cmd_substitutions["NATIVE_SCRIPT"] = fill_template(native, cmd_substitutions)

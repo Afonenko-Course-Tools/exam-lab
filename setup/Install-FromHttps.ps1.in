@@ -17,6 +17,7 @@
     Add-Type -AssemblyName System.Diagnostics.EventLog
     @MAINTENANCE_CORE@
     @ENROLLMENT_CORE@
+    @SIGN_IN_POLICY@
 
     function Add-InstallPhase([string]$Phase) {
         try {
@@ -30,14 +31,94 @@
             Set-Content -LiteralPath (Join-Path $diagnosticReport $Name) -Encoding utf8
     }
 
-    function Invoke-Setup([string]$Name, [string[]]$Arguments, [ref]$RestartRequired) {
+    function Start-PilotSharedPCService {
+        $name = 'dmwappushservice'
+        $service = Get-Service -Name $name
+        $previousStartType = [string]$service.StartType
+        $previousStatus = [string]$service.Status
+        $changed = $false
+        try {
+            if ($previousStartType -eq 'Disabled') {
+                Write-Warning "Re-enabling Windows device management service $name for Shared PC."
+                Set-Service -Name $name -StartupType Manual
+                $changed = $true
+            }
+            if ($previousStatus -ne 'Running') {
+                Start-Service -Name $name
+                (Get-Service -Name $name).WaitForStatus('Running', [TimeSpan]::FromSeconds(15))
+            }
+        } catch {
+            if ($changed -and (Get-Service -Name $name).Status -eq 'Stopped') {
+                Set-Service -Name $name -StartupType Disabled
+            }
+            throw
+        } finally {
+            $current = Get-Service -Name $name
+            Save-InstallReport 'shared-pc-service.json' ([ordered]@{
+                Name=$name; PreviousStartType=$previousStartType; PreviousStatus=$previousStatus
+                StartType=[string]$current.StartType; Status=[string]$current.Status
+            })
+        }
+    }
+
+    function Set-PilotSignInPolicy([string]$LgpoPath) {
+        $before = Get-ExamLabSignInPolicy
+        $policy = [ordered]@{
+            Before=$before; After=$before; Status='NeedsReview'; Error=$null
+            ScreenProbed=$false; GuestSignOutProbed=$false
+        }
+        try {
+            if ($before.Status -eq 'Hidden') {
+                Assert-ExamLabProtectedPath $LgpoPath
+                $signature = Get-AuthenticodeSignature -LiteralPath $LgpoPath
+                if ($signature.Status -ne 'Valid' -or
+                    $signature.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation') {
+                    throw 'Microsoft signature on LGPO.exe could not be verified.'
+                }
+                $template = Join-Path $stage 'sign-in-visibility.inf'
+                [IO.File]::WriteAllLines($template, [string[]]@(
+                    '[Unicode]'
+                    'Unicode=yes'
+                    '[Version]'
+                    'signature="$CHICAGO$"'
+                    'Revision=1'
+                    '[Registry Values]'
+                    'MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System\DontDisplayLastUserName=4,0'
+                ), [Text.Encoding]::Unicode)
+                Add-ExamLabInstallResidual 'Local sign-in visibility' 'Verify the Windows sign-in setting after interruption.'
+                $PSNativeCommandUseErrorActionPreference = $false
+                & $LgpoPath /s $template 2>&1 | ForEach-Object { [string]$_ } |
+                    Tee-Object -FilePath (Join-Path $diagnosticReport 'sign-in-lgpo.log') | Out-Host
+                if ($LASTEXITCODE -ne 0) { throw "LGPO returned exit code $LASTEXITCODE." }
+                $policy.After = Get-ExamLabSignInPolicy
+                if ($policy.After.Status -ne 'Shown') {
+                    throw 'Windows did not confirm the sign-in policy change.'
+                }
+                $policy.Status = 'Applied'
+            } elseif ($before.Status -in 'Shown','NotConfigured') {
+                $policy.Status = 'Unchanged'
+            } else {
+                throw "Unable to confirm the sign-in policy state ($($before.Status)). $($before.Error)"
+            }
+            Write-Host "Sign-in policy: $($policy.Status)."
+        } catch {
+            $policy.After = Get-ExamLabSignInPolicy
+            $policy.Error = $_.Exception.Message
+            Write-Warning "Sign-in policy needs review. $($policy.Error)"
+        } finally { Save-InstallReport 'sign-in-policy.json' $policy }
+    }
+
+    function Invoke-Setup([string]$Name, [string[]]$Arguments, [ref]$RestartRequired, [switch]$WindowsPowerShell) {
         $step = [IO.Path]::GetFileNameWithoutExtension($Name)
         $log = Join-Path $diagnosticReport "$step.log"
         Add-InstallPhase $step
         $PSNativeCommandUseErrorActionPreference = $false
+        $engine = if ($WindowsPowerShell) {
+            Join-Path ([Environment]::GetFolderPath('System')) 'WindowsPowerShell\v1.0\powershell.exe'
+        } else { $examLabPowerShell }
         try {
             $env:EXAMLAB_DIAGNOSTICS_DIR = $diagnosticReport
-            & $examLabPowerShell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $setup $Name) @Arguments 2>&1 |
+            & $engine -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $setup $Name) @Arguments 2>&1 |
                 ForEach-Object { [string]$_ } | Tee-Object -FilePath $log | Out-Host
             $code = $LASTEXITCODE
         } finally { $env:EXAMLAB_DIAGNOSTICS_DIR = $diagnosticDirectory }
@@ -106,7 +187,9 @@
     function Install-PilotMoodleShortcut {
         $activity = '@MOODLE_ACTIVITY_URL@'
         if (-not $activity) { return }
-        $edge = Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Microsoft\Edge\Application\msedge.exe'
+        $software = Read-ExamLabProtectedJson $softwareReport
+        $edge = Join-Path $software.After.Edge.Selected.Path 'msedge.exe'
+        Assert-ExamLabProtectedPath $edge -Readable
         if (-not (Test-Path -LiteralPath $edge -PathType Leaf)) { throw 'Microsoft Edge is missing.' }
         $proxy = 'http://{0}:{1}' -f $pc.Network.ProxyEndpointIP, $pc.Network.ProxyEndpointPort
         $browserRoot = Join-Path $programFiles 'ExamLabBrowser'
@@ -164,9 +247,11 @@
         $alertRoot = Join-Path $programFiles 'ExamLabAlert'
         $alertKey = 'HKLM:\SOFTWARE\ExamLabAlertPilot'
         $alertSource = Join-Path $package 'windows\alert'
-        $files = @('ExamLabAlert.ps1', 'Show-ExamLabAlert.ps1', 'Test-ExamLabFileReadAudit.ps1', 'Wait-ExamLabFileRead.ps1')
+        $accountsFile = 'ExamLab.LocalAccounts.ps1'
+        $files = @($accountsFile, 'ExamLabAlert.ps1', 'Show-ExamLabAlert.ps1', 'Test-ExamLabFileReadAudit.ps1', 'Wait-ExamLabFileRead.ps1')
         $legacyHashes = @{
-            'ExamLabAlert.ps1' = '311EDA1DA36F26BC7A981174C89E3408A249FF803411399422BBC63E9A17C110'
+            'ExamLabAlert.ps1' = @('311EDA1DA36F26BC7A981174C89E3408A249FF803411399422BBC63E9A17C110',
+                'B314885A1629D6BD477357A4BFC632E0BDA02F90F91ABC7BE0DDD67F3D1D39EE')
             'Show-ExamLabAlert.ps1' = '09F809888C03D3A7BDF286118257537C77B4CE51025D7DEE12BA482523A08098'
         }
         $defined = (Test-Path -LiteralPath $alertKey) -and
@@ -182,13 +267,14 @@
         }
         Assert-ExamLabProtectedPath $alertRoot -Readable
         foreach ($name in $files) {
-            $source = Join-Path $alertSource $name
+            $source = if ($name -eq $accountsFile) { Join-Path $package "windows\$name" }
+                else { Join-Path $alertSource $name }
             $target = Join-Path $alertRoot $name
             if (Test-Path -LiteralPath $target) {
                 Assert-ExamLabProtectedPath $target -Readable
                 $installedHash = (Get-FileHash -LiteralPath $target).Hash
                 if ($installedHash -ceq (Get-FileHash -LiteralPath $source).Hash) { continue }
-                $legacy = $defined -and $legacyHashes[$name] -ceq $installedHash
+                $legacy = $defined -and $legacyHashes[$name] -ccontains $installedHash
                 if (-not $legacy -and -not (Test-ExamLabOwnedResource $ownership $alertRoot)) {
                     throw "The prior ExamLabAlert file differs: $name."
                 }
@@ -227,7 +313,9 @@
         $reportFile = Join-Path $diagnosticReport 'software.json'
         $errors = [Collections.Generic.List[string]]::new()
         try {
-            Invoke-Setup 'Prepare-ExamLab.ps1' @('-Action', 'Verify', '-HumanOutput', '-ReportPath', $reportFile)
+            $verifyArguments = @('-Action', 'Verify', '-HumanOutput', '-ReportPath', $reportFile)
+            if ('@MOODLE_ACTIVITY_URL@') { $verifyArguments += '-RequireEdge' }
+            Invoke-Setup 'Prepare-ExamLab.ps1' $verifyArguments
             Invoke-Setup 'Install-ExamLabIdea.ps1' @('-Verify', '-SoftwareReportPath', $reportFile)
         }
         catch { $errors.Add($_.Exception.Message) }
@@ -245,6 +333,7 @@
         Save-InstallReport 'verification.json' ([ordered]@{
             Release='@REVISION@'; Completion=$final; Tasks=$TaskChecks; Errors=$errors.ToArray()
             WazuhService=$(if ($wazuh) { [string]$wazuh.Status }); NetworkProbed=$false; GuestProbed=$false
+            SignInPolicy=(Get-ExamLabSignInPolicy)
         })
         if ($errors.Count) { throw ($errors -join ' ') }
         Write-Host 'The installed software, task definitions and completion receipt passed local verification.'
@@ -265,12 +354,19 @@
     $maintenance = $null
     $systemChanges = $false
     try {
-        if ($Action -eq 'Apply') {
+        if ($Action -in 'Apply', 'Cleanup') {
             $maintenance = Open-ExamLabMaintenanceLock
             Add-InstallPhase 'recover-interrupted-installation'
             $recovery = [Collections.Generic.List[object]]::new()
             try { Invoke-ExamLabInstallRecovery | ForEach-Object { $recovery.Add($_) } }
             finally { Save-InstallReport 'previous-attempt-recovery.json' ($recovery.ToArray()) }
+            if ($Clean -or $Action -eq 'Cleanup') {
+                Add-InstallPhase 'confirmed-cleanup'
+                $cleanup = [Collections.Generic.List[object]]::new()
+                try { Invoke-ExamLabConfirmedCleanup '@REVISION@' | ForEach-Object { $cleanup.Add($_) } }
+                finally { Save-InstallReport 'confirmed-cleanup.json' ($cleanup.ToArray()) }
+                if ($Action -eq 'Cleanup') { return }
+            }
         }
         $taskChecks = @(Get-ExamLabTaskCheck)
         Save-InstallReport 'task-checks-before.json' $taskChecks
@@ -288,6 +384,11 @@
         Assert-ExamLabArp $ownership
         $boot = $os.LastBootUpTime.ToUniversalTime().ToString('o')
         if ($ownership.RebootBootUtc -ceq $boot) { exit 3010 }
+        if (([uri]'@CONTROLLER_URL@').Host -eq '10.135.250.231') {
+            try {
+                Invoke-Setup 'Prepare-ExamLabWinRM.ps1' @('-ReportPath', (Join-Path $diagnosticReport 'winrm.json')) -WindowsPowerShell
+            } catch { Write-Warning "WinRM check could not complete: $($_.Exception.Message)" }
+        }
 
         $lgpoZip = Get-PublishedTool 'LGPO.zip'
         $pfeZip = Get-PublishedTool 'PolicyFileEditor-3.0.1.zip'
@@ -315,8 +416,9 @@
         $softwareReport = Join-Path $diagnosticReport 'software.json'
         $machineReport = Join-Path $diagnosticReport 'installation.json'
         $prepareArguments = @('-Action', 'Prepare', '-HumanOutput', '-ReportPath', $softwareReport,
-            '-CacheDirectory', $published, '-UsePublishedInstallers',
+            '-CacheDirectory', $published, '-UsePublishedInstallers', '-ResolveIdeaConflict',
             '-ExpectedPlanPath', (Join-Path $diagnosticReport 'early-check.json'))
+        if ('@MOODLE_ACTIVITY_URL@') { $prepareArguments += '-RequireEdge' }
         $restartRequired = $false
         Write-Host 'Checking and preparing IDEA, JDK, Git, and Gradle.'
         Invoke-Setup 'Prepare-ExamLab.ps1' $prepareArguments -RestartRequired ([ref]$restartRequired)
@@ -331,9 +433,11 @@
         Install-PilotGradleCache
         Invoke-Setup 'Install-ExamLabIdea.ps1' @('-SoftwareReportPath', $softwareReport,
             '-GradleCachePath', (Join-Path $programFiles 'ExamLabGradleCache'), '-GradleArchivePath', $gradleArchive)
-        foreach ($name in 'ExamLabIdea', 'ExamLabGradleCache') {
-            Save-ExamLabOwnedTree $ownership (Join-Path $programFiles $name)
-        }
+        $ideaRoot = Join-Path $programFiles 'ExamLabIdea'
+        $verifiedIdeaFiles = @('Install-ExamLabIdea.ps1', 'exam-lab-idea.json', 'gradle-9.8.2-bin.zip' |
+            ForEach-Object { Join-Path $ideaRoot $_ })
+        Save-ExamLabOwnedTree $ownership $ideaRoot -VerifiedFiles $verifiedIdeaFiles
+        Save-ExamLabOwnedTree $ownership (Join-Path $programFiles 'ExamLabGradleCache')
         Save-ExamLabOwnedFile $ownership (Join-Path ([Environment]::GetFolderPath('CommonDesktopDirectory')) 'ExamLab - IDEA.lnk')
 
         Add-InstallPhase 'enrollment-prerequisites'
@@ -379,14 +483,26 @@
         Add-InstallPhase 'register-alert-event-source'
         Add-ExamLabInstallResidual 'ExamLab alert' 'Verify the event source and alert configuration after interruption.'
         Set-UpAlert
+        Save-ExamLabOwnedTree $ownership (Join-Path $programFiles 'ExamLabAlert')
+        Save-ExamLabAlertRegistration $ownership
+        Save-ExamLabOwnership $ownership
         Add-ExamLabInstallResidual 'Wazuh agent' 'Verify the MSI installation and service state after interruption.'
         Invoke-Setup 'Install-ExamLabWazuh.ps1' @('-Action', 'Install', '-MsiPath', $msi, '-ManagerIPv4', $enrollment.ManagerIPv4,
             '-AgentKeyPath', $enrollment.WazuhKeyPath, '-UsePublishedInstallers')
+        Add-InstallPhase 'start-shared-pc-service'
+        Start-PilotSharedPCService
         Add-InstallPhase 'system-prepare'
         Add-ExamLabInstallResidual 'Shared PC' 'Verify the effective Shared PC policy after interruption.'
         $before = [IO.File]::GetLastWriteTimeUtc((Join-Path $examLabStatePath 'prepare.log'))
         try { $prepared = Invoke-ExamLabSystemTask 'prepare' 610 }
-        finally { Copy-CurrentTaskReport 'prepare' $before }
+        finally {
+            Copy-CurrentTaskReport 'prepare' $before
+            try {
+                Get-ScheduledTaskInfo -TaskName 'ExamLab-Local-prepare' -TaskPath '\' |
+                    Select-Object LastRunTime, LastTaskResult, NumberOfMissedRuns |
+                    ForEach-Object { Save-InstallReport 'prepare-task-result.json' $_ }
+            } catch { Write-Warning "Could not read the prepare task result: $_" }
+        }
         if ($prepared.Prepared -ne $true -or $prepared.SharedPCTargetMatches -ne $true -or $prepared.Conflicts.Count) {
             throw 'Shared PC preparation is unconfirmed. See system-prepare.log.'
         }
@@ -398,6 +514,8 @@
             $normal.Conflicts.Count -or $normal.Normal.Collection.Errors.Count) {
             throw 'Local normal was not verified. See system-normal.log.'
         }
+        Add-InstallPhase 'configure-sign-in-visibility'
+        Set-PilotSignInPolicy $lgpo.FullName
         Add-InstallPhase 'publish-local-installation'
         Install-PilotMoodleShortcut
         Save-ExamLabOwnedTree $ownership $examLabCodePath $verifiedCode

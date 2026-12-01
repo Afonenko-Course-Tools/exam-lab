@@ -56,6 +56,7 @@ Windows-сценарий работает с локальными идентиф
 $dir = Join-Path $env:ProgramFiles 'ExamLabAlert'
 New-Item -ItemType Directory -Path $dir -ErrorAction Stop
 Copy-Item .\windows\alert\*.ps1 -Destination $dir
+Copy-Item .\windows\ExamLab.LocalAccounts.ps1 -Destination $dir
 & "$dir\ExamLabAlert.ps1" -Action Initialize
 icacls $dir
 icacls "$dir\Private"

@@ -257,6 +257,7 @@ $lines = @(
             'Общий план программ недоступен. Сведения из реестра установок сохранены в архиве.'
         } else {
             $softwareNames = [ordered]@{ IDEA='IntelliJ IDEA'; JDK='Java / JDK'; Git='Git'; Gradle='Gradle'; WinDirStat='WinDirStat' }
+            if ($check.Before.PSObject.Properties['Edge']) { $softwareNames.Edge='Microsoft Edge' }
             foreach ($kind in $softwareNames.Keys) {
                 $tool = $check.Before.$kind
                 $name = $softwareNames[$kind]
@@ -276,6 +277,7 @@ $lines = @(
                 $operation = switch ($step.Operation) {
                     'Keep' { 'сохранить' }
                     'Install' { 'установить' }
+                    'Replace' { "заменить конфликтующий экземпляр $($step.Replacement.Path)" }
                     'Block' { 'нужно решение администратора' }
                     default { $step.Operation }
                 }
@@ -316,6 +318,34 @@ $lines = @(
         ) | Where-Object { $_ }
         if ($reasons) { $reasons } elseif ($CheckExit -eq 0) { 'Проверка предпосылок завершена.' }
         else { 'См. подробный отчёт и дисковую оценку.' }
+    }
+    Section 'Признаки прошлых отказов установки' {
+        $seat = Read-Report 'seat-preflight.json'
+        if (-not $seat) { 'Дополнительная диагностика места недоступна.'; return }
+        foreach ($finding in $seat.Findings) {
+            switch ($finding) {
+                'NonAdminProfilesLoaded' { 'Загружены профили обычных пользователей. Для подготовки Shared PC требуется выйти из этих сеансов.' }
+                'WindowsSetupAccountActive' { 'Учётная запись установки Windows defaultuser0 включена или её профиль загружен.' }
+                'PreviousPrepareTerminated' { 'Предыдущий запуск prepare был остановлен планировщиком.' }
+                'SharedPCServiceDisabled' { 'Системная служба dmwappushservice отключена. Apply восстановит её запуск перед подготовкой Shared PC.' }
+                'PreviousInstallRecoveryPending' { 'Найден журнал незавершённой установки ExamLab.' }
+                'IdeaInstallerSharingViolation' { 'При чтении установщика IDEA обнаружена блокировка файла.' }
+                'ReleaseDownloadUnavailable' { 'Доступ к загрузке комплекта по HTTPS не подтверждён.' }
+            }
+        }
+        if ($seat.SharedPC.Status -eq 'Unavailable') { 'В этом сеансе не удалось прочитать экземпляр Shared PC.' }
+        if ($seat.PSObject.Properties['SignInPolicy']) {
+            switch ($seat.SignInPolicy.Status) {
+                'Hidden' { 'Политика Windows скрывает плитку последнего вошедшего пользователя.' }
+                'Shown' { 'Политика Windows разрешает показ плитки последнего вошедшего пользователя.' }
+                'NotConfigured' { 'Политика скрытия последнего вошедшего пользователя не задана.' }
+                default { 'Параметр показа последнего вошедшего пользователя требует проверки.' }
+            }
+        }
+        if ($seat.LocalPolicy.Status -eq 'Observed' -and $seat.LocalPolicy.Value.MachineRegistryPolBytes -gt 8) {
+            'Найдена машинная Registry.pol. Установщик допускает только проверенный шаблон. SHA-256 указан в seat-preflight.json, если файл доступен для чтения.'
+        }
+        'В seat-preflight.json сохранены результаты чтения. Допуск регистрации, SYSTEM-задача prepare и режим контрольной требуют отдельной проверки.'
     }
 )
 

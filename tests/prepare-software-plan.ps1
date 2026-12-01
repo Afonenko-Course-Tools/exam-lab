@@ -17,10 +17,17 @@ function Test-TrustedExecutable([string]$Path, [switch]$ParentTrusted) { $true }
 function Get-ItemProperty { [CmdletBinding()]param([string]$Path) }
 function Get-Command { [CmdletBinding()]param([string[]]$Name, [string]$CommandType, [switch]$All) }
 function Get-UninstallEntries { $registeredFixture }
+function Get-CimInstance {
+    [CmdletBinding()]param([string]$ClassName, [string[]]$Property, [int]$OperationTimeoutSec)
+    if ($ClassName -ne 'Win32_PhysicalMemory' -or $Property -ne 'Capacity') { throw 'Unexpected CIM query.' }
+    if ($memoryQueryFails) { throw 'Simulated CIM error.' }
+    foreach ($capacity in $moduleCapacities) { [pscustomobject]@{ Capacity=$capacity } }
+}
 function Invoke-Native { throw 'План запустил программу вместо чтения метаданных.' }
 function Get-Item([string]$LiteralPath) {
     if ($LiteralPath -eq $gitBinaryFixture) { return [pscustomobject]@{ VersionInfo=$gitVersionFixture } }
     if ($LiteralPath -eq $winDirStatBinaryFixture) { return [pscustomobject]@{ VersionInfo=$winDirStatVersionFixture } }
+    if ($LiteralPath -eq $edgeBinaryFixture) { return [pscustomobject]@{ VersionInfo=[pscustomobject]@{ ProductVersion=$pins.Edge.Version } } }
     Microsoft.PowerShell.Management\Get-Item -LiteralPath $LiteralPath
 }
 
@@ -53,12 +60,54 @@ if ($warnings.Count -ne 1 -or $warnings[0] -isnot [Management.Automation.Warning
 }
 'PASS Место: Check предупреждает, Apply блокируется только ниже размера временных копий.'
 
-$UsePublishedInstallers = $InstallAlongside = $false
+$memoryQueryFails = $false
+foreach ($test in @(
+    @{ Modules=@(4GB); ExpectedBytes=4GB; Status='Insufficient' },
+    @{ Modules=@(4GB, 4GB); ExpectedBytes=8GB; Status='Sufficient' },
+    @{ Modules=@(16GB); ExpectedBytes=16GB; Status='Sufficient' },
+    @{ Modules=@(); ExpectedBytes=$null; Status='Unknown' },
+    @{ Modules=@(8GB, 0); ExpectedBytes=$null; Status='Unknown' }
+)) {
+    $moduleCapacities = $test.Modules
+    $memory = Get-PhysicalMemoryAssessment
+    if ($memory.Status -ne $test.Status -or $memory.InstalledBytes -ne $test.ExpectedBytes -or
+        $memory.MinimumBytes -ne 8GB -or ($memory.Status -ne 'Sufficient' -and -not $memory.Detail)) {
+        throw "Некорректная оценка установленной памяти: $($memory | ConvertTo-Json -Compress)."
+    }
+}
+$memoryQueryFails = $true
+if ((Get-PhysicalMemoryAssessment).Status -ne 'Unknown') { throw 'Ошибка CIM должна остаться в отчёте.' }
+'PASS ОЗУ: 4 ГиБ отклоняются, 8 и 16 ГиБ проходят, недоступная ёмкость отмечается отдельно.'
+
+$ideaSource = Join-Path $PSScriptRoot '../setup/Install-ExamLabIdea.ps1'
+$ideaAst = [Management.Automation.Language.Parser]::ParseFile($ideaSource, [ref]$null, [ref]$parseErrors)
+if ($parseErrors.Count) { throw ($parseErrors | Out-String) }
+foreach ($node in $ideaAst.EndBlock.Statements | Where-Object {
+    $_ -is [Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -in 'Test-ManagedIdeaConfig', 'Get-IdeaIntegrationRepair'
+}) {
+    . ([ScriptBlock]::Create($node.Extent.Text))
+}
+$config = [pscustomobject]@{ Schema=1; IdeaExecutable='C:\Program Files\JetBrains\bin\idea64.exe'
+    JdkHome='C:\Program Files\Java25'; GradleCache='C:\Program Files\ExamLabGradleCache'
+    GradleDistributionSHA256=('a' * 64) }
+if (-not (Test-ManagedIdeaConfig $config)) { throw 'Прежняя конфигурация IDEA не распознана.' }
+$repair = Get-IdeaIntegrationRepair $true $true $true $true $false
+if (-not $repair.Config -or $repair.Launcher -or $repair.Archive) {
+    throw 'Изменение пути JDK должно обновить только конфигурацию IDEA.'
+}
+$refused = $false
+try { $null = Get-IdeaIntegrationRepair $true $false $false $true $false }
+catch { $refused = $_.Exception.Message -like 'Cannot verify ownership*' }
+if (-not $refused) { throw 'Неподтверждённая установка IDEA была допущена к ремонту.' }
+'PASS IDEA: защищённая конфигурация обновляется отдельно, неподтверждённая установка остаётся на месте.'
+
+$UsePublishedInstallers = $InstallAlongside = $ResolveIdeaConflict = $RequireEdge = $false
 $IdeaPath = $JdkPath = $GitPath = $GradlePath = $ReplaceIdeaPath = $null
 $installOrder = @('JDK', 'Git', 'IDEA', 'Gradle', 'WinDirStat')
 $registeredFixture = @()
 $gitBinaryFixture = $gitVersionFixture = $null
 $winDirStatBinaryFixture = $winDirStatVersionFixture = $null
+$edgeBinaryFixture = $null
 $previous = @{}
 $temporary = Join-Path ([IO.Path]::GetTempPath()) ('exam-lab-software-plan-' + [Guid]::NewGuid().ToString('N'))
 foreach ($name in 'ProgramFiles', 'LOCALAPPDATA', 'JAVA_HOME', 'GRADLE_HOME') {
@@ -140,6 +189,28 @@ try {
     }
     'PASS Git: версия PE с суффиксом .windows.1 распознана, экземпляр сохранён.'
 
+    & {
+        function Get-IdeaReplacement($Inventory, [string]$Path) {
+            [pscustomobject]@{ Path=$Path; Version='2024.3' }
+        }
+        $ResolveIdeaConflict = $true
+        $target = "$env:ProgramFiles\JetBrains\IntelliJ IDEA Community Edition 2025.2.6.4"
+        [void][IO.Directory]::CreateDirectory($target.Replace('\', [IO.Path]::DirectorySeparatorChar))
+        $inventory.IDEA = [pscustomobject]@{ State='Conflict'; Selected=$null; ExplicitPath=$false
+            Candidates=@([pscustomobject]@{ Path=$target; Version='2024.3'; Compatible=$false }) }
+        $plan = Get-SoftwarePlan $inventory
+        $entry = $plan.Actions | Where-Object Name -eq IDEA
+        if ($entry.Operation -ne 'Replace' -or $entry.Replacement.Path -ne $target -or $plan.Blockers.Count) {
+            throw 'Проверенная замена IDEA должна быть допустима и при совпадении каталога.'
+        }
+        $inventory.IDEA.Candidates += [pscustomobject]@{ Path="$target-alt"; Version='2023.3'; Compatible=$false }
+        $plan = Get-SoftwarePlan $inventory
+        if (($plan.Actions | Where-Object Name -eq IDEA).Operation -ne 'Block') {
+            throw 'Автоматический выбор не должен удалять один из нескольких кандидатов.'
+        }
+    }
+    'PASS IDEA: проверенная замена по одному пути и отказ при нескольких кандидатах.'
+
     $winDirStatVersionFixture = [pscustomobject]@{ ProductVersion='2.9.2'; FileVersion='2.9.2.0' }
     $plan = Get-SoftwarePlan (Get-Inventory)
     $winDirStat = $plan.Actions | Where-Object Name -eq WinDirStat
@@ -147,6 +218,23 @@ try {
         throw 'Несовместимая существующая версия WinDirStat должна блокировать автоматическую замену.'
     }
     'PASS WinDirStat: прежняя неподходящая версия сохраняется, требуется проверка администратора.'
+
+    $winDirStatVersionFixture.ProductVersion=$pins.WinDirStat.Version
+    $RequireEdge=$true
+    $installOrder += 'Edge'
+    function Get-EdgeDestination { Join-Path $env:ProgramFiles 'Microsoft/Edge/Application' }
+    $plan = Get-SoftwarePlan (Get-Inventory)
+    if (($plan.Actions | Where-Object Name -eq Edge).Operation -ne 'Install' -or
+        ($plan.Packages | Where-Object Name -eq Edge).SHA256 -ne $pins.Edge.Hash) {
+        throw 'Для отсутствующего Edge должен быть запланирован закреплённый MSI.'
+    }
+    $edgeBinaryFixture = Join-Path (Get-EdgeDestination) 'msedge.exe'
+    New-FixtureFile $edgeBinaryFixture
+    $plan = Get-SoftwarePlan (Get-Inventory)
+    if (($plan.Actions | Where-Object Name -eq Edge).Operation -ne 'Keep' -or $plan.Packages.Count) {
+        throw 'Установленный Edge не должен загружаться повторно.'
+    }
+    'PASS Edge: официальный MSI планируется только при отсутствии браузера.'
 } finally {
     foreach ($name in $previous.Keys) { [Environment]::SetEnvironmentVariable($name, $previous[$name]) }
     if (Test-Path -LiteralPath $temporary) { Remove-Item -LiteralPath $temporary -Recurse -Force }
