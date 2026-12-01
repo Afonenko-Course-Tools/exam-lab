@@ -207,6 +207,7 @@ def main():
     trace_sources = TRACE_SOURCES if git("ls-tree", revision, "windows/trace") else LEGACY_TRACE_SOURCES
     files = {path: git("show", f"{revision}:{path}") for path in (*SOURCES, *trace_sources)}
     accounts_path = "windows/ExamLab.LocalAccounts.ps1"
+    sign_in_policy_path = "setup/ExamLabSignInPolicy.ps1"
     winrm_setup_path = "setup/Prepare-ExamLabWinRM.ps1"
     if git("ls-tree", revision, winrm_setup_path):
         files[winrm_setup_path] = git("show", f"{revision}:{winrm_setup_path}")
@@ -214,6 +215,9 @@ def main():
     if git("ls-tree", revision, accounts_path):
         files[accounts_path] = git("show", f"{revision}:{accounts_path}")
         local_accounts = files[accounts_path].decode("utf-8-sig") + "\n"
+    sign_in_policy = ""
+    if git("ls-tree", revision, sign_in_policy_path):
+        sign_in_policy = git("show", f"{revision}:{sign_in_policy_path}").decode("utf-8-sig")
     files["windows/file-trace-exam.txt"] = args.file_trace_exam.encode("utf-8")
     response_pin = re.search(rb"(?m)^\$expectedResponseSha256 = '([0-9A-F]{64})'\r?$",
                              files["setup/Install-ExamLabWazuh.ps1"])
@@ -277,6 +281,7 @@ def main():
         "MOODLE_ACTIVITY_URL": args.moodle_activity_url,
         "MAINTENANCE_CORE": local_accounts + files["setup/ExamLabMaintenance.Core.ps1"].decode("utf-8-sig"),
         "ENROLLMENT_CORE": files["setup/ExamLabEnrollment.ps1"].decode("utf-8-sig"),
+        "SIGN_IN_POLICY": sign_in_policy,
     })
     load_roots = "\n    ".join(
         "$examLabStartCertificates.Add((ConvertFrom-PinnedRoot "
@@ -325,6 +330,7 @@ def main():
         "BOOTSTRAP_TOOLS": "@(" + ", ".join(bootstrap_tools) + ")",
         "EARLY_CHECK_PAYLOAD": bootstrap_payload("EARLY_CHECK", files["setup/Prepare-ExamLab.ps1"]),
         "EDGE_REQUIRED": "$true" if args.moodle_activity_url else "$false",
+        "SIGN_IN_POLICY": sign_in_policy,
     }
     if "@BOOTSTRAP_PRIVATE_PATHS@" in (native or cmd):
         cmd_substitutions["BOOTSTRAP_PRIVATE_PATHS"] = local_accounts + bootstrap_private_paths(

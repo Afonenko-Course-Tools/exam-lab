@@ -334,6 +334,14 @@ $lines = @(
             }
         }
         if ($seat.SharedPC.Status -eq 'Unavailable') { 'В этом сеансе не удалось прочитать экземпляр Shared PC.' }
+        if ($seat.PSObject.Properties['SignInPolicy']) {
+            switch ($seat.SignInPolicy.Status) {
+                'Hidden' { 'Политика Windows скрывает плитку последнего вошедшего пользователя.' }
+                'Shown' { 'Политика Windows разрешает показ плитки последнего вошедшего пользователя.' }
+                'NotConfigured' { 'Политика скрытия последнего вошедшего пользователя не задана.' }
+                default { 'Параметр показа последнего вошедшего пользователя требует проверки.' }
+            }
+        }
         if ($seat.LocalPolicy.Status -eq 'Observed' -and $seat.LocalPolicy.Value.MachineRegistryPolBytes -gt 8) {
             'Найдена машинная Registry.pol. Установщик допускает только проверенный шаблон. SHA-256 указан в seat-preflight.json, если файл доступен для чтения.'
         }

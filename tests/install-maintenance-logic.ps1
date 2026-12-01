@@ -49,8 +49,10 @@ Assert-Expected (Test-ExamLabStoppedAssignment $state) $false 'неизвест�
 
 $path = Join-Path $PSScriptRoot '..\setup\Install-FromHttps.ps1.in'
 $enrollment = Join-Path $PSScriptRoot '..\setup\ExamLabEnrollment.ps1'
+$signIn = Join-Path $PSScriptRoot '..\setup\ExamLabSignInPolicy.ps1'
 $rendered = [IO.File]::ReadAllText($path).Replace('@MAINTENANCE_CORE@', [IO.File]::ReadAllText($core)).
-    Replace('@ENROLLMENT_CORE@', [IO.File]::ReadAllText($enrollment)).Replace('@TOOLS_SHA256@', '@{}')
+    Replace('@ENROLLMENT_CORE@', [IO.File]::ReadAllText($enrollment)).
+    Replace('@SIGN_IN_POLICY@', [IO.File]::ReadAllText($signIn)).Replace('@TOOLS_SHA256@', '@{}')
 $installerAst = [Management.Automation.Language.Parser]::ParseInput($rendered, [ref]$null, [ref]$errors)
 if ($errors.Count) { throw ($errors | Out-String) }
 'PASS: защитный переход и синтаксис шаблона установки.'

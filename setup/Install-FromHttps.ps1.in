@@ -17,6 +17,7 @@
     Add-Type -AssemblyName System.Diagnostics.EventLog
     @MAINTENANCE_CORE@
     @ENROLLMENT_CORE@
+    @SIGN_IN_POLICY@
 
     function Add-InstallPhase([string]$Phase) {
         try {
@@ -58,6 +59,53 @@
                 StartType=[string]$current.StartType; Status=[string]$current.Status
             })
         }
+    }
+
+    function Set-PilotSignInPolicy([string]$LgpoPath) {
+        $before = Get-ExamLabSignInPolicy
+        $policy = [ordered]@{
+            Before=$before; After=$before; Status='NeedsReview'; Error=$null
+            ScreenProbed=$false; GuestSignOutProbed=$false
+        }
+        try {
+            if ($before.Status -eq 'Hidden') {
+                Assert-ExamLabProtectedPath $LgpoPath
+                $signature = Get-AuthenticodeSignature -LiteralPath $LgpoPath
+                if ($signature.Status -ne 'Valid' -or
+                    $signature.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation') {
+                    throw 'Microsoft signature on LGPO.exe could not be verified.'
+                }
+                $template = Join-Path $stage 'sign-in-visibility.inf'
+                [IO.File]::WriteAllLines($template, [string[]]@(
+                    '[Unicode]'
+                    'Unicode=yes'
+                    '[Version]'
+                    'signature="$CHICAGO$"'
+                    'Revision=1'
+                    '[Registry Values]'
+                    'MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System\DontDisplayLastUserName=4,0'
+                ), [Text.Encoding]::Unicode)
+                Add-ExamLabInstallResidual 'Local sign-in visibility' 'Verify the Windows sign-in setting after interruption.'
+                $PSNativeCommandUseErrorActionPreference = $false
+                & $LgpoPath /s $template 2>&1 | ForEach-Object { [string]$_ } |
+                    Tee-Object -FilePath (Join-Path $diagnosticReport 'sign-in-lgpo.log') | Out-Host
+                if ($LASTEXITCODE -ne 0) { throw "LGPO returned exit code $LASTEXITCODE." }
+                $policy.After = Get-ExamLabSignInPolicy
+                if ($policy.After.Status -ne 'Shown') {
+                    throw 'Windows did not confirm the sign-in policy change.'
+                }
+                $policy.Status = 'Applied'
+            } elseif ($before.Status -in 'Shown','NotConfigured') {
+                $policy.Status = 'Unchanged'
+            } else {
+                throw "Unable to confirm the sign-in policy state ($($before.Status)). $($before.Error)"
+            }
+            Write-Host "Sign-in policy: $($policy.Status)."
+        } catch {
+            $policy.After = Get-ExamLabSignInPolicy
+            $policy.Error = $_.Exception.Message
+            Write-Warning "Sign-in policy needs review. $($policy.Error)"
+        } finally { Save-InstallReport 'sign-in-policy.json' $policy }
     }
 
     function Invoke-Setup([string]$Name, [string[]]$Arguments, [ref]$RestartRequired, [switch]$WindowsPowerShell) {
@@ -285,6 +333,7 @@
         Save-InstallReport 'verification.json' ([ordered]@{
             Release='@REVISION@'; Completion=$final; Tasks=$TaskChecks; Errors=$errors.ToArray()
             WazuhService=$(if ($wazuh) { [string]$wazuh.Status }); NetworkProbed=$false; GuestProbed=$false
+            SignInPolicy=(Get-ExamLabSignInPolicy)
         })
         if ($errors.Count) { throw ($errors -join ' ') }
         Write-Host 'The installed software, task definitions and completion receipt passed local verification.'
@@ -465,6 +514,8 @@
             $normal.Conflicts.Count -or $normal.Normal.Collection.Errors.Count) {
             throw 'Local normal was not verified. See system-normal.log.'
         }
+        Add-InstallPhase 'configure-sign-in-visibility'
+        Set-PilotSignInPolicy $lgpo.FullName
         Add-InstallPhase 'publish-local-installation'
         Install-PilotMoodleShortcut
         Save-ExamLabOwnedTree $ownership $examLabCodePath $verifiedCode

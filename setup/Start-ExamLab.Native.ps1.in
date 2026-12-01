@@ -46,6 +46,7 @@ if (-not $admin -and ($action -ne 'Check' -or $clean)) {
 }
 
 @BOOTSTRAP_PRIVATE_PATHS@
+@SIGN_IN_POLICY@
 
 $release = '@REVISION@'
 $baseUrl = '@PREFETCH_BASE_URL@'
@@ -933,23 +934,43 @@ function Read-ExamLabRecordedMode {
     }
 }
 
-function Save-ExamLabSeatPreflight {
-    $data = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'ExamLab'
-    $members = Read-SeatEvidence {
+function Read-ExamLabSeatAccounts {
+    Read-SeatEvidence {
         $local = @(Get-LocalUser -ErrorAction Stop)
         $sids = @(Get-ExamLabAdministratorSids -CompilerTempPath $work)
-        $profiles = @(Get-CimInstance Win32_UserProfile -OperationTimeoutSec 10)
+        $profiles = @(Get-CimInstance Win32_UserProfile -Property SID,Loaded,Special,LocalPath -OperationTimeoutSec 10)
+        $loaded = @(Get-ExamLabLoadedNonAdminProfiles $profiles $local $sids)
         $setup = @($local | Where-Object Name -eq 'defaultuser0')
         [pscustomobject]@{
             DirectAdministratorSidCount=$sids.Count
             NonLocalAdministratorSidCount=@($sids | Where-Object { $_ -notin @($local.SID.Value) }).Count
-            LoadedNonAdminProfileCount=@(Get-ExamLabLoadedNonAdminProfiles $profiles $local $sids).Count
+            LoadedNonAdminProfileCount=$loaded.Count
+            LoadedNonAdminProfiles=$loaded
             DefaultUser0=@($setup | ForEach-Object {
                 $sid = $_.SID.Value
                 [pscustomobject]@{ Enabled=$_.Enabled; Loaded=@($profiles | Where-Object { $_.SID -eq $sid -and $_.Loaded }).Count -gt 0 }
             })
         }
     }
+}
+
+function Read-ExamLabSeatLocalInstall {
+    Read-SeatEvidence {
+        $data = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'ExamLab'
+        $enrollment = Join-Path $reports 'Enrollment'
+        [pscustomobject]@{
+            StateDirectoryVisible=Test-Path -LiteralPath $data -PathType Container
+            RecordedLocalMode=(Read-ExamLabRecordedMode)
+            PendingInstallJournalVisible=Test-Path -LiteralPath (Join-Path $reports 'installation-pending.json') -PathType Leaf
+            CompletionReportVisible=Test-Path -LiteralPath (Join-Path $reports 'install-final.json') -PathType Leaf
+            EnrollmentDirectoryVisible=Test-Path -LiteralPath $enrollment -PathType Container
+            EnrollmentRecordVisible=Test-Path -LiteralPath (Join-Path $enrollment 'enrollment.json') -PathType Leaf
+            WazuhService=[string](Get-Service WazuhSvc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Status)
+        }
+    }
+}
+
+function Save-ExamLabSeatPreflight($Members, $Installation) {
     $mdmService = Read-SeatEvidence {
         $service = Get-Service -Name 'dmwappushservice' -ErrorAction Stop
         [pscustomobject]@{ Name=$service.Name; StartType=[string]$service.StartType; Status=[string]$service.Status }
@@ -988,18 +1009,6 @@ function Save-ExamLabSeatPreflight {
                 MissedRuns=$_.NumberOfMissedRuns; ExecutionTimeLimit=$_.Definition.Settings.ExecutionTimeLimit }
         }
     }
-    $installation = Read-SeatEvidence {
-        $enrollment = Join-Path $reports 'Enrollment'
-        [pscustomobject]@{
-            StateDirectoryVisible=Test-Path -LiteralPath $data -PathType Container
-            RecordedLocalMode=(Read-ExamLabRecordedMode)
-            PendingInstallJournalVisible=Test-Path -LiteralPath (Join-Path $reports 'installation-pending.json') -PathType Leaf
-            CompletionReportVisible=Test-Path -LiteralPath (Join-Path $reports 'install-final.json') -PathType Leaf
-            EnrollmentDirectoryVisible=Test-Path -LiteralPath $enrollment -PathType Container
-            EnrollmentRecordVisible=Test-Path -LiteralPath (Join-Path $enrollment 'enrollment.json') -PathType Leaf
-            WazuhService=[string](Get-Service WazuhSvc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Status)
-        }
-    }
     $packages = Read-SeatEvidence {
         $idea = $tools | Where-Object Name -like 'ideaIC-*.exe'
         if ($admin -and (Test-Path -LiteralPath $cache -PathType Container)) {
@@ -1036,7 +1045,8 @@ function Save-ExamLabSeatPreflight {
     [ordered]@{
         Schema=1; Release=$release; Attempt=$attempt; ComputerName=[Environment]::MachineName
         ObservedUtc=[DateTime]::UtcNow; Elevated=$admin; Accounts=$members; SharedPC=$sharedPc; SharedPCService=$mdmService
-        LocalPolicy=$policy; ScheduledTasks=$tasks; LocalInstall=$installation; IdeaInstallers=$packages
+        LocalPolicy=$policy; SignInPolicy=(Get-ExamLabSignInPolicy)
+        ScheduledTasks=$tasks; LocalInstall=$installation; IdeaInstallers=$packages
         ReleaseDownload=$download; Findings=$findings; EnrollmentPermission='NotProbed'; PrepareAsSystem='NotRun'; ExamMode='NotRun'
     } | ConvertTo-Json -Depth 8 |
         Set-Content -LiteralPath (Join-Path $report 'seat-preflight.json') -Encoding UTF8
@@ -1079,17 +1089,24 @@ function Invoke-Bootstrap {
         }
     }
     $setupAccount = $null
-    $localAccounts = @()
-    $accountObservation = 'Unknown'
-    try {
-        $localAccounts = @(Get-LocalUser -ErrorAction Stop)
-        $placeholder = $localAccounts | Where-Object Name -eq 'defaultuser0'
-        if ($placeholder) {
-            $setupAccount = [pscustomobject]@{ Present=$true; Enabled=[bool]$placeholder.Enabled }
-            Write-Host 'Check: found the Windows Setup placeholder account. Enrollment will check Windows Setup state.'
-        } else { $setupAccount = [pscustomobject]@{ Present=$false; Enabled=$null } }
-        $accountObservation = 'Observed'
-    } catch { $accountObservation = "Unknown: $_" }
+    $accountObservation = 'NotProbed'
+    $members = $null
+    $installation = $null
+    if ($action -in 'Apply', 'Check') {
+        $members = Read-ExamLabSeatAccounts
+        $installation = Read-ExamLabSeatLocalInstall
+        try { Save-ExamLabSeatPreflight $members $installation }
+        catch { Write-Warning "Seat preflight unavailable: $_" }
+        if ($members.Status -eq 'Observed') {
+            $accountObservation = 'Observed'
+            $placeholder = $members.Value.DefaultUser0 | Select-Object -First 1
+            $setupAccount = [pscustomobject]@{ Present=[bool]$placeholder; Enabled=$null }
+            if ($placeholder) {
+                $setupAccount.Enabled = [bool]$placeholder.Enabled
+                Write-Host 'Check: found the Windows Setup placeholder account. Enrollment will check Windows Setup state.'
+            }
+        } else { $accountObservation = "Unknown: $($members.Error)" }
+    }
     $sessionResult = $null
     if ($action -eq 'Check' -or ($action -eq 'Apply' -and $checkExit -eq 0 -and -not $bootCheck.Count)) {
         $sessionResult = Invoke-ExamLabSessionPreflight -Apply:($action -eq 'Apply')
@@ -1101,20 +1118,19 @@ function Invoke-Bootstrap {
     $loadedProfiles = $null
     if ($action -in 'Apply', 'Check') {
         $profileClock = [Diagnostics.Stopwatch]::StartNew()
-        do {
-            $loadedProfiles = Read-SeatEvidence {
-                $sids = @(Get-ExamLabAdministratorSids -CompilerTempPath $work)
-                $profiles = @(Get-CimInstance Win32_UserProfile -Property SID,Loaded,Special,LocalPath -OperationTimeoutSec 8)
-                Get-ExamLabLoadedNonAdminProfiles $profiles $localAccounts $sids
-            }
-            if (-not ($sessionResult -and $sessionResult.Requested.Count -and -not $sessionResult.Error -and
-                $loadedProfiles.Status -eq 'Observed' -and $loadedProfiles.Value)) { break }
-            Start-Sleep -Milliseconds 500
-        } while ($profileClock.Elapsed.TotalSeconds -lt 20)
-        if ($loadedProfiles.Status -eq 'Observed' -and $loadedProfiles.Value) {
-            $mode = Read-SeatEvidence { Read-ExamLabRecordedMode }
-            if ($clean -or -not ($mode.Value -and $mode.Value.Prepared -is [bool] -and $mode.Value.Prepared)) {
-                $message = "Загружены обычные профили Windows: $($loadedProfiles.Value.Name -join ', '). Завершите их сеансы командой «Выйти». Затем войдите в Windows как администратор."
+        if ($sessionResult -and $sessionResult.Requested.Count -and -not $sessionResult.Error) {
+            do {
+                $members = Read-ExamLabSeatAccounts
+                if ($members.Status -ne 'Observed' -or -not $members.Value.LoadedNonAdminProfileCount) { break }
+                Start-Sleep -Milliseconds 500
+            } while ($profileClock.Elapsed.TotalSeconds -lt 20)
+        }
+        $current = if ($members.Status -eq 'Observed') { $members.Value.LoadedNonAdminProfiles } else { @() }
+        $loadedProfiles = [pscustomobject]@{ Status=$members.Status; Value=$current; Error=$members.Error }
+        if ($current) {
+            $mode = if ($installation.Status -eq 'Observed') { $installation.Value.RecordedLocalMode } else { $null }
+            if ($clean -or -not ($mode -and $mode.Prepared -is [bool] -and $mode.Prepared)) {
+                $message = "Загружены обычные профили Windows: $($current.Name -join ', '). Завершите их сеансы командой «Выйти». Затем войдите в Windows как администратор."
                 if ($action -eq 'Apply') { $bootCheck.Add($message) }
                 else { Write-Warning $message }
             }
@@ -1239,8 +1255,10 @@ try {
 } finally {
     if (Test-Path -LiteralPath $report) {
         if ($action -eq 'Check' -and -not $memoryBlocked) {
-            try { Save-ExamLabSeatPreflight }
-            catch { Write-Warning "Seat preflight unavailable: $_" }
+            if (-not (Test-Path -LiteralPath (Join-Path $report 'seat-preflight.json'))) {
+                try { Save-ExamLabSeatPreflight (Read-ExamLabSeatAccounts) (Read-ExamLabSeatLocalInstall) }
+                catch { Write-Warning "Seat preflight unavailable: $_" }
+            }
             Write-Host 'Собирается сводка Windows…'
             $inventoryReport = Join-Path $report 'inventory.txt'
             try { Invoke-ExamLabInventory $inventoryReport }
