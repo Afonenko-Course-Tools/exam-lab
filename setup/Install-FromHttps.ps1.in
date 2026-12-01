@@ -30,6 +30,36 @@
             Set-Content -LiteralPath (Join-Path $diagnosticReport $Name) -Encoding utf8
     }
 
+    function Start-PilotSharedPCService {
+        $name = 'dmwappushservice'
+        $service = Get-Service -Name $name
+        $previousStartType = [string]$service.StartType
+        $previousStatus = [string]$service.Status
+        $changed = $false
+        try {
+            if ($previousStartType -eq 'Disabled') {
+                Write-Warning "Re-enabling Windows device management service $name for Shared PC."
+                Set-Service -Name $name -StartupType Manual
+                $changed = $true
+            }
+            if ($previousStatus -ne 'Running') {
+                Start-Service -Name $name
+                (Get-Service -Name $name).WaitForStatus('Running', [TimeSpan]::FromSeconds(15))
+            }
+        } catch {
+            if ($changed -and (Get-Service -Name $name).Status -eq 'Stopped') {
+                Set-Service -Name $name -StartupType Disabled
+            }
+            throw
+        } finally {
+            $current = Get-Service -Name $name
+            Save-InstallReport 'shared-pc-service.json' ([ordered]@{
+                Name=$name; PreviousStartType=$previousStartType; PreviousStatus=$previousStatus
+                StartType=[string]$current.StartType; Status=[string]$current.Status
+            })
+        }
+    }
+
     function Invoke-Setup([string]$Name, [string[]]$Arguments, [ref]$RestartRequired) {
         $step = [IO.Path]::GetFileNameWithoutExtension($Name)
         $log = Join-Path $diagnosticReport "$step.log"
@@ -397,6 +427,8 @@
         Add-ExamLabInstallResidual 'Wazuh agent' 'Verify the MSI installation and service state after interruption.'
         Invoke-Setup 'Install-ExamLabWazuh.ps1' @('-Action', 'Install', '-MsiPath', $msi, '-ManagerIPv4', $enrollment.ManagerIPv4,
             '-AgentKeyPath', $enrollment.WazuhKeyPath, '-UsePublishedInstallers')
+        Add-InstallPhase 'start-shared-pc-service'
+        Start-PilotSharedPCService
         Add-InstallPhase 'system-prepare'
         Add-ExamLabInstallResidual 'Shared PC' 'Verify the effective Shared PC policy after interruption.'
         $before = [IO.File]::GetLastWriteTimeUtc((Join-Path $examLabStatePath 'prepare.log'))

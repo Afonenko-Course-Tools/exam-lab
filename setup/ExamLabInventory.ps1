@@ -326,12 +326,13 @@ $lines = @(
                 'NonAdminProfilesLoaded' { 'Загружены профили обычных пользователей. Для подготовки Shared PC требуется выйти из этих сеансов.' }
                 'WindowsSetupAccountActive' { 'Учётная запись установки Windows defaultuser0 включена или её профиль загружен.' }
                 'PreviousPrepareTerminated' { 'Предыдущий запуск prepare был остановлен планировщиком.' }
+                'SharedPCServiceDisabled' { 'Системная служба dmwappushservice отключена. Apply восстановит её запуск перед подготовкой Shared PC.' }
                 'PreviousInstallRecoveryPending' { 'Найден журнал незавершённой установки ExamLab.' }
                 'IdeaInstallerSharingViolation' { 'При чтении установщика IDEA обнаружена блокировка файла.' }
                 'ReleaseDownloadUnavailable' { 'Доступ к загрузке комплекта по HTTPS не подтверждён.' }
             }
         }
-        if ($seat.SharedPC.Status -ne 'Observed') { 'Чтение экземпляра Shared PC недоступно текущей учётной записи.' }
+        if ($seat.SharedPC.Status -eq 'Unavailable') { 'В этом сеансе не удалось прочитать экземпляр Shared PC.' }
         if ($seat.LocalPolicy.Status -eq 'Observed' -and $seat.LocalPolicy.Value.MachineRegistryPolBytes -gt 8) {
             'Найдена существующая машинная Registry.pol. Для первой подготовки потребуется проверить её содержимое.'
         }

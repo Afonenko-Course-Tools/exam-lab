@@ -869,11 +869,18 @@ function Save-ExamLabSeatPreflight {
             })
         }
     }
-    $sharedPc = Read-SeatEvidence {
+    $mdmService = Read-SeatEvidence {
+        $service = Get-Service -Name 'dmwappushservice' -ErrorAction Stop
+        [pscustomobject]@{ Name=$service.Name; StartType=[string]$service.StartType; Status=[string]$service.Status }
+    }
+    $mdmDisabled = $mdmService.Status -eq 'Observed' -and $mdmService.Value.StartType -eq 'Disabled'
+    $sharedPc = if ($mdmDisabled) {
+        [pscustomobject]@{ Status='NotProbed'; Value=$null; Error='Windows device management service dmwappushservice is disabled.' }
+    } else { Read-SeatEvidence {
         $values = @(Get-CimInstance -Namespace root\cimv2\mdm\dmmap -ClassName MDM_SharedPC -OperationTimeoutSec 10 |
             Select-Object EnableSharedPCMode, EnableAccountManager, AccountModel, DeletionPolicy, SetEduPolicies, SetPowerPolicies, RestrictLocalStorage)
         [pscustomobject]@{ InstanceCount=$values.Count; Values=$values }
-    }
+    } }
     $policy = Read-SeatEvidence {
         $policyPath = Join-Path ([Environment]::GetFolderPath('System')) 'GroupPolicy\Machine\Registry.pol'
         $file = Get-Item -LiteralPath $policyPath -Force -ErrorAction SilentlyContinue
@@ -929,6 +936,7 @@ function Save-ExamLabSeatPreflight {
     }
     $download = Read-SeatEvidence { Get-ExamLabDownloadEvidence }
     $findings = @(
+        if ($mdmDisabled) { 'SharedPCServiceDisabled' }
         if ($members.Status -eq 'Observed') {
             if ($members.Value.LoadedNonAdminProfileCount) { 'NonAdminProfilesLoaded' }
             if (@($members.Value.DefaultUser0 | Where-Object { $_.Enabled -or $_.Loaded }).Count) { 'WindowsSetupAccountActive' }
@@ -949,7 +957,7 @@ function Save-ExamLabSeatPreflight {
     )
     [ordered]@{
         Schema=1; Release=$release; Attempt=$attempt; ComputerName=[Environment]::MachineName
-        ObservedUtc=[DateTime]::UtcNow; Elevated=$admin; Accounts=$members; SharedPC=$sharedPc
+        ObservedUtc=[DateTime]::UtcNow; Elevated=$admin; Accounts=$members; SharedPC=$sharedPc; SharedPCService=$mdmService
         LocalPolicy=$policy; ScheduledTasks=$tasks; LocalInstall=$installation; IdeaInstallers=$packages
         ReleaseDownload=$download; Findings=$findings; EnrollmentPermission='NotProbed'; PrepareAsSystem='NotRun'; ExamMode='NotRun'
     } | ConvertTo-Json -Depth 8 |

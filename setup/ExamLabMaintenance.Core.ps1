@@ -396,8 +396,10 @@ function Invoke-ExamLabSystemTask([string]$Action, [int]$TimeoutSeconds = 120) {
     $previousReport = [IO.File]::GetLastWriteTimeUtc($reportPath)
     $previousRun = (Get-ScheduledTaskInfo -InputObject $task).LastRunTime
     if ($previousRun -ge (Get-Date).AddSeconds(-1)) { Start-Sleep -Seconds 2 }
+    Write-Host "Starting $taskName as SYSTEM. Waiting up to $TimeoutSeconds seconds."
     Start-ScheduledTask -InputObject $task
     $timer = [Diagnostics.Stopwatch]::StartNew()
+    $nextNotice = 30
     do {
         Start-Sleep -Milliseconds 500
         $task = Get-ExamLabTask $taskName
@@ -407,6 +409,10 @@ function Invoke-ExamLabSystemTask([string]$Action, [int]$TimeoutSeconds = 120) {
             if ([IO.File]::GetLastWriteTimeUtc($reportPath) -gt $previousReport) {
                 return (Read-ExamLabProtectedJson $reportPath)
             }
+        }
+        if ($timer.Elapsed.TotalSeconds -ge $nextNotice) {
+            Write-Host "Waiting for $taskName ($([int]$timer.Elapsed.TotalSeconds) s, state $($task.State))."
+            $nextNotice += 30
         }
     } while ($timer.Elapsed.TotalSeconds -lt $TimeoutSeconds)
     throw "Timed out waiting for $taskName. See $reportPath."

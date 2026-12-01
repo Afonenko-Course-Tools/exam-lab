@@ -364,9 +364,11 @@ function Test-SharedPCUnset {
 }
 
 function Get-Status {
-    param($Context, [scriptblock]$Trace = {})
-    & $Trace 'reading current Shared PC values'
-    $shared=Get-SharedPCState
+    param($Context, [scriptblock]$Trace = {}, $Shared)
+    if (-not $PSBoundParameters.ContainsKey('Shared')) {
+        & $Trace 'reading current Shared PC values'
+        $Shared=Get-SharedPCState
+    }
     $settings=$null
     if ($shared.State -eq 'Observed' -and $shared.Count -eq 1) {
         # Текущее наблюдение для check; null не заменяется CSP default/false.
@@ -421,8 +423,11 @@ function Get-ExamLabStatus { Get-Status (Read-Context) }
 function Get-PreparationContext([scriptblock]$Trace) {
     & $Trace 'reading local configuration and permissions'
     $context=Read-Context -Trace $Trace
+    & $Trace 'reading the MDM Shared PC instance'
+    $shared=Get-SharedPCState
+    if ($shared.State -ne 'Observed' -or $shared.Count -ne 1) { throw "SharedPC Unknown: нужен существующий SYSTEM MDM instance; $($shared.Reason)" }
     & $Trace 'reading effective Shared PC and policy status'
-    $status=Get-Status $context -Trace $Trace
+    $status=Get-Status $context -Trace $Trace -Shared $shared
     if ($status.Conflicts.Count) { throw ($status.Conflicts -join '; ') }
     if ($context.Metadata -and $context.Metadata.Prepared) {
         if (-not $status.Prepared) { throw 'Permanent SharedPC/exemptions изменены; чужие настройки не исправляются.' }
@@ -433,9 +438,6 @@ function Get-PreparationContext([scriptblock]$Trace) {
     if (@(Get-CimInstance Win32_UserProfile -OperationTimeoutSec 60 | Where-Object {$_.Loaded -and -not $_.Special -and $_.SID -notin $admins}).Count) {
         throw 'Выйдите из всех неадминистративных профилей перед prepare.'
     }
-    & $Trace 'reading the MDM Shared PC instance'
-    $shared=Get-SharedPCState
-    if ($shared.State -ne 'Observed' -or $shared.Count -ne 1) { throw "SharedPC Unknown: нужен существующий SYSTEM MDM instance; $($shared.Reason)" }
     if (-not $context.Metadata) {
         # Нельзя перекрывать чужую machine GPO даже во время однократной подготовки.
         $machinePol=Join-Path $env:windir 'System32\GroupPolicy\Machine\Registry.pol'
