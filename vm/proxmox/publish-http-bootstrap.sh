@@ -2,7 +2,7 @@
 set -euo pipefail
 
 if [[ $# -lt 2 ]]; then
-    printf 'Использование: %s ПУТЬ-К-Start-ExamLab.cmd СЕТЬ-WINDOWS-В-CIDR [СЕТЬ-WINDOWS-В-CIDR ...]\n' "$0" >&2
+    printf 'Использование: %s Start-ExamLab.cmd Check-ExamLab.cmd [СЕТЬ-WINDOWS-В-CIDR ...]\n' "$0" >&2
     exit 2
 fi
 if [[ $(hostname -s) != exam-lab-pilot ]] || ! grep -Fq ' 10.135.250.231/16 ' <<<"$(ip -4 -o addr show)"; then
@@ -11,7 +11,39 @@ if [[ $(hostname -s) != exam-lab-pilot ]] || ! grep -Fq ' 10.135.250.231/16 ' <<
 fi
 
 launcher=$1
-clients=$(python3 - "${@:2}" <<'PY'
+check_launcher=$2
+shift 2
+payload=$(python3 - "$launcher" "$check_launcher" <<'PY'
+import hashlib
+import re
+import sys
+from pathlib import Path
+
+def plain(path):
+    if path.is_symlink() or not path.is_file() or not path.stat().st_size:
+        raise SystemExit(f'Требуется непустой обычный файл: {path}')
+    return path.read_bytes()
+
+launcher, check = map(Path, sys.argv[1:])
+start_text = plain(launcher).decode('utf-8-sig')
+check_text = plain(check).decode('utf-8-sig')
+reference = re.search(
+    r"(?m)^\$url = \[Uri\]'http://10\.135\.250\.231/c-release/(check-([0-9a-f]{40})\.ps1)'\r?$",
+    check_text,
+)
+if not reference:
+    raise SystemExit('В Check отсутствует ссылка на сценарий выпуска.')
+name, release = reference.groups()
+script = check.with_name(name)
+data = plain(script)
+if (f"\$size = {len(data)}\r\n" not in check_text
+        or f"\$expected = '{hashlib.sha256(data).hexdigest()}'\r\n" not in check_text
+        or f"\$release = '{release}'\r\n" not in start_text):
+    raise SystemExit('Сценарий Check, загрузчик и закреплённые хеши не совпадают.')
+print(script)
+PY
+)
+clients=$(python3 - "$@" <<'PY'
 import ipaddress
 import sys
 
@@ -25,19 +57,48 @@ for network in networks:
     print(network)
 PY
 )
-if [[ ! -s $launcher || ! -f $launcher || -L $launcher ]]; then
-    printf 'Требуется непустой обычный файл: %s\n' "$launcher" >&2
-    exit 1
+
+destination=/srv/exam-lab-bootstrap
+if [[ ! $clients ]]; then
+    sudo -n systemctl is-active --quiet exam-lab-http-bootstrap.service
+fi
+
+sudo -n install -d -o root -g root -m 0755 -- "$destination/c-release"
+work=$(sudo -n mktemp -d -- "$destination/.publish.XXXXXXXX")
+trap 'sudo -n rm -rf -- "$work"' EXIT
+
+sudo -n install -o root -g root -m 0644 -- "$payload" "$work/${payload##*/}"
+sudo -n install -o root -g root -m 0644 -- "$launcher" "$work/Start-ExamLab.cmd"
+sudo -n install -o root -g root -m 0644 -- "$check_launcher" "$work/Check-ExamLab.cmd"
+sudo -n bash -s -- "$destination" "$work" "${payload##*/}" <<'SH'
+set -euo pipefail
+destination=$1 stage=$2 name=$3
+exec 9>"$destination/.publish.lock"
+flock -x 9
+target="$destination/c-release/$name"
+if [[ -e $target || -L $target ]]; then
+    [[ -f $target && ! -L $target ]] && cmp -s -- "$stage/$name" "$target"
+else
+    mv -T -- "$stage/$name" "$target"
+fi
+mv -fT -- "$stage/Start-ExamLab.cmd" "$destination/Start-ExamLab.cmd"
+mv -fT -- "$stage/Check-ExamLab.cmd" "$destination/Check-ExamLab.cmd"
+SH
+
+if [[ ! $clients ]]; then
+    printf 'Опубликовано: http://10.135.250.231/ и http://10.135.250.231/c\n'
+    exit 0
 fi
 
 source_dir=$(dirname -- "${BASH_SOURCE[0]}")
+sudo -n rm -rf -- "$work"
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 
 awk -v clients="$clients" '
     /WINDOWS_CLIENT_NETWORKS/ {
         count = split(clients, networks, "\n")
-        for (i = 1; i <= count; i++) print "            allow " networks[i] ";"
+        for (i = 1; i <= count; i++) print "        allow " networks[i] ";"
         next
     }
     { print }
@@ -58,11 +119,6 @@ sudo -n cat /etc/nftables.conf | awk -v clients="$clients" '
 sudo -n nft --check --file "$work/nftables.conf"
 sudo -n nginx -c "$work/nginx.conf" -t
 
-destination=/srv/exam-lab-bootstrap
-sudo -n install -d -o root -g root -m 0755 -- "$destination"
-sudo -n install -o root -g root -m 0644 -- "$launcher" "$destination/.Start-ExamLab.cmd.next"
-sudo -n mv -fT -- "$destination/.Start-ExamLab.cmd.next" "$destination/Start-ExamLab.cmd"
-
 sudo -n install -d -o root -g root -m 0755 /etc/exam-lab-bootstrap
 sudo -n install -o root -g root -m 0644 "$work/nginx.conf" /etc/exam-lab-bootstrap/nginx.conf.next
 sudo -n mv -fT /etc/exam-lab-bootstrap/nginx.conf.next /etc/exam-lab-bootstrap/nginx.conf
@@ -74,4 +130,4 @@ sudo -n systemctl reload-or-restart exam-lab-http-bootstrap.service
 sudo -n install -o root -g root -m 0600 -- "$work/nftables.conf" /etc/nftables.conf.exam-lab-http
 sudo -n nft --file /etc/nftables.conf.exam-lab-http
 sudo -n mv -fT -- /etc/nftables.conf.exam-lab-http /etc/nftables.conf
-printf 'Start-ExamLab.cmd доступен на http://10.135.250.231/ для %s\n' "$clients"
+printf 'Опубликовано: http://10.135.250.231/ и http://10.135.250.231/c для %s\n' "$clients"

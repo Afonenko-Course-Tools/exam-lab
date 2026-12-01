@@ -317,6 +317,25 @@ $lines = @(
         if ($reasons) { $reasons } elseif ($CheckExit -eq 0) { 'Проверка предпосылок завершена.' }
         else { 'См. подробный отчёт и дисковую оценку.' }
     }
+    Section 'Признаки прошлых отказов установки' {
+        $seat = Read-Report 'seat-preflight.json'
+        if (-not $seat) { 'Дополнительная диагностика места недоступна.'; return }
+        foreach ($finding in $seat.Findings) {
+            switch ($finding) {
+                'NonAdminProfilesLoaded' { 'Загружены профили обычных пользователей. Для подготовки Shared PC требуется выйти из этих сеансов.' }
+                'WindowsSetupAccountActive' { 'Учётная запись установки Windows defaultuser0 включена или её профиль загружен.' }
+                'PreviousPrepareTerminated' { 'Предыдущий запуск prepare был остановлен планировщиком.' }
+                'PreviousInstallRecoveryPending' { 'Найден журнал незавершённой установки ExamLab.' }
+                'IdeaInstallerSharingViolation' { 'При чтении установщика IDEA обнаружена блокировка файла.' }
+                'ReleaseDownloadUnavailable' { 'Доступ к загрузке комплекта по HTTPS не подтверждён.' }
+            }
+        }
+        if ($seat.SharedPC.Status -ne 'Observed') { 'Чтение экземпляра Shared PC недоступно текущей учётной записи.' }
+        if ($seat.LocalPolicy.Status -eq 'Observed' -and $seat.LocalPolicy.Value.MachineRegistryPolBytes -gt 8) {
+            'Найдена существующая машинная Registry.pol. Для первой подготовки потребуется проверить её содержимое.'
+        }
+        'В seat-preflight.json сохранены результаты чтения. Допуск регистрации, SYSTEM-задача prepare и режим контрольной требуют отдельной проверки.'
+    }
 )
 
 $additional = [ordered]@{

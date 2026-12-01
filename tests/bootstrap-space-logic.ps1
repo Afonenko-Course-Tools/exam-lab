@@ -9,7 +9,7 @@ $parseErrors = $null
 $ast = [Management.Automation.Language.Parser]::ParseInput($source, [ref]$null, [ref]$parseErrors)
 if ($parseErrors.Count) { throw ($parseErrors | Out-String) }
 foreach ($name in 'Test-Artifact', 'New-SpaceNeed', 'Test-ReleaseSpace', 'Remove-CachedReleaseInstallers',
-    'Invoke-ArtifactCacheCommit', 'Save-Artifact', 'Send-Diagnostics') {
+    'Invoke-ArtifactCacheCommit', 'Save-Artifact', 'Send-Diagnostics', 'Get-ExamLabPackageEvidence', 'Read-SeatEvidence') {
     $definition = $ast.EndBlock.Statements | Where-Object {
         $_ -is [Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -ceq $name
     }
@@ -115,6 +115,14 @@ try {
     $oldLog = Join-Path $legacy 'error.log'
     $partial = Join-Path $cache "release.exe.$($tools[0].SHA256).partial"
     foreach ($path in $oldPackage, $otherPackage, $oldLog, $partial) { [IO.File]::WriteAllText($path, 'known') }
+    $probe = Read-SeatEvidence { Get-ExamLabPackageEvidence $oldPackage }
+    if ($probe.Status -cne 'Observed' -or $probe.Value.State -cne 'Readable' -or
+        $probe.Value.Bytes -ne 5 -or [IO.File]::ReadAllText($oldPackage) -cne 'known') {
+        throw 'Check должен измерить пакет без его изменения.'
+    }
+    if ((Read-SeatEvidence { throw 'Проверка недоступна.' }).Status -cne 'Unavailable') {
+        throw 'Недоступная проверка не должна пропадать из отчёта.'
+    }
     Remove-CachedReleaseInstallers -Abandoned
     if (Test-Path -LiteralPath $oldPackage) { throw 'Проверенная копия EXE прежней установки осталась на диске.' }
     foreach ($path in $otherPackage, $oldLog, $partial) {

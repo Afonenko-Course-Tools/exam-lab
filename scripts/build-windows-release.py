@@ -322,6 +322,10 @@ def main():
         cmd_substitutions["BOOTSTRAP_PRIVATE_PATHS"] = local_accounts + bootstrap_private_paths(
             files["setup/ExamLabMaintenance.Core.ps1"]
         )
+    if "@BOOTSTRAP_NATIVE_CS@" in native:
+        cmd_substitutions["BOOTSTRAP_NATIVE_CS"] = git(
+            "show", f"{revision}:setup/ExamLab.Bootstrap.Native.cs"
+        ).decode("utf-8-sig").rstrip()
     if "@INVENTORY_PAYLOAD@" in cmd:
         inventory = git("show", f"{revision}:setup/ExamLabInventory.ps1")
         cmd_substitutions["INVENTORY_PAYLOAD"] = bootstrap_payload("INVENTORY", inventory)
