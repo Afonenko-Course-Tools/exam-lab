@@ -40,7 +40,7 @@ finally { $rng.Dispose() }
 $displayPassword = 'Ed7!' + [Convert]::ToBase64String($random)
 $password = ConvertTo-SecureString $displayPassword -AsPlainText -Force
 try {
-    $winrm = & ([scriptblock]::Create($parts[1])) -PassThru
+    $winrm = & ([scriptblock]::Create($parts[1])) -EnsureAccess -PassThru
     if ($winrm.Status -eq 'ReviewRequired') { throw $winrm.Error }
     $access = & $diagnostics -Action Enable -SourceIPv4 $vm -Password $password
     Write-Host "Computer: $env:COMPUTERNAME"

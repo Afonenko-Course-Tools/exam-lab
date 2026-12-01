@@ -1,6 +1,6 @@
 #requires -Version 5.1
 [CmdletBinding()]
-param([string]$ReportPath, [switch]$PassThru)
+param([string]$ReportPath, [switch]$PassThru, [switch]$EnsureAccess)
 
 $ErrorActionPreference='Stop'
 $ProgressPreference='SilentlyContinue'
@@ -22,30 +22,41 @@ try {
     $existing = @(
         if (Test-Path -LiteralPath $listenerRegistry) { Get-ChildItem -LiteralPath $listenerRegistry }
     )
-    if ($existing.Count) {
+    if ($existing.Count -and -not $EnsureAccess) {
         $report.Status = 'ExistingListener'
     } else {
         $profiles = @(Get-NetFirewallProfile -PolicyStore ActiveStore)
         if (-not $profiles.Count -or @($profiles | Where-Object { $_.Enabled -ne 'True' }).Count) {
-            throw 'Windows Firewall must be enabled on all profiles before exposing a new WinRM listener.'
+            throw 'Windows Firewall must be enabled on all profiles before enabling access to WinRM.'
         }
         $blocked = @('0.0.0.0-10.135.250.230', '10.135.250.232-255.255.255.255', '::2-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff')
         $rules = @(
-            @{ Name='ExamLab-WinRM-Block'; Action='Block'; RemoteAddress=$blocked }
-            @{ Name='ExamLab-WinRM-Allow'; Action='Allow'; RemoteAddress=$vmAddress }
+            @{ Name='ExamLab-WinRM-Block'; Action='Block'; RemoteAddress=$blocked; LocalPort='5985' }
+            @{ Name='ExamLab-WinRM-Allow'; Action='Allow'; RemoteAddress=$vmAddress; LocalPort='5985' }
         )
+        if ($existing.Count) {
+            # A stopped listener may use a custom port. Scope the service before starting it.
+            $rules = @(@{ Name='ExamLab-WinRM-ServiceBlock'; Action='Block'; RemoteAddress=$blocked;
+                LocalPort='Any'; Service='WinRM' }) + $rules
+        }
         foreach ($rule in $rules) {
-            if (Get-NetFirewallRule -Name $rule.Name -ErrorAction SilentlyContinue) {
-                throw "A rule named $($rule.Name) already exists."
+            if (-not (Get-NetFirewallRule -Name $rule.Name -ErrorAction SilentlyContinue)) {
+                New-NetFirewallRule @rule -DisplayName $rule.Name -Direction Inbound -Protocol TCP -Profile Any | Out-Null
+                $createdRules.Add($rule.Name)
             }
-        }
-        foreach ($rule in $rules) {
-            New-NetFirewallRule @rule -DisplayName $rule.Name -Direction Inbound -Protocol TCP -LocalPort 5985 -Profile Any | Out-Null
-            $createdRules.Add($rule.Name)
-        }
-        foreach ($rule in $rules) {
             $active = Get-NetFirewallRule -PolicyStore ActiveStore -Name $rule.Name
-            if ($active.Enabled -ne 'True' -or $active.Action -ne $rule.Action) {
+            $ports = $active | Get-NetFirewallPortFilter
+            $addresses = $active | Get-NetFirewallAddressFilter
+            $serviceFilter = $active | Get-NetFirewallServiceFilter
+            $expectedService = if ($rule.Service) { $rule.Service } else { 'Any' }
+            $actualSources = @($addresses.RemoteAddress | ForEach-Object { $_ -replace '/32$' })
+            if ($active.Enabled -ne 'True' -or $active.Action -ne $rule.Action -or $active.Direction -ne 'Inbound' -or
+                $active.Profile -ne 'Any' -or $ports.Protocol -notin 'TCP','6' -or $ports.LocalPort -ne $rule.LocalPort -or
+                $ports.RemotePort -ne 'Any' -or $serviceFilter.Service -ne $expectedService -or $addresses.LocalAddress -ne 'Any' -or
+                (Compare-Object -ReferenceObject @($rule.RemoteAddress) -DifferenceObject $actualSources) -or
+                ($active | Get-NetFirewallApplicationFilter).Program -ne 'Any' -or
+                ($active | Get-NetFirewallInterfaceTypeFilter).InterfaceType -ne 'Any' -or
+                ($active | Get-NetFirewallInterfaceFilter).InterfaceAlias -ne 'Any') {
                 throw "The firewall did not activate $($rule.Name)."
             }
         }
@@ -64,10 +75,18 @@ try {
             [string]$settings.AllowUnencrypted -ine 'false' -or [string]$shell.AllowRemoteShellAccess -ine 'true') {
             throw 'WinRM policy does not allow encrypted Negotiate shell access.'
         }
-        New-WSManInstance -ResourceURI $listenerUri -SelectorSet $selector -ValueSet @{ Port='5985' } | Out-Null
-        $createdListener = $true
+        $listeners = @(Get-WSManInstance -ResourceURI $listenerUri -Enumerate)
+        if (-not $listeners.Count) {
+            New-WSManInstance -ResourceURI $listenerUri -SelectorSet $selector -ValueSet @{ Port='5985' } | Out-Null
+            $createdListener = $true
+        } elseif ($EnsureAccess) {
+            $enabled = @($listeners | Where-Object { [string]$_.Enabled -ieq 'true' })
+            if ($enabled.Count -ne 1 -or $enabled[0].Transport -ne 'HTTP' -or $enabled[0].Port -ne '5985') {
+                throw 'Expected one active HTTP WinRM listener on TCP 5985.'
+            }
+        }
         Test-WSMan localhost -Port 5985 | Out-Null
-        $report.Status = 'Configured'
+        $report.Status = if ($createdListener) { 'Configured' } else { 'ExistingListenerReady' }
     }
 
     $report.Service = [string](Get-Service -Name WinRM).Status

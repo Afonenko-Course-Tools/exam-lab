@@ -60,7 +60,7 @@ function Assert-ScopedWinRM {
         throw 'Specify one unicast IPv4 address as seen by the VM.'
     }
     if ((Get-Service WinRM).Status -ne 'Running') {
-        throw 'Start the existing VM WinRM transport before enabling diagnostic access.'
+        throw 'The Windows WinRM service is stopped.'
     }
     if ((Get-Item WSMan:\localhost\Service\AllowUnencrypted).Value -ne 'false' -or
         (Get-Item WSMan:\localhost\Service\Auth\Basic).Value -ne 'false' -or
@@ -74,7 +74,7 @@ function Assert-ScopedWinRM {
         }
         if ($settings.Enabled -eq 'true') { [int]$settings.Port }
     })
-    if ($ports.Count -ne 1) { throw 'Expected one active WinRM listener on the VM.' }
+    if ($ports.Count -ne 1) { throw 'Expected one active WinRM listener on this PC.' }
     $port = $ports[0]
 
     $profiles = Get-NetFirewallProfile -PolicyStore ActiveStore
