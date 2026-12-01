@@ -327,7 +327,8 @@ def main():
         cmd_substitutions["INVENTORY_PAYLOAD"] = bootstrap_payload("INVENTORY", inventory)
         cmd_substitutions["CHECK_ONLY"] = "$false"
         cmd_substitutions["BOOTSTRAP_ARGUMENTS"] = "\n".join(
-            f'set "EXAMLAB_ARG{number}=%~{number}"' for number in range(1, 5)
+            f'set "EXAMLAB_ARG{number}=%~{number}"'
+            for number in range(1, 6 if "$env:EXAMLAB_ARG5" in native else 5)
         )
     if native:
         cmd_substitutions["NATIVE_SCRIPT"] = fill_template(native, cmd_substitutions)

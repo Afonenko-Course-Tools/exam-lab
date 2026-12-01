@@ -1,7 +1,8 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('Apply','Verify')][string]$Action = 'Apply',
-    [switch]$Offline
+    [ValidateSet('Apply','Verify','Cleanup')][string]$Action = 'Apply',
+    [switch]$Offline,
+    [switch]$Clean
 )
 
 $ErrorActionPreference = 'Stop'

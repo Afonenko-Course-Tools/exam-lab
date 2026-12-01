@@ -33,7 +33,8 @@ function Read-InstallVolumeReport {
 }
 
 function Assert-ExamLabProtectedPath([string]$Path) {
-    if ([IO.Path]::GetDirectoryName($Path) -cne $cache -or -not [IO.File]::Exists($Path)) {
+    $item = Get-Item -LiteralPath $Path
+    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
         throw "Неожиданный файл тестового кэша $Path."
     }
 }
@@ -104,6 +105,23 @@ try {
     if (($cleanup | Where-Object Name -CEQ 'renamed.exe').Status -cne 'Retained') {
         throw 'В отчёте очистки отсутствует сохранённый EXE с другим SHA-256.'
     }
+    $programFiles = $temporary
+    $legacy = Join-Path $programFiles 'ExamLabSetup-0123456789abcdef0123456789abcdef'
+    $unrelated = Join-Path $programFiles 'ExamLabSetup-Other'
+    [void][IO.Directory]::CreateDirectory($legacy)
+    [void][IO.Directory]::CreateDirectory($unrelated)
+    $oldPackage = Join-Path $legacy 'release.exe'
+    $otherPackage = Join-Path $unrelated 'release.exe'
+    $oldLog = Join-Path $legacy 'error.log'
+    $partial = Join-Path $cache "release.exe.$($tools[0].SHA256).partial"
+    foreach ($path in $oldPackage, $otherPackage, $oldLog, $partial) { [IO.File]::WriteAllText($path, 'known') }
+    Remove-CachedReleaseInstallers -Abandoned
+    if (Test-Path -LiteralPath $oldPackage) { throw 'Проверенная копия EXE прежней установки осталась на диске.' }
+    foreach ($path in $otherPackage, $oldLog, $partial) {
+        if (-not (Test-Path -LiteralPath $path)) { throw "Автоматическая очистка удалила $path." }
+    }
+    Remove-CachedReleaseInstallers -Abandoned -IncludePartials
+    if (Test-Path -LiteralPath $partial) { throw 'Явная очистка оставила прерванную загрузку.' }
     'PASS: раздельные тома, отказ при подтверждённой нехватке, оценочный риск и адресная очистка EXE.'
 } finally { Remove-Item -LiteralPath $temporary -Recurse -Force }
 

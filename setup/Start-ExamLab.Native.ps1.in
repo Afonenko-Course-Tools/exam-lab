@@ -19,14 +19,16 @@ if (@CHECK_ONLY@) {
     $options = @()
 } else {
     $action = if ($env:EXAMLAB_ARG1) { $env:EXAMLAB_ARG1 } else { 'Apply' }
-    $options = @($env:EXAMLAB_ARG2, $env:EXAMLAB_ARG3 | Where-Object { $_ })
-    if ($action -notin 'Check', 'Prefetch', 'Apply', 'Verify' -or $env:EXAMLAB_ARG4 -or
-        @($options | Where-Object { $_ -notin '--offline', '--elevated' }).Count -or
+    $options = @($env:EXAMLAB_ARG2, $env:EXAMLAB_ARG3, $env:EXAMLAB_ARG4 | Where-Object { $_ })
+    if ($action -notin 'Check', 'Prefetch', 'Apply', 'Verify' -or $env:EXAMLAB_ARG5 -or
+        @($options | Where-Object { $_ -notin '--offline', '--elevated', '--clean' }).Count -or
+        ($options -contains '--clean' -and $action -notin 'Check', 'Apply') -or
         @($options | Select-Object -Unique).Count -ne $options.Count) {
-        throw 'Usage: Start-ExamLab.cmd [Check|Prefetch|Apply|Verify] [--offline]'
+        throw 'Usage: Start-ExamLab.cmd [Check|Prefetch|Apply|Verify] [--offline] [--clean]'
     }
 }
 $offline = $options -contains '--offline'
+$clean = $options -contains '--clean'
 if ($action -eq 'Check' -and [Console]::IsOutputRedirected) {
     try { [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false) }
     catch [IO.IOException] { }
@@ -34,10 +36,11 @@ if ($action -eq 'Check' -and [Console]::IsOutputRedirected) {
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $admin = [Security.Principal.WindowsPrincipal]::new($identity).IsInRole(
     [Security.Principal.WindowsBuiltInRole]::Administrator)
-if (-not $admin -and $action -ne 'Check') {
+if (-not $admin -and ($action -ne 'Check' -or $clean)) {
     if ($options -contains '--elevated') { throw 'Run the verified Start-ExamLab.cmd as an administrator.' }
     $arguments = "$action --elevated"
     if ($offline) { $arguments += ' --offline' }
+    if ($clean) { $arguments += ' --clean' }
     Start-Process -FilePath $env:EXAMLAB_LAUNCHER -ArgumentList $arguments -Verb RunAs
     exit 100
 }
@@ -625,28 +628,48 @@ function Test-ReleaseSpace($ReleasePlan, [bool]$RuntimeReady, [string]$Phase) {
     return (-not @($rows | Where-Object Status -eq 'InsufficientSpace').Count)
 }
 
-function Remove-CachedReleaseInstallers {
-    $records = foreach ($artifact in $tools | Where-Object { $_.Name -match '\.exe$' }) {
-        $path = Join-Path $cache $artifact.Name
-        $state = 'Absent'
-        $reason = $null
-        try {
-            if (Test-Path -LiteralPath $path) {
-                Assert-ExamLabProtectedPath $path
-                if (-not (Test-Artifact $path $artifact)) { throw 'The file does not match the pinned release installer.' }
-                [IO.File]::Delete($path)
-                $state = 'Removed'
-                Write-Host "Removed cached installer $($artifact.Name)."
+function Remove-CachedReleaseInstallers([switch]$Abandoned, [switch]$IncludePartials, [switch]$KeepCachePackages,
+    [string]$ReportName = 'installer-cleanup.json') {
+    $directories = @($cache)
+    if ($Abandoned) {
+        $directories += @(Get-ChildItem -LiteralPath $programFiles -Directory -Force |
+            Where-Object Name -Match '\AExamLab-?Setup-[0-9a-f]{32}\z' | ForEach-Object FullName)
+    }
+    $records = foreach ($directory in $directories) {
+        foreach ($artifact in $tools | Where-Object { $_.Name -match '\.exe$' }) {
+            $paths = @()
+            if ($directory -ne $cache -or -not $KeepCachePackages) { $paths += Join-Path $directory $artifact.Name }
+            if ($IncludePartials -and $directory -eq $cache) {
+                $paths += Join-Path $directory "$($artifact.Name).$($artifact.SHA256).partial"
             }
-        } catch {
-            $state = 'Retained'
-            $reason = $_.Exception.Message
-            Write-Warning "Cached installer cleanup left $($artifact.Name): $reason"
+            foreach ($path in $paths) {
+                $state = 'Absent'
+                $reason = $null
+                $bytes = 0L
+                try {
+                    if (Test-Path -LiteralPath $path) {
+                        Assert-ExamLabProtectedPath $directory
+                        Assert-ExamLabProtectedPath $path
+                        if (-not [IO.File]::Exists($path) -or
+                            (-not $path.EndsWith('.partial') -and -not (Test-Artifact $path $artifact))) {
+                            throw 'The file does not match the pinned release installer.'
+                        }
+                        $bytes = (Get-Item -LiteralPath $path).Length
+                        [IO.File]::Delete($path)
+                        $state = 'Removed'
+                        Write-Host "Removed installer file $path."
+                    }
+                } catch {
+                    $state = 'Retained'
+                    $reason = $_.Exception.Message
+                    Write-Warning "Installer file retained at ${path}: $reason"
+                }
+                [pscustomobject]@{ Name=$artifact.Name; Path=$path; Status=$state; Bytes=$bytes; Reason=$reason }
+            }
         }
-        [pscustomobject]@{ Name=$artifact.Name; Status=$state; Bytes=$artifact.Bytes; Reason=$reason }
     }
     ConvertTo-Json -InputObject @($records) |
-        Set-Content -LiteralPath (Join-Path $report 'installer-cleanup.json') -Encoding UTF8
+        Set-Content -LiteralPath (Join-Path $report $ReportName) -Encoding UTF8
 }
 
 function Get-ReleasePlan($Check, [bool]$RuntimeReady) {
@@ -762,7 +785,66 @@ function Test-PowerShellRuntimeMetadata {
     } catch { return $false }
 }
 
+function Select-ExamLabMaintenance {
+    if (@CHECK_ONLY@ -or -not $admin -or $clean -or $action -notin 'Check', 'Apply' -or
+        $env:EXAMLAB_NO_PAUSE -or [Console]::IsInputRedirected) { return }
+    $taskNames = @('ExamLab-Local-prepare', 'ExamLab-Local-check', 'ExamLab-Local-exam',
+        'ExamLab-Local-normal', 'ExamLab-Controller-Poll')
+    try {
+        $existing = @(Get-ScheduledTask -TaskPath '\' | Where-Object TaskName -In $taskNames)
+        if (-not $existing.Count) { return }
+        $stamp = Join-Path $reports 'install-final.json'
+        if (Test-Path -LiteralPath $stamp) {
+            Assert-ExamLabProtectedPath $stamp
+            $completion = [IO.File]::ReadAllText($stamp) | ConvertFrom-Json
+            if ($completion.PSObject.Properties['version'] -and $completion.version -ceq $release) { return }
+        }
+    } catch {
+        Write-Warning "Could not check for obsolete ExamLab tasks: $_"
+        return
+    }
+    Write-Host 'Обнаружены задачи прежней или незавершённой установки ExamLab.'
+    Write-Host '1. Очистить подтверждённые остатки и запустить установку.'
+    Write-Host '2. Очистить подтверждённые остатки и запустить Check.'
+    Write-Host 'Enter. Продолжить выбранную операцию как обычно.'
+    $choice = [Console]::ReadLine()
+    if ($choice -in '1', '2') {
+        $script:clean = $true
+        $script:action = if ($choice -eq '1') { 'Apply' } else { 'Check' }
+    }
+}
+
+function Invoke-VerifiedInstallerEntry([string]$EntryAction) {
+    $entry = Join-Path $cache $installer.Name
+    Assert-ExamLabProtectedPath $entry
+    $localEntry = Join-Path $work 'Install-ExamLab.ps1'
+    [IO.File]::Copy($entry, $localEntry)
+    if (-not (Test-Artifact $localEntry $installer)) { throw 'The cached installer failed SHA-256 verification.' }
+    $arguments = @('-Action', $EntryAction)
+    if ($offline) { $arguments += '-Offline' }
+    if ($clean -and $EntryAction -eq 'Apply') { $arguments += '-Clean' }
+    $ErrorActionPreference = 'Continue'
+    $modulePath = $env:PSModulePath
+    $diagnosticDirectory = $env:EXAMLAB_DIAGNOSTICS_DIR
+    try {
+        $env:EXAMLAB_DIAGNOSTICS_DIR = $work
+        $env:PSModulePath = (Join-Path ([IO.Path]::GetDirectoryName($pwsh)) 'Modules') + ';' + (Join-Path $PSHOME 'Modules')
+        & $pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $localEntry @arguments 2>&1 |
+            ForEach-Object { [string]$_ } | Tee-Object -FilePath (Join-Path $report 'powershell-console.log') | Out-Host
+        return $LASTEXITCODE
+    } finally {
+        $env:PSModulePath = $modulePath
+        $env:EXAMLAB_DIAGNOSTICS_DIR = $diagnosticDirectory
+    }
+}
+
 function Invoke-Bootstrap {
+    if ($clean -and $action -eq 'Check') {
+        if (-not (Test-PowerShellRuntime)) { throw 'PowerShell 7 x64 is needed to clean previously installed ExamLab tasks.' }
+        Save-Artifact $installer
+        $cleanupExit = Invoke-VerifiedInstallerEntry 'Cleanup'
+        if ($cleanupExit -ne 0) { return $cleanupExit }
+    }
     $check = Invoke-EarlyCheck
     $bootCheck = [Collections.Generic.List[string]]::new()
     if ($check.Platform) {
@@ -851,22 +933,17 @@ function Invoke-Bootstrap {
         if (-not (Test-PowerShellRuntime)) { throw 'The PowerShell 7 MSI ran, but the specified runtime did not pass verification.' }
         if (-not (Test-ReleaseSpace $releasePlan $true 'AfterRuntimeInstall')) { return 2 }
     }
-    $entry = Join-Path $cache $installer.Name
-    Assert-ExamLabProtectedPath $entry
-    $localEntry = Join-Path $work 'Install-ExamLab.ps1'
-    [IO.File]::Copy($entry, $localEntry)
-    if (-not (Test-Artifact $localEntry $installer)) { throw 'The cached installer failed SHA-256 verification.' }
-    $env:EXAMLAB_DIAGNOSTICS_DIR = $work
-    $env:PSModulePath = (Join-Path ([IO.Path]::GetDirectoryName($pwsh)) 'Modules') + ';' + (Join-Path $PSHOME 'Modules')
-    $arguments = @('-Action', $action)
-    if ($offline) { $arguments += '-Offline' }
-    $ErrorActionPreference = 'Continue'
-    & $pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $localEntry @arguments 2>&1 |
-        ForEach-Object { [string]$_ } | Tee-Object -FilePath (Join-Path $report 'powershell-console.log') | Out-Host
-    $applyExit = $LASTEXITCODE
-    if ($action -eq 'Apply' -and $applyExit -eq 0) {
-        try { Remove-CachedReleaseInstallers }
-        catch { Write-Warning "Cached installer cleanup report unavailable: $_" }
+    $applyExit = Invoke-VerifiedInstallerEntry $action
+    if ($action -eq 'Apply') {
+        try {
+            $softwareReport = Join-Path $report 'software.json'
+            $softwareReady = (Test-Path -LiteralPath $softwareReport -PathType Leaf) -and
+                ((Get-Content -LiteralPath $softwareReport -Raw | ConvertFrom-Json).SoftwareReady -eq $true)
+            if ($applyExit -eq 0 -or $softwareReady) {
+                $cleanupReport = if ($clean) { 'installer-cleanup-after-apply.json' } else { 'installer-cleanup.json' }
+                Remove-CachedReleaseInstallers -Abandoned -ReportName $cleanupReport
+            }
+        } catch { Write-Warning "Cached installer cleanup report unavailable: $_" }
     }
     return $applyExit
 }
@@ -885,13 +962,14 @@ try {
     [void][IO.Directory]::CreateDirectory($report)
     [IO.File]::WriteAllText((Join-Path $work 'delivery-target.txt'), $receiver)
     $attemptLock = [IO.File]::Open((Join-Path $work 'attempt.lock'), 'CreateNew', 'ReadWrite', 'None')
+    Select-ExamLabMaintenance
     [ordered]@{ Attempt=$attempt; Release=$release; Action=$action; StartedUtc=[DateTime]::UtcNow } | ConvertTo-Json |
         Set-Content -LiteralPath (Join-Path $work 'attempt-start.json') -Encoding UTF8
     Start-Transcript -LiteralPath (Join-Path $report 'bootstrap.log') | Out-Null
     $transcribing = $true
     Write-Host "ExamLab $release, $action, attempt $attempt"
     if ($admin) {
-        if ($action -in 'Prefetch', 'Apply') {
+        if ($action -in 'Prefetch', 'Apply' -or $clean) {
             $lockPath = Join-Path $programFiles '.exam-lab-bootstrap.lock'
             if (Test-Path -LiteralPath $lockPath) { Assert-ExamLabProtectedPath $lockPath -Readable }
             $lock = [IO.File]::Open($lockPath, 'OpenOrCreate', 'ReadWrite', 'None')
@@ -902,6 +980,9 @@ try {
         if (Test-Path -LiteralPath $reports) { Assert-ExamLabProtectedPath $reports }
         if (Test-Path -LiteralPath $cache) { Assert-ExamLabProtectedPath $cache }
         if ($action -eq 'Check') { $null = Get-ExamLabTrustedSids }
+        if ($clean) {
+            Remove-CachedReleaseInstallers -Abandoned -IncludePartials -KeepCachePackages:($offline -and $action -eq 'Apply')
+        }
         $sharedCacheRead = $true
     }
     $result = Invoke-Bootstrap

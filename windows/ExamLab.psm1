@@ -260,7 +260,8 @@ function Get-ExamLabGuestRosterEvidence([object[]]$LocalAccounts, [object[]]$Ord
 }
 
 function Read-Context {
-    param([switch]$AllowRosterDriftOnlyForNormal, $ObservedGuest)
+    param([switch]$AllowRosterDriftOnlyForNormal, $ObservedGuest, [scriptblock]$Trace = {})
+    & $Trace 'validating system identity and access to installed files'
     Assert-Host
     if ($PSScriptRoot -ne $script:CodeRoot -or
         (Get-FileHash -LiteralPath (Join-Path $script:CodeRoot 'ExamLab.psm1') -Algorithm SHA256).Hash -cne $script:LoadedSourceHash) {
@@ -287,6 +288,7 @@ function Read-Context {
             $metadata.PSObject.Properties.Name -notcontains 'LastCompletedMode' -or
             $metadata.LastCompletedMode -notin @($null,'normal','exam')) { throw 'Конфигурация/metadata изменена. Нужна отдельная административная подготовка, не runtime roster update.' }
     }
+    & $Trace 'reading local account roster and profile evidence'
     # Ошибка чтения SAM остаётся отказом; только успешная enumeration даёт drift.
     $localAccounts=@(Get-LocalUser -ErrorAction Stop)
     $observedSid = if ($ObservedGuest) { $ObservedGuest.Sid }
@@ -299,6 +301,7 @@ function Read-Context {
     }
     $roster=Test-LiveRoster $config $localAccounts -AllowDrift:$AllowRosterDriftOnlyForNormal `
         -ObservedGuestSid $observedSid -InactiveGuestSids $inactiveGuestSids
+    & $Trace 'checking LGPO hash and Authenticode signature'
     $lgpo=Join-Path $script:CodeRoot 'LGPO.exe'
     if ((Get-FileHash -LiteralPath $lgpo -Algorithm SHA256).Hash -ne '0C97F29543418B30340C4FF5D930D31E6196DD59C2CC74B6B890FA7B90C910C7') { throw 'Неизвестный LGPO.exe.' }
     $signature=Get-AuthenticodeSignature -LiteralPath $lgpo
@@ -312,7 +315,7 @@ function Read-Context {
 
 function Get-SharedPCState {
     try {
-        $instances=@(Get-CimInstance -Namespace $script:Namespace -ClassName MDM_SharedPC)
+        $instances=@(Get-CimInstance -Namespace $script:Namespace -ClassName MDM_SharedPC -OperationTimeoutSec 60)
         if ($instances.Count -ne 1) { return [pscustomobject]@{ State='Unknown'; Count=$instances.Count; Instance=$null; Reason="MDM_SharedPC instances=$($instances.Count)"; AccessDenied=$false } }
         [pscustomobject]@{ State='Observed'; Count=1; Instance=$instances[0]; Reason=$null; AccessDenied=$false }
     } catch {
@@ -361,7 +364,8 @@ function Test-SharedPCUnset {
 }
 
 function Get-Status {
-    param($Context)
+    param($Context, [scriptblock]$Trace = {})
+    & $Trace 'reading current Shared PC values'
     $shared=Get-SharedPCState
     $settings=$null
     if ($shared.State -eq 'Observed' -and $shared.Count -eq 1) {
@@ -373,6 +377,7 @@ function Get-Status {
         }
         $settings=[pscustomobject]$settings
     }
+    & $Trace 'checking local USB and network policy ownership'
     $components=Get-ComponentStatus $Context
     # Единственный USB scanner принадлежит компоненту: он различает own и foreign.
     $conflicts=@($components.Usb.Conflicts)+@($components.Network.Blockers)
@@ -413,18 +418,22 @@ function Write-Metadata {
 
 function Get-ExamLabStatus { Get-Status (Read-Context) }
 
-function Get-PreparationContext {
-    $context=Read-Context
-    $status=Get-Status $context
+function Get-PreparationContext([scriptblock]$Trace) {
+    & $Trace 'reading local configuration and permissions'
+    $context=Read-Context -Trace $Trace
+    & $Trace 'reading effective Shared PC and policy status'
+    $status=Get-Status $context -Trace $Trace
     if ($status.Conflicts.Count) { throw ($status.Conflicts -join '; ') }
     if ($context.Metadata -and $context.Metadata.Prepared) {
         if (-not $status.Prepared) { throw 'Permanent SharedPC/exemptions изменены; чужие настройки не исправляются.' }
         return [pscustomobject]@{Context=$context; Status=$status; Shared=$null; AlreadyPrepared=$true}
     }
+    & $Trace 'checking local Administrators and loaded profiles'
     $admins = @(Get-ExamLabAdministratorSids)
-    if (@(Get-CimInstance Win32_UserProfile | Where-Object {$_.Loaded -and -not $_.Special -and $_.SID -notin $admins}).Count) {
+    if (@(Get-CimInstance Win32_UserProfile -OperationTimeoutSec 60 | Where-Object {$_.Loaded -and -not $_.Special -and $_.SID -notin $admins}).Count) {
         throw 'Выйдите из всех неадминистративных профилей перед prepare.'
     }
+    & $Trace 'reading the MDM Shared PC instance'
     $shared=Get-SharedPCState
     if ($shared.State -ne 'Observed' -or $shared.Count -ne 1) { throw "SharedPC Unknown: нужен существующий SYSTEM MDM instance; $($shared.Reason)" }
     if (-not $context.Metadata) {
@@ -479,17 +488,20 @@ function Get-PreparationContext {
     return [pscustomobject]@{Context=$context; Status=$status; Shared=$shared; AlreadyPrepared=$false}
 }
 
-function Initialize-ExamLab {
-    $preflight=Get-PreparationContext
+function Initialize-ExamLab([scriptblock]$Trace = {}) {
+    $preflight=Get-PreparationContext $Trace
     if ($preflight.AlreadyPrepared) { return $preflight.Status }
     # Первая проверка не считается актуальной после ожидания общего installer lock.
+    & $Trace 'acquiring the local operation lock'
     $lockPath=Join-Path $script:DataRoot 'operation.lock'
     if ((Test-ExistingFile $lockPath)) { Assert-SafePath $lockPath }
     $lock=[IO.File]::Open($lockPath,'OpenOrCreate','ReadWrite','None')
     try {
-        $preflight=Get-PreparationContext
+        & $Trace 'rechecking preconditions under the operation lock'
+        $preflight=Get-PreparationContext $Trace
         if ($preflight.AlreadyPrepared) { return $preflight.Status }
         $context=$preflight.Context; $shared=$preflight.Shared
+        & $Trace 'recording preparation and local account exemptions'
         Write-Metadata $context $false $null
         foreach ($account in @($context.Config.OrdinaryAccounts)) {
             $key=[Microsoft.Win32.Registry]::LocalMachine.CreateSubKey('SOFTWARE\Microsoft\Windows\CurrentVersion\SharedPC\Exemptions\'+$account.Sid)
@@ -497,16 +509,21 @@ function Initialize-ExamLab {
         }
         $instance=$shared.Instance
         # Только выбранная подготовка; эти настройки не переключаются normal/exam.
-        $instance | Set-CimInstance -Property @{
+        & $Trace 'applying Shared PC account management'
+        $instance | Set-CimInstance -OperationTimeoutSec 60 -Property @{
             AccountModel=2; DeletionPolicy=0; EnableAccountManager=$true
             SetEduPolicies=$false; SetPowerPolicies=$false; RestrictLocalStorage=$false
         } | Out-Null
-        $instance=Get-CimInstance -Namespace $script:Namespace -ClassName MDM_SharedPC
+        & $Trace 'reading Shared PC after account management'
+        $instance=Get-CimInstance -Namespace $script:Namespace -ClassName MDM_SharedPC -OperationTimeoutSec 60
         if (@($instance).Count -ne 1) { throw 'SharedPC instance после настройки Unknown; partial prepare сохранён.' }
-        $instance | Set-CimInstance -Property @{EnableSharedPCMode=$true} | Out-Null
+        & $Trace 'enabling Shared PC'
+        $instance | Set-CimInstance -OperationTimeoutSec 60 -Property @{EnableSharedPCMode=$true} | Out-Null
+        & $Trace 'verifying effective Shared PC configuration'
         $readback=Get-Status $context
         if (-not $readback.SharedPCTargetMatches -or $readback.Conflicts.Count) { throw 'SharedPC/exemptions readback не подтверждён; partial prepare без rollback.' }
         Write-Metadata $context $true 'normal'
+        & $Trace 'saving prepared state and producing final status'
         return Get-ExamLabStatus
     } finally { $lock.Dispose() }
 }

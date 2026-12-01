@@ -59,33 +59,6 @@ function Set-ExamLabTasksEnabled([bool]$Enabled) {
     }
 }
 
-function Remove-ExamLabTree($Ownership, [string]$Path, [switch]$RetainMaintenance) {
-    if (-not (Test-Path -LiteralPath $Path)) { return }
-    $tree = $Ownership.Trees.PSObject.Properties[$Path]
-    if (-not (Test-ExamLabOwnedResource $Ownership $Path) -or -not $tree) {
-        Write-Warning "Retaining $Path because ownership is unconfirmed."
-        return
-    }
-    $items = @(Get-ExamLabProtectedTreeItems $Path | Sort-Object FullName -Descending)
-    foreach ($item in $items) {
-        if ($RetainMaintenance -and $item -is [IO.FileInfo] -and $item.DirectoryName -ieq $Path -and
-            $item.Name -in @('ExamLabMaintenance.ps1', 'ExamLabMaintenance.Core.ps1', 'ExamLab.LocalAccounts.ps1')) { continue }
-        $record = $tree.Value.PSObject.Properties[$item.FullName.Substring($Path.Length + 1)]
-        if (-not $record) {
-            Write-Warning "Retaining unrecorded resource $($item.FullName)."
-            continue
-        }
-        if ($item.PSIsContainer) {
-            if ($record.Value -ceq 'Directory' -and -not @(Get-ChildItem -LiteralPath $item.FullName -Force).Count) {
-                [IO.Directory]::Delete($item.FullName)
-            }
-        } elseif ((Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256).Hash -ceq $record.Value) {
-            Remove-Item -LiteralPath $item.FullName -Force
-        } else { Write-Warning "Retaining changed file $($item.FullName)." }
-    }
-    if (-not @(Get-ChildItem -LiteralPath $Path -Force).Count) { [IO.Directory]::Delete($Path) }
-}
-
 function Remove-ExamLabRecordedFile($Ownership, [string]$Path) {
     if (-not (Test-Path -LiteralPath $Path)) { return }
     $item = Get-Item -LiteralPath $Path -Force
@@ -214,35 +187,9 @@ try {
         return
     }
 
-    $wazuhMarker = 'HKLM:\SOFTWARE\ExamLabWazuhPilot'
-    if (Test-Path -LiteralPath $wazuhMarker) {
-        $wazuhFolder = Join-Path $examLabProgramFiles 'ExamLabWazuh'
-        $wazuhScript = Join-Path $wazuhFolder 'Install-ExamLabWazuh.ps1'
-        Assert-ExamLabProtectedPath $wazuhFolder -Readable
-        Assert-ExamLabProtectedPath $wazuhScript -Readable
-        $hash = Get-ItemPropertyValue -LiteralPath $wazuhMarker -Name 'SourceSha256'
-        if ((Get-FileHash -LiteralPath $wazuhScript -Algorithm SHA256).Hash -cne $hash) { throw 'The installed Wazuh runner differs from its ownership record.' }
-        $PSNativeCommandUseErrorActionPreference = $false
-        & $examLabPowerShell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $wazuhScript -Action Uninstall
-        if ($LASTEXITCODE -ne 0) { throw "Local Wazuh removal failed with exit code $LASTEXITCODE." }
-    }
+    Remove-ExamLabWazuhInstallation | Out-Null
+    Remove-ExamLabOwnedAlertRegistration $ownership
 
-    $alertKey = 'HKLM:\SOFTWARE\ExamLabAlertPilot'
-    $sourceKey = 'HKLM:\SYSTEM\CurrentControlSet\Services\EventLog\Application\ExamLab-Alert'
-    foreach ($resource in @($alertKey, 'ExamLab-Alert event source')) {
-        $path = if ($resource -eq $alertKey) { $alertKey } else { $sourceKey }
-        if (-not (Test-Path -LiteralPath $path)) { continue }
-        $mutable = if ($resource -eq $alertKey) { @('Status') } else { @() }
-        $record = $ownership.Trees.PSObject.Properties[$resource]
-        if ((Test-ExamLabOwnedResource $ownership $resource) -and $record -and
-            (Get-ExamLabRegistryFingerprint $path $mutable) -ceq $record.Value) {
-            if ($resource -eq $alertKey) { Remove-Item -LiteralPath $alertKey }
-            else {
-                Add-Type -AssemblyName System.Diagnostics.EventLog
-                [Diagnostics.EventLog]::DeleteEventSource('ExamLab-Alert')
-            }
-        } else { Write-Warning "Retaining changed or reused registration $path." }
-    }
     foreach ($name in 'ExamLab - Moodle.lnk', 'ExamLab - IDEA.lnk') {
         Remove-ExamLabRecordedFile $ownership (Join-Path ([Environment]::GetFolderPath('CommonDesktopDirectory')) $name)
     }
@@ -252,7 +199,7 @@ try {
             Write-Warning 'Retaining the Gradle cache because the reused machine environment still references it.'
             continue
         }
-        Remove-ExamLabTree $ownership (Join-Path $examLabProgramFiles $name)
+        Remove-ExamLabOwnedTree $ownership (Join-Path $examLabProgramFiles $name)
     }
 
     . (Join-Path $examLabCodePath 'ExamLabRootTrust.ps1')
@@ -284,7 +231,7 @@ try {
         if (Test-Path -LiteralPath $examLabArpKey) { Remove-Item -LiteralPath $examLabArpKey }
     } else { Write-Warning 'Retaining the reused ExamLab app entry.' }
     if (-not $reusedTask -and $ownedArp) {
-        Remove-ExamLabTree $ownership $examLabCodePath -RetainMaintenance
+        Remove-ExamLabOwnedTree $ownership $examLabCodePath -RetainMaintenance
     }
     $ownership.Version = $null
     $ownership.Roots = [pscustomobject]@{}
@@ -293,7 +240,7 @@ try {
     # Retain proofs for leftover resources. A later install must not claim those left deliberately.
     Save-ExamLabOwnership $ownership
     if (-not $reusedTask -and $ownedArp) {
-        Remove-ExamLabTree $ownership $examLabCodePath
+        Remove-ExamLabOwnedTree $ownership $examLabCodePath
     } else { Write-Warning 'Retaining the code needed by existing tasks or the app entry.' }
     Write-Host 'ExamLab removal completed. Shared PC preparation and local records are retained.'
 } finally { $maintenance.Dispose() }

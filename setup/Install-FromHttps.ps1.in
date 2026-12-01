@@ -268,12 +268,19 @@
     $maintenance = $null
     $systemChanges = $false
     try {
-        if ($Action -eq 'Apply') {
+        if ($Action -in 'Apply', 'Cleanup') {
             $maintenance = Open-ExamLabMaintenanceLock
             Add-InstallPhase 'recover-interrupted-installation'
             $recovery = [Collections.Generic.List[object]]::new()
             try { Invoke-ExamLabInstallRecovery | ForEach-Object { $recovery.Add($_) } }
             finally { Save-InstallReport 'previous-attempt-recovery.json' ($recovery.ToArray()) }
+            if ($Clean -or $Action -eq 'Cleanup') {
+                Add-InstallPhase 'confirmed-cleanup'
+                $cleanup = [Collections.Generic.List[object]]::new()
+                try { Invoke-ExamLabConfirmedCleanup '@REVISION@' | ForEach-Object { $cleanup.Add($_) } }
+                finally { Save-InstallReport 'confirmed-cleanup.json' ($cleanup.ToArray()) }
+                if ($Action -eq 'Cleanup') { return }
+            }
         }
         $taskChecks = @(Get-ExamLabTaskCheck)
         Save-InstallReport 'task-checks-before.json' $taskChecks
@@ -382,6 +389,9 @@
         Add-InstallPhase 'register-alert-event-source'
         Add-ExamLabInstallResidual 'ExamLab alert' 'Verify the event source and alert configuration after interruption.'
         Set-UpAlert
+        Save-ExamLabOwnedTree $ownership (Join-Path $programFiles 'ExamLabAlert')
+        Save-ExamLabAlertRegistration $ownership
+        Save-ExamLabOwnership $ownership
         Add-ExamLabInstallResidual 'Wazuh agent' 'Verify the MSI installation and service state after interruption.'
         Invoke-Setup 'Install-ExamLabWazuh.ps1' @('-Action', 'Install', '-MsiPath', $msi, '-ManagerIPv4', $enrollment.ManagerIPv4,
             '-AgentKeyPath', $enrollment.WazuhKeyPath, '-UsePublishedInstallers')
@@ -389,7 +399,14 @@
         Add-ExamLabInstallResidual 'Shared PC' 'Verify the effective Shared PC policy after interruption.'
         $before = [IO.File]::GetLastWriteTimeUtc((Join-Path $examLabStatePath 'prepare.log'))
         try { $prepared = Invoke-ExamLabSystemTask 'prepare' 610 }
-        finally { Copy-CurrentTaskReport 'prepare' $before }
+        finally {
+            Copy-CurrentTaskReport 'prepare' $before
+            try {
+                Get-ScheduledTaskInfo -TaskName 'ExamLab-Local-prepare' -TaskPath '\' |
+                    Select-Object LastRunTime, LastTaskResult, NumberOfMissedRuns |
+                    ForEach-Object { Save-InstallReport 'prepare-task-result.json' $_ }
+            } catch { Write-Warning "Could not read the prepare task result: $_" }
+        }
         if ($prepared.Prepared -ne $true -or $prepared.SharedPCTargetMatches -ne $true -or $prepared.Conflicts.Count) {
             throw 'Shared PC preparation is unconfirmed. See system-prepare.log.'
         }

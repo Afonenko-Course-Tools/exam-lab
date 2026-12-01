@@ -58,6 +58,7 @@ function Collect-ExamLabDiagnostics {
 
     $targets = [ordered]@{
         'msi' = @{ LogName = 'Application'; ProviderName = 'MsiInstaller'; StartTime = $since }
+        'prepare' = @{ LogName = 'Application'; ProviderName = 'ExamLab-Alert'; Id = 6201; StartTime = $since }
         'service-control' = @{ LogName = 'System'; ProviderName = 'Service Control Manager'; Id = 7000, 7001, 7023, 7024, 7031, 7034, 7040, 7045; StartTime = $since }
         'schannel' = @{ LogName = 'System'; ProviderName = 'Schannel'; StartTime = $since }
         'task-scheduler' = @{ LogName = 'Microsoft-Windows-TaskScheduler/Operational'; StartTime = $since }
