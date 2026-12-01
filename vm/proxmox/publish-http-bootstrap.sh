@@ -36,9 +36,9 @@ if not reference:
 name, release = reference.groups()
 script = check.with_name(name)
 data = plain(script)
-if (f"\$size = {len(data)}\r\n" not in check_text
-        or f"\$expected = '{hashlib.sha256(data).hexdigest()}'\r\n" not in check_text
-        or f"\$release = '{release}'\r\n" not in start_text):
+if (f"$size = {len(data)}\r\n" not in check_text
+        or f"$expected = '{hashlib.sha256(data).hexdigest()}'\r\n" not in check_text
+        or f"$release = '{release}'\r\n" not in start_text):
     raise SystemExit('Сценарий Check, загрузчик и закреплённые хеши не совпадают.')
 print(script)
 PY
