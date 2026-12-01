@@ -7,6 +7,30 @@ try {
     $env:ProgramFiles=$temporary; $env:ProgramData=$temporary
     $networkModule=Import-Module (Join-Path $PSScriptRoot '..\windows\ExamNetwork.psm1') -Force -PassThru
     $module=Import-Module (Join-Path $PSScriptRoot '..\windows\ExamLab.psm1') -Force -PassThru
+    $pol = Join-Path $temporary 'Registry.pol'
+    & $module { param($Path) Assert-InitialMachinePolicy $Path } $pol
+    $utf16 = [Text.Encoding]::Unicode
+    $key = 'SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer'
+    $value = 'SettingsPageVisibility'
+    $visibility = $utf16.GetBytes("hide:cortana;cortana-language;cortana-moredetails;cortana-notifications`0")
+    $separator = $utf16.GetBytes(';')
+    $header = [Text.Encoding]::ASCII.GetBytes('PReg') + [BitConverter]::GetBytes([int]1)
+    [IO.File]::WriteAllBytes($pol, $header)
+    & $module { param($Path) Assert-InitialMachinePolicy $Path } $pol
+    [byte[]]$known = $header + $utf16.GetBytes("[${key}`0;${value}`0;") +
+        [BitConverter]::GetBytes([int]1) + $separator + [BitConverter]::GetBytes([int]$visibility.Length) +
+        $separator + $visibility + $utf16.GetBytes(']')
+    [IO.File]::WriteAllBytes($pol, $known)
+    & $module { param($Path) Assert-InitialMachinePolicy $Path } $pol
+    $after = [IO.File]::ReadAllBytes($pol)
+    if (-not [Linq.Enumerable]::SequenceEqual[byte]($known, $after)) { throw 'Проверка изменила Registry.pol.' }
+    $known[$known.Length - 8] = 88
+    [IO.File]::WriteAllBytes($pol, $known)
+    $refused = $false
+    try { & $module { param($Path) Assert-InitialMachinePolicy $Path } $pol } catch { $refused = $true }
+    if (-not $refused) { throw 'Другая политика того же размера была допущена.' }
+    Remove-Item -LiteralPath $pol
+    'PASS Registry.pol: исходный шаблон Cortana сохраняется, другой файл отклоняется.'
     $traceAttempt = [pscustomobject]@{ revision=17; examId='file-trace-demo'; localGeneration='baseline' }
     $traceState = [pscustomobject]@{
         Assignment = [pscustomobject]@{ mode='exam'; revision=17; examId='file-trace-demo' }

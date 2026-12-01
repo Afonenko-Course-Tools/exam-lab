@@ -420,6 +420,17 @@ function Write-Metadata {
 
 function Get-ExamLabStatus { Get-Status (Read-Context) }
 
+function Assert-InitialMachinePolicy([string]$Path) {
+    if (-not (Test-ExistingFile $Path)) { return }
+    $item = Get-Item -LiteralPath $Path -Force
+    if ($item.Length -le 8) { return }
+    # Проверенная политика ПК 124-201 скрывает только страницы Cortana.
+    # Файл остаётся на месте, остальные шаблоны требуют отдельного разбора.
+    if ($item.Length -eq 338 -and (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash -eq
+        '4FA583D1C18B958C3A24C9DD046DD31B2EFE195FEC87893831D1BDD816405870') { return }
+    throw 'Существующая machine Registry.pol требует адресного разбора до SharedPC prepare.'
+}
+
 function Get-PreparationContext([scriptblock]$Trace) {
     & $Trace 'reading local configuration and permissions'
     $context=Read-Context -Trace $Trace
@@ -441,9 +452,7 @@ function Get-PreparationContext([scriptblock]$Trace) {
     if (-not $context.Metadata) {
         # Нельзя перекрывать чужую machine GPO даже во время однократной подготовки.
         $machinePol=Join-Path $env:windir 'System32\GroupPolicy\Machine\Registry.pol'
-        if ([IO.File]::Exists($machinePol) -and (New-Object IO.FileInfo($machinePol)).Length -gt 8) {
-            throw 'Существующая machine Registry.pol требует адресного разбора до SharedPC prepare.'
-        }
+        Assert-InitialMachinePolicy $machinePol
         foreach ($node in @('SOFTWARE\Microsoft\Windows\CurrentVersion\SharedPC\NodeValues',
             'SOFTWARE\Microsoft\PolicyManager\current\device\SharedPC')) {
             $key=[Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($node)

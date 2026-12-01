@@ -335,7 +335,7 @@ $lines = @(
         }
         if ($seat.SharedPC.Status -eq 'Unavailable') { 'В этом сеансе не удалось прочитать экземпляр Shared PC.' }
         if ($seat.LocalPolicy.Status -eq 'Observed' -and $seat.LocalPolicy.Value.MachineRegistryPolBytes -gt 8) {
-            'Найдена существующая машинная Registry.pol. Для первой подготовки потребуется проверить её содержимое.'
+            'Найдена машинная Registry.pol. Установщик допускает только проверенный шаблон. SHA-256 указан в seat-preflight.json, если файл доступен для чтения.'
         }
         'В seat-preflight.json сохранены результаты чтения. Допуск регистрации, SYSTEM-задача prepare и режим контрольной требуют отдельной проверки.'
     }
