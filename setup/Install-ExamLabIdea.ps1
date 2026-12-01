@@ -21,6 +21,7 @@ $utf8 = [Text.UTF8Encoding]::new($false)
 $compatibleLauncherHashes = @(
     'a83948fc317c678bc50004acace7c5e70cc6cce5570580be318db0f04ba9c6e0' # 6ee9951
     '420ea4cf21e4e453ca304d3be6f91e11bcce2b113910f5b3bc440e225285c8c2' # c9d5719
+    '60f3a607ac9c74b6384ca841e715694f38a940ec7b2d1bad90fbf1165c69248d' # cb57f64
 )
 
 function Set-LocalText([string]$Path, [string]$Text) {
@@ -35,9 +36,10 @@ function Set-LocalText([string]$Path, [string]$Text) {
     }
 }
 
-function Copy-NewFile([string]$SourcePath, [string]$DestinationPath) {
+function Copy-NewFile([string]$SourcePath, [string]$DestinationPath, [long]$MaximumBytes = [long]::MaxValue) {
     $source = [IO.File]::OpenRead($SourcePath)
     try {
+        if ($source.Length -gt $MaximumBytes) { throw "File is too large to back up: $SourcePath" }
         # Create with the destination directory's access rules.
         $destination = [IO.File]::Open($DestinationPath, 'CreateNew', 'Write', 'None')
         try { $source.CopyTo($destination) } finally { $destination.Dispose() }
@@ -128,22 +130,46 @@ function Get-PlainItem([string]$Path, [bool]$Directory) {
     $item
 }
 
-function Assert-ProtectedItem([string]$Path, [bool]$Directory) {
-    $item = Get-PlainItem $Path $Directory
-    $acl = Get-Acl -LiteralPath $item.FullName
+function Get-IdeaItemAccessIssue($Item) {
+    $acl = Get-Acl -LiteralPath $Item.FullName
     $trusted = @('S-1-5-18', 'S-1-5-32-544', $identity.User.Value,
         'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
     $writes = [Security.AccessControl.FileSystemRights]'CreateFiles, CreateDirectories, WriteAttributes, WriteExtendedAttributes, Delete, DeleteSubdirectoriesAndFiles, ChangePermissions, TakeOwnership'
     if ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin $trusted) {
-        throw "Unexpected owner: $Path"
+        return "Unexpected owner: $($Item.FullName)"
     }
     foreach ($rule in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
         if ($rule.AccessControlType -eq 'Allow' -and ($rule.FileSystemRights -band $writes) -and
             -not ($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) -and
             $rule.IdentityReference.Value -notin $trusted) {
-            throw "Ordinary users can modify $Path"
+            return "Ordinary users can modify $($Item.FullName)"
         }
     }
+}
+
+function Assert-ProtectedItem([string]$Path, [bool]$Directory) {
+    $issue = Get-IdeaItemAccessIssue (Get-PlainItem $Path $Directory)
+    if ($issue) { throw $issue }
+}
+
+function Test-ManagedIdeaConfig($Config) {
+    if ($Config -isnot [pscustomobject]) { return $false }
+    $names = @('Schema', 'IdeaExecutable', 'JdkHome', 'GradleCache', 'GradleDistributionSHA256')
+    if (@($Config.PSObject.Properties).Count -ne $names.Count -or
+        @($names | Where-Object { -not $Config.PSObject.Properties[$_] }).Count -or
+        ($Config.Schema -isnot [int] -and $Config.Schema -isnot [long]) -or $Config.Schema -ne 1) { return $false }
+    foreach ($name in 'IdeaExecutable', 'JdkHome', 'GradleCache') {
+        if ($Config.$name -isnot [string] -or $Config.$name -notmatch '^[A-Za-z]:[\\/]') { return $false }
+    }
+    return ($Config.GradleDistributionSHA256 -is [string] -and $Config.GradleDistributionSHA256 -match '\A[0-9a-f]{64}\z')
+}
+
+function Get-IdeaIntegrationRepair([bool]$Exists, [bool]$LauncherRecognized, [bool]$ArchiveValid,
+    [bool]$ConfigManaged, [bool]$ConfigMatches) {
+    if ($Exists -and -not ($LauncherRecognized -or ($ConfigManaged -and $ArchiveValid))) {
+        throw 'Cannot verify ownership of the existing ExamLab IDEA integration.'
+    }
+    [pscustomobject]@{ Launcher=(-not $LauncherRecognized); Archive=(-not $ArchiveValid); Config=(-not $ConfigMatches) }
 }
 
 function New-IdeaAccessControl([switch]$Directory, [switch]$Private) {
@@ -184,13 +210,14 @@ $jdk = (Get-PlainItem $software.After.JDK.Selected.Path $true).FullName
 $cache = (Get-PlainItem $GradleCachePath $true).FullName
 Assert-ProtectedItem $cache $true
 Assert-ProtectedItem (Join-Path $cache 'modules-2') $true
-$configText = [ordered]@{
+$desiredConfig = [ordered]@{
     Schema = 1
     IdeaExecutable = $idea
     JdkHome = $jdk
     GradleCache = $cache
     GradleDistributionSHA256 = $distributionHash
-} | ConvertTo-Json
+}
+$configText = $desiredConfig | ConvertTo-Json
 
 Assert-ProtectedItem $programFiles $true
 $installation = Join-Path $programFiles 'ExamLabIdea'
@@ -205,51 +232,95 @@ $shortcutPath = Join-Path $desktop $shortcutName
 $powershell = Join-Path $programFiles 'PowerShell\7\pwsh.exe'
 $arguments = '-NoLogo -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}" -Launch' -f $entry
 $shortcutExists = Test-Path -LiteralPath $shortcutPath
+$unsafeShortcut = $false
 if ($shortcutExists) {
-    Assert-ProtectedItem $shortcutPath $false
-    $shortcut = $shell.CreateShortcut($shortcutPath)
-    if ($shortcut.TargetPath -ine $powershell -or $shortcut.Arguments -cne $arguments) {
-        throw 'A different ExamLab - IDEA shortcut already exists.'
+    $shortcutItem = Get-PlainItem $shortcutPath $false
+    $issue = Get-IdeaItemAccessIssue $shortcutItem
+    if ($issue) {
+        if ($Verify) { throw $issue }
+        $unsafeShortcut = $true
+    } else {
+        $shortcut = $shell.CreateShortcut($shortcutPath)
+        if ($shortcut.TargetPath -ine $powershell -or $shortcut.Arguments -cne $arguments) {
+            throw 'A different protected ExamLab - IDEA shortcut already exists.'
+        }
     }
 }
 
-if (Test-Path -LiteralPath $installation) {
+$integrationExists = Test-Path -LiteralPath $installation
+$launcherRecognized = $archiveValid = $configManaged = $configMatches = $false
+if ($integrationExists) {
     Assert-ProtectedItem $installation $true
-    Assert-ProtectedItem $entry $false
-    Assert-ProtectedItem $configPath $false
-    Assert-ProtectedItem $installedArchive $false
-    $launcherHash = (Get-FileHash -LiteralPath $entry).Hash
-    if ((Get-FileHash -LiteralPath $installedArchive -Algorithm SHA256).Hash -ine $distributionHash -or
-        [IO.File]::ReadAllText($configPath) -cne $configText -or
-        $launcherHash -notin ($compatibleLauncherHashes + (Get-FileHash -LiteralPath $PSCommandPath).Hash)) {
-        throw 'An existing ExamLab IDEA setup differs from this release. Review its protected files.'
+    if (Test-Path -LiteralPath $entry) {
+        Assert-ProtectedItem $entry $false
+        $launcherHash = (Get-FileHash -LiteralPath $entry -Algorithm SHA256).Hash
+        $launcherRecognized = $launcherHash -in ($compatibleLauncherHashes + (Get-FileHash -LiteralPath $PSCommandPath).Hash)
     }
-} else {
-    if ($Verify) { throw 'The ExamLab IDEA setup is missing.' }
-    if (-not $GradleArchivePath) { throw 'The verified Gradle distribution ZIP is required for first setup.' }
-    Assert-ProtectedItem $GradleArchivePath $false
+    if (Test-Path -LiteralPath $installedArchive) {
+        Assert-ProtectedItem $installedArchive $false
+        $archiveValid = (Get-FileHash -LiteralPath $installedArchive -Algorithm SHA256).Hash -ieq $distributionHash
+    }
+    if (Test-Path -LiteralPath $configPath) {
+        Assert-ProtectedItem $configPath $false
+        try {
+            $existingConfig = [IO.File]::ReadAllText($configPath) | ConvertFrom-Json -DateKind String -NoEnumerate
+            $configManaged = Test-ManagedIdeaConfig $existingConfig
+            $configMatches = $configManaged -and @($desiredConfig.Keys | Where-Object {
+                $existingConfig.$_ -ine $desiredConfig[$_]
+            }).Count -eq 0
+        } catch { Write-Warning "Unable to read the existing IDEA configuration: $($_.Exception.Message)" }
+    }
+    Write-Host "IDEA integration: recognized launcher=$launcherRecognized; current Gradle archive=$archiveValid; managed configuration=$configManaged; current configuration=$configMatches."
+}
+$repair = Get-IdeaIntegrationRepair $integrationExists $launcherRecognized $archiveValid $configManaged $configMatches
+if ($Verify) {
+    if ($repair.Launcher -or $repair.Archive -or $repair.Config -or -not $shortcutExists) {
+        throw 'The ExamLab IDEA integration needs repair. See the component checks above.'
+    }
+    Write-Host 'ExamLab IDEA configuration, verified Gradle distribution, and desktop shortcut are present.'
+    return
+}
+if ($repair.Archive -or $repair.Launcher -or $repair.Config) {
     $staging = "$installation-$([Guid]::NewGuid().ToString('N'))"
     [void][IO.FileSystemAclExtensions]::CreateDirectory((New-IdeaAccessControl -Directory), $staging)
     try {
-        $archive = Join-Path $staging $distribution
-        Copy-NewFile $GradleArchivePath $archive
-        if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ine $distributionHash) {
-            throw 'The Gradle distribution ZIP does not match the pinned SHA-256.'
+        $changed = @(
+            if ($repair.Archive) {
+                if (-not $GradleArchivePath) { throw 'The verified Gradle distribution ZIP is required.' }
+                Assert-ProtectedItem $GradleArchivePath $false
+                $archive = Join-Path $staging $distribution
+                Copy-NewFile $GradleArchivePath $archive
+                if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ine $distributionHash) {
+                    throw 'The Gradle distribution ZIP does not match the pinned SHA-256.'
+                }
+                $distribution
+            }
+            if ($repair.Launcher) {
+                Copy-NewFile $PSCommandPath (Join-Path $staging $scriptName)
+                $scriptName
+            }
+            if ($repair.Config) {
+                [IO.File]::WriteAllText((Join-Path $staging $configName), $configText, $utf8)
+                $configName
+            }
+        )
+        if ($integrationExists) {
+            Write-Warning "Repairing protected ExamLab IDEA files: $($changed -join ', ')."
+            foreach ($name in $changed) {
+                $target = Join-Path $installation $name
+                if (Test-Path -LiteralPath $target) { Assert-ProtectedItem $target $false }
+                [IO.File]::Move((Join-Path $staging $name), $target, $true)
+                Assert-ProtectedItem $target $false
+            }
+        } else {
+            [IO.Directory]::Move($staging, $installation)
         }
-        [IO.File]::WriteAllBytes((Join-Path $staging $scriptName), [IO.File]::ReadAllBytes($PSCommandPath))
-        [IO.File]::WriteAllText((Join-Path $staging $configName), $configText, $utf8)
-        [IO.Directory]::Move($staging, $installation)
     } finally {
         if ([IO.Directory]::Exists($staging)) { [IO.Directory]::Delete($staging, $true) }
     }
 }
 
-if ($Verify) {
-    if (-not $shortcutExists) { throw 'The ExamLab - IDEA shortcut is missing.' }
-    Write-Host 'ExamLab IDEA configuration, verified Gradle distribution, and desktop shortcut are present.'
-    return
-}
-if (-not $shortcutExists) {
+if (-not $shortcutExists -or $unsafeShortcut) {
     # Stage under the checked desktop so that publication stays on its actual volume.
     $shortcutStage = Join-Path $desktop ('.ExamLabIdeaShortcut-' + [Guid]::NewGuid().ToString('N'))
     [void][IO.FileSystemAclExtensions]::CreateDirectory((New-IdeaAccessControl -Directory -Private), $shortcutStage)
@@ -264,7 +335,15 @@ if (-not $shortcutExists) {
         # Seal the new file before publishing it into a directory with its own inheritable rules.
         Set-Acl -LiteralPath $stagedShortcut -AclObject (New-IdeaAccessControl)
         Assert-ProtectedItem $stagedShortcut $false
-        [IO.File]::Move($stagedShortcut, $shortcutPath)
+        if ($unsafeShortcut) {
+            $oldShortcut = Get-PlainItem $shortcutPath $false
+            if (-not (Get-IdeaItemAccessIssue $oldShortcut)) { throw 'The desktop shortcut changed during repair.' }
+            $backup = Join-Path $programFiles ('ExamLabShortcutBackup-' + [Guid]::NewGuid().ToString('N'))
+            [void][IO.FileSystemAclExtensions]::CreateDirectory((New-IdeaAccessControl -Directory -Private), $backup)
+            Copy-NewFile $shortcutPath (Join-Path $backup "$shortcutName.bak") -MaximumBytes 1MB
+            Write-Warning "Replacing the unsafe ExamLab IDEA shortcut. Backup: $backup"
+        }
+        [IO.File]::Move($stagedShortcut, $shortcutPath, $unsafeShortcut)
         Assert-ProtectedItem $shortcutPath $false
     } finally {
         [IO.Directory]::Delete($shortcutStage, $true)

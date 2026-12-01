@@ -325,7 +325,7 @@
         $softwareReport = Join-Path $diagnosticReport 'software.json'
         $machineReport = Join-Path $diagnosticReport 'installation.json'
         $prepareArguments = @('-Action', 'Prepare', '-HumanOutput', '-ReportPath', $softwareReport,
-            '-CacheDirectory', $published, '-UsePublishedInstallers',
+            '-CacheDirectory', $published, '-UsePublishedInstallers', '-ResolveIdeaConflict',
             '-ExpectedPlanPath', (Join-Path $diagnosticReport 'early-check.json'))
         $restartRequired = $false
         Write-Host 'Checking and preparing IDEA, JDK, Git, and Gradle.'
@@ -341,9 +341,11 @@
         Install-PilotGradleCache
         Invoke-Setup 'Install-ExamLabIdea.ps1' @('-SoftwareReportPath', $softwareReport,
             '-GradleCachePath', (Join-Path $programFiles 'ExamLabGradleCache'), '-GradleArchivePath', $gradleArchive)
-        foreach ($name in 'ExamLabIdea', 'ExamLabGradleCache') {
-            Save-ExamLabOwnedTree $ownership (Join-Path $programFiles $name)
-        }
+        $ideaRoot = Join-Path $programFiles 'ExamLabIdea'
+        $verifiedIdeaFiles = @('Install-ExamLabIdea.ps1', 'exam-lab-idea.json', 'gradle-9.8.2-bin.zip' |
+            ForEach-Object { Join-Path $ideaRoot $_ })
+        Save-ExamLabOwnedTree $ownership $ideaRoot -VerifiedFiles $verifiedIdeaFiles
+        Save-ExamLabOwnedTree $ownership (Join-Path $programFiles 'ExamLabGradleCache')
         Save-ExamLabOwnedFile $ownership (Join-Path ([Environment]::GetFolderPath('CommonDesktopDirectory')) 'ExamLab - IDEA.lnk')
 
         Add-InstallPhase 'enrollment-prerequisites'

@@ -276,6 +276,7 @@ $lines = @(
                 $operation = switch ($step.Operation) {
                     'Keep' { 'сохранить' }
                     'Install' { 'установить' }
+                    'Replace' { "заменить конфликтующий экземпляр $($step.Replacement.Path)" }
                     'Block' { 'нужно решение администратора' }
                     default { $step.Operation }
                 }

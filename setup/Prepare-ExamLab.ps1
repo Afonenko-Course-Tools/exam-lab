@@ -10,6 +10,8 @@ Prepare (Apply) и Verify требуют PowerShell 7.6 x64 и повышенн�
 Отчёт Check. Prepare сверяет действия, версии и пути перед изменениями.
 .PARAMETER ReplaceIdeaPath
 Явное согласие на удаление одной зарегистрированной машинной установки IDEA по её полному пути.
+.PARAMETER ResolveIdeaConflict
+Разрешает заменить единственную подтверждённую конфликтующую установку IDEA. Check показывает действие в плане.
 .PARAMETER UsePublishedInstallers
 Внутренний режим локального пилота. Требует защищённый CacheDirectory с готовой HTTPS-поставкой.
 .PARAMETER HumanOutput
@@ -30,6 +32,7 @@ param(
     [switch]$UsePublishedInstallers,
     [string]$ExpectedPlanPath,
     [string]$ReplaceIdeaPath,
+    [switch]$ResolveIdeaConflict,
     [switch]$HumanOutput
 )
 $ErrorActionPreference = 'Stop'
@@ -407,9 +410,9 @@ function Get-Inventory([switch]$VerifyVersions) {
         WinDirStat=(Get-Tool WinDirStat '' $entries) }
 }
 
-function Get-IdeaReplacement($Inventory) {
-    if ($ReplaceIdeaPath -notmatch '^[A-Za-z]:[\\/]') { throw 'Conflict: -ReplaceIdeaPath требует полный локальный путь.' }
-    $target = ConvertTo-ToolRoot $ReplaceIdeaPath IDEA
+function Get-IdeaReplacement($Inventory, [string]$Path) {
+    if ($Path -notmatch '^[A-Za-z]:[\\/]') { throw 'Conflict: замена IDEA требует полный локальный путь.' }
+    $target = ConvertTo-ToolRoot $Path IDEA
     $candidate = @($Inventory.IDEA.Candidates | Where-Object Path -ieq $target)
     if ($candidate.Count -and $candidate[0].Compatible -and $candidate[0].Version -eq $pins.IDEA.Version) { return }
     $launcher = Join-Path $target 'bin\idea64.exe'
@@ -427,6 +430,12 @@ function Get-IdeaReplacement($Inventory) {
         ($matches[0].Location -and (ConvertTo-ToolRoot $matches[0].Location IDEA) -ine $target) -or
         -not (Test-Path -LiteralPath $uninstaller -PathType Leaf) -or -not (Test-TrustedExecutable $uninstaller)) {
         throw "Conflict: для $target нужна единственная машинная запись со штатным защищённым bin\uninstall.exe."
+    }
+    if ($ResolveIdeaConflict -and -not $ReplaceIdeaPath) {
+        $signature = Get-AuthenticodeSignature -LiteralPath $uninstaller
+        if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'JetBrains') {
+            throw "Conflict: не подтверждена подпись JetBrains штатного деинсталлятора в $target."
+        }
     }
     $environment = Get-EnvironmentObservation
     $registeredPaths = @($environment.MachinePath -split ';') + @($environment.UserPath -split ';')
@@ -457,16 +466,22 @@ function Get-SoftwarePlan($Inventory) {
     if ($ReplaceIdeaPath) {
         try {
             if ($IdeaPath) { throw 'Conflict: -IdeaPath и -ReplaceIdeaPath задают несовместимые действия.' }
-            $replacement = Get-IdeaReplacement $Inventory
+            $replacement = Get-IdeaReplacement $Inventory $ReplaceIdeaPath
         } catch { $blockers.Add($_.Exception.Message) }
+    } elseif ($ResolveIdeaConflict -and -not ($IdeaPath -or $InstallAlongside) -and $Inventory.IDEA.State -eq 'Conflict') {
+        $conflicts = @($Inventory.IDEA.Candidates | Where-Object { -not $_.Compatible -and $_.Version })
+        if ($conflicts.Count -eq 1) {
+            try { $replacement = Get-IdeaReplacement $Inventory $conflicts[0].Path }
+            catch { $blockers.Add($_.Exception.Message) }
+        }
     }
     foreach ($name in $installOrder) {
         $pin = $pins[$name]
         $tool = $Inventory.$name
         $selected = $tool.Selected
         $remove = $null
-        $explicitIdeaReplacement = $name -eq 'IDEA' -and $ReplaceIdeaPath -and -not $blockers.Count
-        if ($explicitIdeaReplacement) {
+        $replaceIdea = $name -eq 'IDEA' -and ($ReplaceIdeaPath -or $replacement) -and -not $blockers.Count
+        if ($replaceIdea) {
             $remove = $replacement
             $selected = $tool.Candidates | Where-Object { $_.Compatible -and $_.Version -eq $pins.IDEA.Version -and
                 (-not $remove -or $_.Path -ine $remove.Path) } | Select-Object -First 1
@@ -488,9 +503,9 @@ function Get-SoftwarePlan($Inventory) {
                 $reason = 'Непригодный Temurin 25 уже зарегистрирован. Второй MSI этой версии может изменить прежний JDK.'
             } elseif ($name -eq 'WinDirStat' -and $tool.State -eq 'Conflict') {
                 $reason = 'Обнаружена машинная установка WinDirStat, пригодность которой не подтверждена. Проверьте её перед установкой.'
-            } elseif ($tool.State -eq 'Conflict' -and -not ($alongside -or $explicitIdeaReplacement)) {
+            } elseif ($tool.State -eq 'Conflict' -and -not ($alongside -or $replaceIdea)) {
                 $reason = "Выберите подходящий каталог через -${name}Path. IDEA и Gradle можно установить рядом с -InstallAlongside."
-            } elseif (Test-Path -LiteralPath $destination) {
+            } elseif ((Test-Path -LiteralPath $destination) -and (-not $remove -or $remove.Path -ine $destination)) {
                 $reason = "Занят каталог назначения $destination."
             }
             if ($reason) {
@@ -564,16 +579,20 @@ function Confirm-SoftwareDiskSpace($Space, [switch]$Apply) {
 
 function Remove-ReplacedIdea($Approved) {
     $inventory = Get-Inventory
-    $current = Get-IdeaReplacement $inventory
+    $current = Get-IdeaReplacement $inventory $Approved.Path
     if (-not $current -or ($current | ConvertTo-Json -Compress) -cne ($Approved | ConvertTo-Json -Compress)) {
         throw 'Conflict: экземпляр IDEA или штатный деинсталлятор изменился после проверки.'
     }
-    Write-Host "Удаление IDEA $($Approved.Version) по согласованному пути $($Approved.Path)."
+    Write-Warning "Удаляется конфликтующая IDEA $($Approved.Version) по пути $($Approved.Path) штатным деинсталлятором JetBrains."
     $process = Start-Process -FilePath $Approved.Uninstaller -ArgumentList '/S' -WorkingDirectory (Split-Path $Approved.Uninstaller -Parent) -Wait -PassThru
     $script:Changes.Add([pscustomobject]@{ Tool='IDEA'; Operation='Uninstall'; Path=$Approved.Path; Version=$Approved.Version; ExitCode=$process.ExitCode })
     if ($process.ExitCode -ne 0 -or (Test-Path -LiteralPath (Join-Path $Approved.Path 'bin\idea64.exe')) -or
         (Test-Path -LiteralPath $Approved.RegistryPath)) {
         throw "Деинсталляция IDEA в $($Approved.Path) не подтверждена, код $($process.ExitCode)."
+    }
+    if ((Test-Path -LiteralPath $Approved.Path -PathType Container) -and
+        (Test-TrustedExecutable $Approved.Path) -and -not @(Get-ChildItem -LiteralPath $Approved.Path -Force).Count) {
+        [IO.Directory]::Delete($Approved.Path)
     }
 }
 

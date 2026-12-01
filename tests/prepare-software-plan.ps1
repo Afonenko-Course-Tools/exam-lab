@@ -53,7 +53,29 @@ if ($warnings.Count -ne 1 -or $warnings[0] -isnot [Management.Automation.Warning
 }
 'PASS Место: Check предупреждает, Apply блокируется только ниже размера временных копий.'
 
-$UsePublishedInstallers = $InstallAlongside = $false
+$ideaSource = Join-Path $PSScriptRoot '../setup/Install-ExamLabIdea.ps1'
+$ideaAst = [Management.Automation.Language.Parser]::ParseFile($ideaSource, [ref]$null, [ref]$parseErrors)
+if ($parseErrors.Count) { throw ($parseErrors | Out-String) }
+foreach ($node in $ideaAst.EndBlock.Statements | Where-Object {
+    $_ -is [Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -in 'Test-ManagedIdeaConfig', 'Get-IdeaIntegrationRepair'
+}) {
+    . ([ScriptBlock]::Create($node.Extent.Text))
+}
+$config = [pscustomobject]@{ Schema=1; IdeaExecutable='C:\Program Files\JetBrains\bin\idea64.exe'
+    JdkHome='C:\Program Files\Java25'; GradleCache='C:\Program Files\ExamLabGradleCache'
+    GradleDistributionSHA256=('a' * 64) }
+if (-not (Test-ManagedIdeaConfig $config)) { throw 'Прежняя конфигурация IDEA не распознана.' }
+$repair = Get-IdeaIntegrationRepair $true $true $true $true $false
+if (-not $repair.Config -or $repair.Launcher -or $repair.Archive) {
+    throw 'Изменение пути JDK должно обновить только конфигурацию IDEA.'
+}
+$refused = $false
+try { $null = Get-IdeaIntegrationRepair $true $false $false $true $false }
+catch { $refused = $_.Exception.Message -like 'Cannot verify ownership*' }
+if (-not $refused) { throw 'Неподтверждённая установка IDEA была допущена к ремонту.' }
+'PASS IDEA: защищённая конфигурация обновляется отдельно, неподтверждённая установка остаётся на месте.'
+
+$UsePublishedInstallers = $InstallAlongside = $ResolveIdeaConflict = $false
 $IdeaPath = $JdkPath = $GitPath = $GradlePath = $ReplaceIdeaPath = $null
 $installOrder = @('JDK', 'Git', 'IDEA', 'Gradle', 'WinDirStat')
 $registeredFixture = @()
@@ -139,6 +161,28 @@ try {
         throw 'Ожидалась пригодная версия Git из метаданных PE с суффиксом .windows.1.'
     }
     'PASS Git: версия PE с суффиксом .windows.1 распознана, экземпляр сохранён.'
+
+    & {
+        function Get-IdeaReplacement($Inventory, [string]$Path) {
+            [pscustomobject]@{ Path=$Path; Version='2024.3' }
+        }
+        $ResolveIdeaConflict = $true
+        $target = "$env:ProgramFiles\JetBrains\IntelliJ IDEA Community Edition 2025.2.6.4"
+        [void][IO.Directory]::CreateDirectory($target.Replace('\', [IO.Path]::DirectorySeparatorChar))
+        $inventory.IDEA = [pscustomobject]@{ State='Conflict'; Selected=$null; ExplicitPath=$false
+            Candidates=@([pscustomobject]@{ Path=$target; Version='2024.3'; Compatible=$false }) }
+        $plan = Get-SoftwarePlan $inventory
+        $entry = $plan.Actions | Where-Object Name -eq IDEA
+        if ($entry.Operation -ne 'Replace' -or $entry.Replacement.Path -ne $target -or $plan.Blockers.Count) {
+            throw 'Проверенная замена IDEA должна быть допустима и при совпадении каталога.'
+        }
+        $inventory.IDEA.Candidates += [pscustomobject]@{ Path="$target-alt"; Version='2023.3'; Compatible=$false }
+        $plan = Get-SoftwarePlan $inventory
+        if (($plan.Actions | Where-Object Name -eq IDEA).Operation -ne 'Block') {
+            throw 'Автоматический выбор не должен удалять один из нескольких кандидатов.'
+        }
+    }
+    'PASS IDEA: проверенная замена по одному пути и отказ при нескольких кандидатах.'
 
     $winDirStatVersionFixture = [pscustomobject]@{ ProductVersion='2.9.2'; FileVersion='2.9.2.0' }
     $plan = Get-SoftwarePlan (Get-Inventory)

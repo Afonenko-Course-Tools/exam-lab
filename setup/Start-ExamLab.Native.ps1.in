@@ -367,7 +367,7 @@ function Invoke-EarlyCheck {
         $env:TEMP = $env:TMP = $work
         $ErrorActionPreference = 'Continue'
         & (Join-Path $PSHOME 'powershell.exe') -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass `
-            -File $checkScript -Action Check -HumanOutput -ReportPath $checkReport 2>&1 |
+            -File $checkScript -Action Check -ResolveIdeaConflict -HumanOutput -ReportPath $checkReport 2>&1 |
             ForEach-Object { [string]$_ } | Tee-Object -FilePath (Join-Path $report 'early-check.log') | Out-Host
         $script:checkExit = $LASTEXITCODE
     } finally {
