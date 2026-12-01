@@ -18,7 +18,7 @@ foreach ($table in $ast.FindAll({ param($node) $node -is [Management.Automation.
 }
 foreach ($name in 'Test-Artifact', 'New-SpaceNeed', 'Test-ReleaseSpace', 'Remove-CachedReleaseInstallers',
     'Invoke-ArtifactCacheCommit', 'Save-Artifact', 'Send-Diagnostics', 'Get-ExamLabPackageEvidence', 'Read-SeatEvidence',
-    'Invoke-Bootstrap') {
+    'Invoke-Bootstrap', 'Get-ExamLabSessionPlan', 'Get-ExamLabLoadedNonAdminProfiles') {
     $definition = $ast.EndBlock.Statements | Where-Object {
         $_ -is [Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -ceq $name
     }
@@ -46,6 +46,38 @@ foreach ($name in 'Test-Artifact', 'New-SpaceNeed', 'Test-ReleaseSpace', 'Remove
     }
 }
 'PASS Check, Apply и Prefetch останавливаются до очистки и загрузки, если ОЗУ недостаточно или не подтверждена.'
+
+$sessions = @(
+    [pscustomobject]@{ Id=0; Account='NT AUTHORITY\SYSTEM' },
+    [pscustomobject]@{ Id=1; Account='LAB\Admin' },
+    [pscustomobject]@{ Id=2; Account='LAB\Student' },
+    [pscustomobject]@{ Id=3; Account='lab\ADMIN' },
+    [pscustomobject]@{ Id=4; Account='LAB\Test' }
+)
+$sessionPlan = Get-ExamLabSessionPlan $sessions 1 'LAB\Admin'
+if ($sessionPlan.Error -or ($sessionPlan.Targets.Id -join ',') -ne '2,4') {
+    throw 'План должен сохранять все сеансы текущей учётной записи, включая консоль.'
+}
+$sessionPlan = Get-ExamLabSessionPlan $sessions 2 'LAB\Admin'
+if (-not $sessionPlan.Error -or $sessionPlan.Targets.Count) {
+    throw 'Запуск через UAC из Student не должен завершать чужие сеансы.'
+}
+$sessionPlan = Get-ExamLabSessionPlan $sessions 0 'LAB\Admin'
+if ($sessionPlan.Error -or ($sessionPlan.Targets.Id -join ',') -ne '2,4') {
+    throw 'При удалённом запуске нужно сохранить сеансы текущей учётной записи.'
+}
+$accounts = @([pscustomobject]@{ Name='Student'; SID=[pscustomobject]@{ Value='student-sid' } })
+$profiles = @(
+    [pscustomobject]@{ Loaded=$true; Special=$true; SID='system-sid' },
+    [pscustomobject]@{ Loaded=$true; Special=$false; SID='admin-sid' },
+    [pscustomobject]@{ Loaded=$true; Special=$false; SID='student-sid' },
+    [pscustomobject]@{ Loaded=$false; Special=$false; SID='other-sid' }
+)
+$loaded = @(Get-ExamLabLoadedNonAdminProfiles $profiles $accounts @('admin-sid'))
+if ($loaded.Count -ne 1 -or $loaded[0].Name -ne 'Student') {
+    throw 'Отчёт должен показывать имя только загруженного обычного профиля.'
+}
+'PASS Завершение сеансов: текущий пользователь защищён, запуск из чужого сеанса отклоняется.'
 
 function Get-ReleaseVolume([string]$Path) {
     if (-not $script:fixtureVolumes.ContainsKey($Path)) { throw "Неожиданный путь тома $Path." }

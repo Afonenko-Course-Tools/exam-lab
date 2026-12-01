@@ -446,8 +446,16 @@ function Get-PreparationContext([scriptblock]$Trace) {
     }
     & $Trace 'checking local Administrators and loaded profiles'
     $admins = @(Get-ExamLabAdministratorSids)
-    if (@(Get-CimInstance Win32_UserProfile -OperationTimeoutSec 60 | Where-Object {$_.Loaded -and -not $_.Special -and $_.SID -notin $admins}).Count) {
-        throw 'Выйдите из всех неадминистративных профилей перед prepare.'
+    $loaded = @(Get-CimInstance Win32_UserProfile -OperationTimeoutSec 60 |
+        Where-Object { $_.Loaded -and -not $_.Special -and $_.SID -notin $admins })
+    if ($loaded.Count) {
+        $names = foreach ($profile in $loaded) {
+            $account = $context.Config.OrdinaryAccounts | Where-Object Sid -eq $profile.SID
+            if ($account) { $account.Name }
+            elseif ($profile.LocalPath) { [IO.Path]::GetFileName($profile.LocalPath) }
+            else { $profile.SID }
+        }
+        throw "Выйдите из обычных профилей Windows перед prepare. Загружены: $($names -join ', ')."
     }
     if (-not $context.Metadata) {
         # Нельзя перекрывать чужую machine GPO даже во время однократной подготовки.

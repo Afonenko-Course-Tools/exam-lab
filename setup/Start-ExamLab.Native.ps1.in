@@ -856,6 +856,83 @@ function Get-ExamLabDownloadEvidence {
     }
 }
 
+function Get-ExamLabSessionPlan($Sessions, [uint32]$CurrentId, [string]$CurrentAccount) {
+    $current = @($Sessions | Where-Object Id -eq $CurrentId)
+    if ($CurrentId -gt 0 -and ($current.Count -ne 1 -or $current[0].Account -ine $CurrentAccount)) {
+        return [pscustomobject]@{
+            Targets=@(); Error='Войдите непосредственно в административный сеанс Windows. Запуск через UAC из чужого сеанса не позволяет безопасно завершить другие сеансы.'
+        }
+    }
+    [pscustomobject]@{
+        Targets=@($Sessions | Where-Object { $_.Id -ne 0 -and $_.Id -ne $CurrentId -and $_.Account -ine $CurrentAccount })
+        Error=$null
+    }
+}
+
+function Invoke-ExamLabSessionPreflight([switch]$Apply) {
+    $process = [Diagnostics.Process]::GetCurrentProcess()
+    try { $currentId = [uint32]$process.SessionId }
+    finally { $process.Dispose() }
+    $account = $identity.Name
+    $sessionReport = [ordered]@{
+        CurrentId=$currentId; CurrentAccount=$account; Targets=@(); Requested=@(); Remaining=@(); Error=$null
+    }
+    try {
+        Initialize-BootstrapTypes
+        $plan = Get-ExamLabSessionPlan ([ExamLabBootstrapSession]::Read()) $currentId $account
+        $sessionReport.Targets = $plan.Targets
+        if ($plan.Error) { throw $plan.Error }
+        if (-not $plan.Targets.Count) { return }
+        $names = $plan.Targets.Account -join ', '
+        if (-not $Apply) {
+            Write-Host "Другие сеансы Windows перед Apply: $names."
+            return
+        }
+        Write-Warning "Завершаются другие сеансы Windows: $names. Несохранённые данные в этих сеансах могут быть потеряны."
+        foreach ($session in $plan.Targets) {
+            if ([ExamLabBootstrapSession]::LogOffIfUnchanged($session.Id, $session.Account, $currentId, $account)) {
+                $sessionReport.Requested += $session
+            }
+        }
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        do {
+            $remaining = Get-ExamLabSessionPlan ([ExamLabBootstrapSession]::Read()) $currentId $account
+            if ($remaining.Error) { throw $remaining.Error }
+            $sessionReport.Remaining = $remaining.Targets
+            if (-not $remaining.Targets.Count) { return }
+            Start-Sleep -Milliseconds 500
+        } while ($clock.Elapsed.TotalSeconds -lt 30)
+        throw "Windows не завершила все другие сеансы за 30 секунд: $($sessionReport.Remaining.Account -join ', ')."
+    } catch { $sessionReport.Error = $_.Exception.Message }
+    finally {
+        $sessionReport | ConvertTo-Json -Depth 5 |
+            Set-Content -LiteralPath (Join-Path $report 'windows-sessions.json') -Encoding UTF8
+        [pscustomobject]$sessionReport
+    }
+}
+
+function Get-ExamLabLoadedNonAdminProfiles($Profiles, $LocalAccounts, [string[]]$AdminSids) {
+    foreach ($profile in $Profiles) {
+        if (-not $profile.Loaded -or $profile.Special -or $profile.SID -in $AdminSids) { continue }
+        $account = $LocalAccounts | Where-Object { $_.SID.Value -eq $profile.SID } | Select-Object -First 1
+        $name = if ($account) { $account.Name } elseif ($profile.LocalPath) {
+            [IO.Path]::GetFileName($profile.LocalPath)
+        } else { $profile.SID }
+        [pscustomobject]@{ Name=$name; Sid=$profile.SID }
+    }
+}
+
+function Read-ExamLabRecordedMode {
+    if (-not $admin) { return }
+    $data = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'ExamLab'
+    $modePath = Join-Path $data 'mode.json'
+    if (Test-Path -LiteralPath $modePath) {
+        Assert-ExamLabProtectedPath $data
+        Assert-ExamLabProtectedPath $modePath
+        Get-Content -LiteralPath $modePath -Raw | ConvertFrom-Json | Select-Object Prepared, LastCompletedMode
+    }
+}
+
 function Save-ExamLabSeatPreflight {
     $data = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'ExamLab'
     $members = Read-SeatEvidence {
@@ -866,7 +943,7 @@ function Save-ExamLabSeatPreflight {
         [pscustomobject]@{
             DirectAdministratorSidCount=$sids.Count
             NonLocalAdministratorSidCount=@($sids | Where-Object { $_ -notin @($local.SID.Value) }).Count
-            LoadedNonAdminProfileCount=@($profiles | Where-Object { $_.Loaded -and -not $_.Special -and $_.SID -notin $sids }).Count
+            LoadedNonAdminProfileCount=@(Get-ExamLabLoadedNonAdminProfiles $profiles $local $sids).Count
             DefaultUser0=@($setup | ForEach-Object {
                 $sid = $_.SID.Value
                 [pscustomobject]@{ Enabled=$_.Enabled; Loaded=@($profiles | Where-Object { $_.SID -eq $sid -and $_.Loaded }).Count -gt 0 }
@@ -913,17 +990,9 @@ function Save-ExamLabSeatPreflight {
     }
     $installation = Read-SeatEvidence {
         $enrollment = Join-Path $reports 'Enrollment'
-        $mode = $null
-        $modePath = Join-Path $data 'mode.json'
-        if ($admin -and (Test-Path -LiteralPath $modePath)) {
-            Assert-ExamLabProtectedPath $data
-            Assert-ExamLabProtectedPath $modePath
-            $mode = Get-Content -LiteralPath $modePath -Raw | ConvertFrom-Json |
-                Select-Object Prepared, LastCompletedMode
-        }
         [pscustomobject]@{
             StateDirectoryVisible=Test-Path -LiteralPath $data -PathType Container
-            RecordedLocalMode=$mode
+            RecordedLocalMode=(Read-ExamLabRecordedMode)
             PendingInstallJournalVisible=Test-Path -LiteralPath (Join-Path $reports 'installation-pending.json') -PathType Leaf
             CompletionReportVisible=Test-Path -LiteralPath (Join-Path $reports 'install-final.json') -PathType Leaf
             EnrollmentDirectoryVisible=Test-Path -LiteralPath $enrollment -PathType Container
@@ -981,15 +1050,13 @@ function Invoke-Bootstrap {
         Write-Host "Check report: $report"
         return 2
     }
-    if ($clean) {
-        Remove-CachedReleaseInstallers -Abandoned -IncludePartials -KeepCachePackages:($offline -and $action -eq 'Apply')
-        if ($action -eq 'Check') {
-            if (-not (Test-PowerShellRuntime)) { throw 'PowerShell 7 x64 is needed to clean previously installed ExamLab tasks.' }
-            Save-Artifact $installer
-            $cleanupExit = Invoke-VerifiedInstallerEntry 'Cleanup'
-            if ($cleanupExit -ne 0) { return $cleanupExit }
-            $check = Invoke-EarlyCheck
-        }
+    if ($clean -and $action -eq 'Check') {
+        Remove-CachedReleaseInstallers -Abandoned -IncludePartials
+        if (-not (Test-PowerShellRuntime)) { throw 'PowerShell 7 x64 is needed to clean previously installed ExamLab tasks.' }
+        Save-Artifact $installer
+        $cleanupExit = Invoke-VerifiedInstallerEntry 'Cleanup'
+        if ($cleanupExit -ne 0) { return $cleanupExit }
+        $check = Invoke-EarlyCheck
     }
     $bootCheck = [Collections.Generic.List[string]]::new()
     if ($check.Platform) {
@@ -1012,6 +1079,7 @@ function Invoke-Bootstrap {
         }
     }
     $setupAccount = $null
+    $localAccounts = @()
     $accountObservation = 'Unknown'
     try {
         $localAccounts = @(Get-LocalUser -ErrorAction Stop)
@@ -1022,6 +1090,36 @@ function Invoke-Bootstrap {
         } else { $setupAccount = [pscustomobject]@{ Present=$false; Enabled=$null } }
         $accountObservation = 'Observed'
     } catch { $accountObservation = "Unknown: $_" }
+    $sessionResult = $null
+    if ($action -eq 'Check' -or ($action -eq 'Apply' -and $checkExit -eq 0 -and -not $bootCheck.Count)) {
+        $sessionResult = Invoke-ExamLabSessionPreflight -Apply:($action -eq 'Apply')
+        if ($sessionResult.Error) {
+            if ($action -eq 'Apply') { $bootCheck.Add($sessionResult.Error) }
+            else { Write-Warning $sessionResult.Error }
+        }
+    }
+    $loadedProfiles = $null
+    if ($action -in 'Apply', 'Check') {
+        $profileClock = [Diagnostics.Stopwatch]::StartNew()
+        do {
+            $loadedProfiles = Read-SeatEvidence {
+                $sids = @(Get-ExamLabAdministratorSids -CompilerTempPath $work)
+                $profiles = @(Get-CimInstance Win32_UserProfile -Property SID,Loaded,Special,LocalPath -OperationTimeoutSec 8)
+                Get-ExamLabLoadedNonAdminProfiles $profiles $localAccounts $sids
+            }
+            if (-not ($sessionResult -and $sessionResult.Requested.Count -and -not $sessionResult.Error -and
+                $loadedProfiles.Status -eq 'Observed' -and $loadedProfiles.Value)) { break }
+            Start-Sleep -Milliseconds 500
+        } while ($profileClock.Elapsed.TotalSeconds -lt 20)
+        if ($loadedProfiles.Status -eq 'Observed' -and $loadedProfiles.Value) {
+            $mode = Read-SeatEvidence { Read-ExamLabRecordedMode }
+            if ($clean -or -not ($mode.Value -and $mode.Value.Prepared -is [bool] -and $mode.Value.Prepared)) {
+                $message = "Загружены обычные профили Windows: $($loadedProfiles.Value.Name -join ', '). Завершите их сеансы командой «Выйти». Затем войдите в Windows как администратор."
+                if ($action -eq 'Apply') { $bootCheck.Add($message) }
+                else { Write-Warning $message }
+            }
+        }
+    }
     $taskObservation = 'NotCheckedWithoutElevation'
     if ($admin) {
         try {
@@ -1039,13 +1137,16 @@ function Invoke-Bootstrap {
     $bootCheck | ForEach-Object { Write-Host "Check: $_" }
     [ordered]@{
         Blockers=$bootCheck.ToArray(); NativeCheckExit=$checkExit; InstalledTasks=$taskObservation
-        LocalAccounts=$accountObservation; WindowsSetupAccount=$setupAccount
-    } | ConvertTo-Json |
+        LocalAccounts=$accountObservation; WindowsSetupAccount=$setupAccount; LoadedNonAdminProfiles=$loadedProfiles
+    } | ConvertTo-Json -Depth 5 |
         Set-Content -LiteralPath (Join-Path $report 'pilot-preflight.json') -Encoding UTF8
     if ($action -ne 'Verify' -and ($checkExit -ne 0 -or $bootCheck.Count)) {
         Write-Host "Check report: $report"
         if ($checkExit -ne 0) { return $checkExit }
         return 2
+    }
+    if ($clean -and $action -eq 'Apply') {
+        Remove-CachedReleaseInstallers -Abandoned -IncludePartials -KeepCachePackages:$offline
     }
     $runtimeReady = if ($action -eq 'Check') { Test-PowerShellRuntimeMetadata } else { Test-PowerShellRuntime }
     if ($action -ne 'Verify') {
