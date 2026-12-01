@@ -1,6 +1,10 @@
 ﻿#requires -Version 7.6
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+$localAccountsSource = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'ExamLab.LocalAccounts.ps1')).Replace("`r`n", "`n")
+$localAccountsHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($localAccountsSource)))
+if ($localAccountsHash -cne '878916593CF413CC26E8053D70932476892895E790E4D82B059D06F22B89D7E2') { throw 'ExamLab.LocalAccounts.ps1 failed SHA-256 verification.' }
+. ([ScriptBlock]::Create($localAccountsSource))
 $script:CodeRoot = Join-Path $env:ProgramFiles 'ExamLab'
 $script:DataRoot = Join-Path $env:ProgramData 'ExamLab'
 $script:ConfigFile = Join-Path $script:DataRoot 'pc.json'
@@ -71,7 +75,7 @@ function Assert-SafePath {
     param([string]$Path, [switch]$Readable, [switch]$AlertPayload)
     $item=Get-Item -LiteralPath $Path -Force
     if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Reparse point: $Path" }
-    $trusted=@('S-1-5-18','S-1-5-32-544') + @(Get-LocalGroupMember -SID 'S-1-5-32-544' | ForEach-Object {$_.SID.Value})
+    $trusted = @(Get-ExamLabAdministratorSids -IncludeBuiltIn)
     $acl=Get-Acl -LiteralPath $Path
     if ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin $trusted) { throw "Чужой владелец: $Path" }
     $mutation=[Security.AccessControl.FileSystemRights]::Write -bor [Security.AccessControl.FileSystemRights]::Delete -bor
@@ -234,7 +238,7 @@ function Get-ExamLabGuestRosterEvidence([object[]]$LocalAccounts, [object[]]$Ord
             if ($eligible.Count -and (-not $ObservedGuest -or $observedName) -and
                 (Test-SharedPCGuestRosterReady (Get-SharedPCState) -AllowRecordedPreparation:$allowRecordedPreparation) -and
                 (Test-ControllerNoGuestSession $ObservedGuest $observedName)) {
-                $admins = @(Get-LocalGroupMember -SID 'S-1-5-32-544' -ErrorAction Stop | ForEach-Object { $_.SID.Value })
+                $admins = @(Get-ExamLabAdministratorSids)
                 # Для WQL ниже используются только SID, проверенные Test-ExamLabInactiveGuestAccount.
                 $profileFilter = ($eligible | ForEach-Object { "SID='$($_.SID.Value)'" }) -join ' OR '
                 $profileSnapshot = @(Get-CimInstance Win32_UserProfile -Filter $profileFilter -ErrorAction Stop)
@@ -264,7 +268,10 @@ function Read-Context {
     }
     Assert-SafePath $script:CodeRoot -Readable
     Assert-SafePath $script:DataRoot
-    foreach ($file in @('ExamLab.psm1','exam-lab.ps1','ExamLab.Usb.psm1','ExamNetwork.psm1','ExamLab.Controller.psm1','LGPO.exe')) { Assert-SafePath (Join-Path $script:CodeRoot $file) -Readable }
+    foreach ($file in 'ExamLab.psm1', 'exam-lab.ps1', 'ExamLab.LocalAccounts.ps1', 'ExamLab.Usb.psm1',
+        'ExamNetwork.psm1', 'ExamLab.Controller.psm1', 'LGPO.exe') {
+        Assert-SafePath (Join-Path $script:CodeRoot $file) -Readable
+    }
     Import-Module (Join-Path $script:CodeRoot 'ExamLab.Usb.psm1') -Force
     Import-Module (Join-Path $script:CodeRoot 'ExamNetwork.psm1') -Force
     Assert-SafePath $script:ConfigFile
@@ -414,7 +421,7 @@ function Get-PreparationContext {
         if (-not $status.Prepared) { throw 'Permanent SharedPC/exemptions изменены; чужие настройки не исправляются.' }
         return [pscustomobject]@{Context=$context; Status=$status; Shared=$null; AlreadyPrepared=$true}
     }
-    $admins=@(Get-LocalGroupMember -SID 'S-1-5-32-544' | ForEach-Object {$_.SID.Value})
+    $admins = @(Get-ExamLabAdministratorSids)
     if (@(Get-CimInstance Win32_UserProfile | Where-Object {$_.Loaded -and -not $_.Special -and $_.SID -notin $admins}).Count) {
         throw 'Выйдите из всех неадминистративных профилей перед prepare.'
     }
@@ -831,7 +838,7 @@ function Get-ExamLabActiveGuest([DateTime]$Boot) {
     # Префикс наблюдался у временных учётных записей на эталонной Windows.
     # Запись аудита дополнительно связывает имя и SID с созданием от SYSTEM.
     if (-not $account.Enabled -or $account.Name -cnotmatch $script:SharedPcGuestName -or
-        $logon.Sid -cin @(Get-LocalGroupMember -SID 'S-1-5-32-544' | ForEach-Object {$_.SID.Value})) {
+        $logon.Sid -cin @(Get-ExamLabAdministratorSids)) {
         return [pscustomobject]@{Logon=$null; Status='GuestAccountUnconfirmed'}
     }
     $created = Get-ExamLabGuestCreationEvent $logon.Sid $account.Name

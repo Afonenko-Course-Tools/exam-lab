@@ -1,5 +1,9 @@
 ﻿#requires -Version 7.6
 # Штатная Non-Administrators MLGPO: только свой Deny_Read, без снимков Windows.
+$localAccountsSource = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'ExamLab.LocalAccounts.ps1')).Replace("`r`n", "`n")
+$localAccountsHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($localAccountsSource)))
+if ($localAccountsHash -cne '878916593CF413CC26E8053D70932476892895E790E4D82B059D06F22B89D7E2') { throw 'ExamLab.LocalAccounts.ps1 failed SHA-256 verification.' }
+. ([ScriptBlock]::Create($localAccountsSource))
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
 $code=Join-Path $env:ProgramFiles 'ExamLab'
@@ -89,9 +93,10 @@ function Read-UsbContext([string]$ConfigRevision) {
     $os=Get-CimInstance Win32_OperatingSystem
     if ([int]$os.BuildNumber -lt 19041 -or [int]$os.ProductType -ne 1 -or (Get-CimInstance Win32_ComputerSystem).PartOfDomain) { throw 'Этот компонент требует standalone Windows client build19041+.' }
     if ($PSScriptRoot -ine $code -or (Get-FileHash -LiteralPath (Join-Path $code 'ExamLab.Usb.psm1')).Hash -cne $loadedHash) { throw 'Код не установлен или изменился после загрузки; запустите новый процесс.' }
-    $script:trusted=@('S-1-5-18','S-1-5-32-544')+@(Get-LocalGroupMember -SID 'S-1-5-32-544' | ForEach-Object {$_.SID.Value})
+    $script:trusted = @(Get-ExamLabAdministratorSids -IncludeBuiltIn)
     Assert-SafeFilePath $code -Readable; Assert-SafeFilePath $data
     Assert-SafeFilePath (Join-Path $code 'ExamLab.Usb.psm1') -Readable
+    Assert-SafeFilePath (Join-Path $code 'ExamLab.LocalAccounts.ps1') -Readable
     Assert-SafeFilePath $configPath
     $revision=(Get-FileHash -LiteralPath $configPath -Algorithm SHA256).Hash
     if ($ConfigRevision -and $ConfigRevision -ine $revision) { throw 'Переданная revision не совпадает с текущей pc.json.' }

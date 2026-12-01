@@ -16,7 +16,10 @@ $script:examLabTrustedSids = $null
 
 function Get-ExamLabTrustedSids {
     if (-not $script:examLabTrustedSids) {
-        $script:examLabTrustedSids = @('S-1-5-18', 'S-1-5-32-544') + @(Get-LocalGroupMember -SID 'S-1-5-32-544' | ForEach-Object { $_.SID.Value })
+        $options = @{ IncludeBuiltIn = $true }
+        # The Desktop bootstrap sets $work to its private attempt directory before calling this.
+        if ($PSVersionTable.PSEdition -eq 'Desktop') { $options.CompilerTempPath = $work }
+        $script:examLabTrustedSids = @(Get-ExamLabAdministratorSids @options)
     }
     $script:examLabTrustedSids
 }

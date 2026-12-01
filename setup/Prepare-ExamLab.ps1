@@ -640,7 +640,7 @@ function Get-EarlyPreflight($Platform, [switch]$InspectOnly) {
     $specifications = @(
         @{ Name='NetSecurity'; Commands=@('Get-NetFirewallRule','Get-NetFirewallProfile','New-NetFirewallRule','Set-NetFirewallProfile') },
         @{ Name='ScheduledTasks'; Commands=@('Get-ScheduledTask','Register-ScheduledTask','Start-ScheduledTask') },
-        @{ Name='Microsoft.PowerShell.LocalAccounts'; Commands=@('Get-LocalUser','Get-LocalGroup','Get-LocalGroupMember') }
+        @{ Name='Microsoft.PowerShell.LocalAccounts'; Commands=@('Get-LocalUser','Get-LocalGroup') }
     )
     foreach ($specification in $specifications) {
         $folder = Join-Path $system ('WindowsPowerShell\v1.0\Modules\' + $specification.Name)

@@ -164,9 +164,11 @@
         $alertRoot = Join-Path $programFiles 'ExamLabAlert'
         $alertKey = 'HKLM:\SOFTWARE\ExamLabAlertPilot'
         $alertSource = Join-Path $package 'windows\alert'
-        $files = @('ExamLabAlert.ps1', 'Show-ExamLabAlert.ps1', 'Test-ExamLabFileReadAudit.ps1', 'Wait-ExamLabFileRead.ps1')
+        $accountsFile = 'ExamLab.LocalAccounts.ps1'
+        $files = @($accountsFile, 'ExamLabAlert.ps1', 'Show-ExamLabAlert.ps1', 'Test-ExamLabFileReadAudit.ps1', 'Wait-ExamLabFileRead.ps1')
         $legacyHashes = @{
-            'ExamLabAlert.ps1' = '311EDA1DA36F26BC7A981174C89E3408A249FF803411399422BBC63E9A17C110'
+            'ExamLabAlert.ps1' = @('311EDA1DA36F26BC7A981174C89E3408A249FF803411399422BBC63E9A17C110',
+                'B314885A1629D6BD477357A4BFC632E0BDA02F90F91ABC7BE0DDD67F3D1D39EE')
             'Show-ExamLabAlert.ps1' = '09F809888C03D3A7BDF286118257537C77B4CE51025D7DEE12BA482523A08098'
         }
         $defined = (Test-Path -LiteralPath $alertKey) -and
@@ -182,13 +184,14 @@
         }
         Assert-ExamLabProtectedPath $alertRoot -Readable
         foreach ($name in $files) {
-            $source = Join-Path $alertSource $name
+            $source = if ($name -eq $accountsFile) { Join-Path $package "windows\$name" }
+                else { Join-Path $alertSource $name }
             $target = Join-Path $alertRoot $name
             if (Test-Path -LiteralPath $target) {
                 Assert-ExamLabProtectedPath $target -Readable
                 $installedHash = (Get-FileHash -LiteralPath $target).Hash
                 if ($installedHash -ceq (Get-FileHash -LiteralPath $source).Hash) { continue }
-                $legacy = $defined -and $legacyHashes[$name] -ceq $installedHash
+                $legacy = $defined -and $legacyHashes[$name] -ccontains $installedHash
                 if (-not $legacy -and -not (Test-ExamLabOwnedResource $ownership $alertRoot)) {
                     throw "The prior ExamLabAlert file differs: $name."
                 }

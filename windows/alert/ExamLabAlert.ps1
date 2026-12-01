@@ -42,6 +42,10 @@ if ($Action -in 'Receive','GetControllerAlert','AcknowledgeRemote','ControlProbe
     throw 'Нужен повышенный токен администратора Windows.'
 }
 if ($Action -eq 'Initialize') {
+    $localAccountsSource = [IO.File]::ReadAllText((Join-Path $base 'ExamLab.LocalAccounts.ps1')).Replace("`r`n", "`n")
+    $localAccountsHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($localAccountsSource)))
+    if ($localAccountsHash -cne '878916593CF413CC26E8053D70932476892895E790E4D82B059D06F22B89D7E2') { throw 'ExamLab.LocalAccounts.ps1 failed SHA-256 verification.' }
+    . ([ScriptBlock]::Create($localAccountsSource))
     $private = Join-Path $base 'Private'
     $hasPrivate = Test-Path -LiteralPath $private
     $hasStatus = Test-Path -LiteralPath $registryPath
@@ -68,7 +72,7 @@ if ($Action -eq 'Initialize') {
         $sidType = [Security.Principal.SecurityIdentifier]
         $rightsProperty = if ($Actual -is [Security.AccessControl.RegistrySecurity]) { 'RegistryRights' } else { 'FileSystemRights' }
         $owner = $Actual.GetOwner($sidType).Value
-        $trusted = @('S-1-5-18', 'S-1-5-32-544') + @(Get-LocalGroupMember -SID 'S-1-5-32-544' | ForEach-Object {$_.SID.Value})
+        $trusted = @(Get-ExamLabAdministratorSids -IncludeBuiltIn)
         $rules = @($Actual.GetAccessRules($true, $true, $sidType))
         $expectedRules = @($Expected.GetAccessRules($true, $true, $sidType))
         if ($owner -cnotin $trusted -or -not $Actual.AreAccessRulesProtected -or $rules.Count -ne $expectedRules.Count) {

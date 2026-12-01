@@ -202,6 +202,11 @@ def main():
     revision = git("rev-parse", "--verify", "--end-of-options", f"{args.revision}^{{commit}}").decode("ascii").strip()
     trace_sources = TRACE_SOURCES if git("ls-tree", revision, "windows/trace") else LEGACY_TRACE_SOURCES
     files = {path: git("show", f"{revision}:{path}") for path in (*SOURCES, *trace_sources)}
+    accounts_path = "windows/ExamLab.LocalAccounts.ps1"
+    local_accounts = ""
+    if git("ls-tree", revision, accounts_path):
+        files[accounts_path] = git("show", f"{revision}:{accounts_path}")
+        local_accounts = files[accounts_path].decode("utf-8-sig") + "\n"
     files["windows/file-trace-exam.txt"] = args.file_trace_exam.encode("utf-8")
     response_pin = re.search(rb"(?m)^\$expectedResponseSha256 = '([0-9A-F]{64})'\r?$",
                              files["setup/Install-ExamLabWazuh.ps1"])
@@ -263,7 +268,7 @@ def main():
         "PFE_URL": f"{tools_url}/PolicyFileEditor-3.0.1.zip",
         "WAZUH_URL": f"{tools_url}/wazuh-agent-4.14.10-1.msi",
         "MOODLE_ACTIVITY_URL": args.moodle_activity_url,
-        "MAINTENANCE_CORE": files["setup/ExamLabMaintenance.Core.ps1"].decode("utf-8-sig"),
+        "MAINTENANCE_CORE": local_accounts + files["setup/ExamLabMaintenance.Core.ps1"].decode("utf-8-sig"),
         "ENROLLMENT_CORE": files["setup/ExamLabEnrollment.ps1"].decode("utf-8-sig"),
     })
     load_roots = "\n    ".join(
@@ -314,7 +319,9 @@ def main():
         "EARLY_CHECK_PAYLOAD": bootstrap_payload("EARLY_CHECK", files["setup/Prepare-ExamLab.ps1"]),
     }
     if "@BOOTSTRAP_PRIVATE_PATHS@" in (native or cmd):
-        cmd_substitutions["BOOTSTRAP_PRIVATE_PATHS"] = bootstrap_private_paths(files["setup/ExamLabMaintenance.Core.ps1"])
+        cmd_substitutions["BOOTSTRAP_PRIVATE_PATHS"] = local_accounts + bootstrap_private_paths(
+            files["setup/ExamLabMaintenance.Core.ps1"]
+        )
     if "@INVENTORY_PAYLOAD@" in cmd:
         inventory = git("show", f"{revision}:setup/ExamLabInventory.ps1")
         cmd_substitutions["INVENTORY_PAYLOAD"] = bootstrap_payload("INVENTORY", inventory)

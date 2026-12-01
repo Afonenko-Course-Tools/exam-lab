@@ -9,8 +9,9 @@ if ($PSVersionTable.PSEdition -ne 'Core' -or -not [Environment]::Is64BitProcess)
 }
 $code = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'ExamLab'
 $core = Join-Path $code 'ExamLabMaintenance.Core.ps1'
+$localAccounts = Join-Path $code 'ExamLab.LocalAccounts.ps1'
 if ($PSScriptRoot -ine $code) { throw 'Run the installed ExamLab maintenance entry point.' }
-foreach ($path in $code, $PSCommandPath, $core) {
+foreach ($path in $code, $PSCommandPath, $core, $localAccounts) {
     if ((Get-Item -LiteralPath $path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
         throw "Unexpected reparse point: $path."
     }
@@ -23,10 +24,15 @@ if (-not ([Security.Principal.WindowsPrincipal]::new($identity)).IsInRole([Secur
     exit $process.ExitCode
 }
 
+$localAccountsSource = [IO.File]::ReadAllText($localAccounts).Replace("`r`n", "`n")
+$localAccountsHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($localAccountsSource)))
+if ($localAccountsHash -cne '878916593CF413CC26E8053D70932476892895E790E4D82B059D06F22B89D7E2') { throw 'ExamLab.LocalAccounts.ps1 failed SHA-256 verification.' }
+. ([ScriptBlock]::Create($localAccountsSource))
 . $core
 Assert-ExamLabProtectedPath $examLabCodePath -Readable
 Assert-ExamLabProtectedPath $PSCommandPath -Readable
 Assert-ExamLabProtectedPath $core -Readable
+Assert-ExamLabProtectedPath $localAccounts -Readable
 
 function Assert-ExamLabNormalReport($Report) {
     if ($Report.OwnSourceNormal -ne $true -or $Report.Normal.SourceCleanupCompleted -ne $true -or
@@ -63,7 +69,7 @@ function Remove-ExamLabTree($Ownership, [string]$Path, [switch]$RetainMaintenanc
     $items = @(Get-ExamLabProtectedTreeItems $Path | Sort-Object FullName -Descending)
     foreach ($item in $items) {
         if ($RetainMaintenance -and $item -is [IO.FileInfo] -and $item.DirectoryName -ieq $Path -and
-            $item.Name -in @('ExamLabMaintenance.ps1', 'ExamLabMaintenance.Core.ps1')) { continue }
+            $item.Name -in @('ExamLabMaintenance.ps1', 'ExamLabMaintenance.Core.ps1', 'ExamLab.LocalAccounts.ps1')) { continue }
         $record = $tree.Value.PSObject.Properties[$item.FullName.Substring($Path.Length + 1)]
         if (-not $record) {
             Write-Warning "Retaining unrecorded resource $($item.FullName)."

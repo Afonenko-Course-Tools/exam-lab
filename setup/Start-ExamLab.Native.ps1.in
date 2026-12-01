@@ -259,6 +259,22 @@ function Receive-Artifact($Artifact, [string]$Partial) {
     }
 }
 
+function Invoke-ArtifactCacheCommit([scriptblock]$Commit) {
+    $retryDelayMs = @(250, 500, 1000, 2000, 4000, 8000, 8000, 8000)
+    for ($attempt = 0; ; $attempt++) {
+        try {
+            & $Commit
+            return
+        } catch [IO.IOException] {
+            $cause = $_.Exception.GetBaseException()
+            # ERROR_SHARING_VIOLATION or ERROR_LOCK_VIOLATION.
+            if ($attempt -ge $retryDelayMs.Count -or $cause.HResult -notin 0x80070020, 0x80070021) { throw }
+            if ($attempt -eq 0) { Write-Host 'The verified package is temporarily locked while saving it to the cache. Retrying.' }
+            Start-Sleep -Milliseconds $retryDelayMs[$attempt]
+        }
+    }
+}
+
 function Save-Artifact($Artifact) {
     $target = Join-Path $cache $Artifact.Name
     if (Test-Path -LiteralPath $target) {
@@ -285,8 +301,10 @@ function Save-Artifact($Artifact) {
         [IO.File]::Delete($partial)
         throw "Package size or SHA-256 does not match: $($Artifact.Name)."
     }
-    if ([IO.File]::Exists($target)) { [IO.File]::Replace($partial, $target, [NullString]::Value) }
-    else { [IO.File]::Move($partial, $target) }
+    Invoke-ArtifactCacheCommit {
+        if ([IO.File]::Exists($target)) { [IO.File]::Replace($partial, $target, [NullString]::Value) }
+        else { [IO.File]::Move($partial, $target) }
+    }
 }
 
 function Complete-DiagnosticArchive([string]$Directory) {
@@ -883,6 +901,7 @@ try {
         }
         if (Test-Path -LiteralPath $reports) { Assert-ExamLabProtectedPath $reports }
         if (Test-Path -LiteralPath $cache) { Assert-ExamLabProtectedPath $cache }
+        if ($action -eq 'Check') { $null = Get-ExamLabTrustedSids }
         $sharedCacheRead = $true
     }
     $result = Invoke-Bootstrap

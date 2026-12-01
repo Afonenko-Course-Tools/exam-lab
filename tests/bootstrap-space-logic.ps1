@@ -8,7 +8,8 @@ $source = [IO.File]::ReadAllText($launcher) -creplace '@[A-Z0-9_]+@', '0'
 $parseErrors = $null
 $ast = [Management.Automation.Language.Parser]::ParseInput($source, [ref]$null, [ref]$parseErrors)
 if ($parseErrors.Count) { throw ($parseErrors | Out-String) }
-foreach ($name in 'Test-Artifact', 'New-SpaceNeed', 'Test-ReleaseSpace', 'Remove-CachedReleaseInstallers', 'Send-Diagnostics') {
+foreach ($name in 'Test-Artifact', 'New-SpaceNeed', 'Test-ReleaseSpace', 'Remove-CachedReleaseInstallers',
+    'Invoke-ArtifactCacheCommit', 'Save-Artifact', 'Send-Diagnostics') {
     $definition = $ast.EndBlock.Statements | Where-Object {
         $_ -is [Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -ceq $name
     }
@@ -105,6 +106,76 @@ try {
     }
     'PASS: раздельные тома, отказ при подтверждённой нехватке, оценочный риск и адресная очистка EXE.'
 } finally { Remove-Item -LiteralPath $temporary -Recurse -Force }
+
+& {
+    Add-Type -TypeDefinition @'
+using System.IO;
+public static class ExamLabCacheCommitFixture
+{
+    public static int Calls, FailuresRemaining, ErrorCode;
+    public static void BeforeCommit()
+    {
+        Calls++;
+        if (FailuresRemaining > 0) {
+            FailuresRemaining--;
+            throw new IOException("Simulated cache commit failure", ErrorCode);
+        }
+    }
+}
+'@
+    $realCommit = (Get-Command Invoke-ArtifactCacheCommit -CommandType Function).ScriptBlock
+    function Invoke-ArtifactCacheCommit([scriptblock]$Operation) {
+        & $realCommit { [ExamLabCacheCommitFixture]::BeforeCommit(); & $Operation }
+    }
+    $waits = [Collections.Generic.List[int]]::new()
+    function Start-Sleep([int]$Milliseconds) { $waits.Add($Milliseconds) }
+    function Get-SuppliedArtifact { throw 'Проверенная часть не должна загружаться заново.' }
+    function Receive-Artifact { throw 'Проверенная часть не должна загружаться заново.' }
+    $offline = $false
+    $cache = Join-Path ([IO.Path]::GetTempPath()) ('exam-lab-cache-commit-' + [Guid]::NewGuid().ToString('N'))
+    [void][IO.Directory]::CreateDirectory($cache)
+    try {
+        $artifact = New-TestPackage 'release.exe'
+        $target = Join-Path $cache $artifact.Name
+        $partial = "$target.$($artifact.SHA256).partial"
+        [IO.File]::Move($target, $partial)
+        [ExamLabCacheCommitFixture]::ErrorCode = 0x80070020
+        [ExamLabCacheCommitFixture]::FailuresRemaining = 2
+        Save-Artifact $artifact
+        if ([ExamLabCacheCommitFixture]::Calls -ne 3 -or ($waits -join ',') -cne '250,500' -or
+            -not (Test-Artifact $target $artifact) -or [IO.File]::Exists($partial)) {
+            throw 'Временная блокировка помешала переносу проверенного пакета.'
+        }
+
+        [IO.File]::Copy($target, $partial)
+        [IO.File]::WriteAllText($target, 'wrong')
+        foreach ($failure in @(
+            @{ Code=0x80070021; ExpectedCalls=9; ExpectedWaits=8 },
+            @{ Code=0x80070070; ExpectedCalls=1; ExpectedWaits=0 }
+        )) {
+            [ExamLabCacheCommitFixture]::Calls = 0
+            [ExamLabCacheCommitFixture]::ErrorCode = $failure.Code
+            [ExamLabCacheCommitFixture]::FailuresRemaining = 20
+            $waits.Clear()
+            $caught = $null
+            try { Save-Artifact $artifact }
+            catch [IO.IOException] { $caught = $_.Exception.GetBaseException() }
+            if ($null -eq $caught -or $caught.HResult -ne $failure.Code -or
+                [ExamLabCacheCommitFixture]::Calls -ne $failure.ExpectedCalls -or $waits.Count -ne $failure.ExpectedWaits -or
+                ($waits | Measure-Object -Sum).Sum -gt 32000 -or
+                -not (Test-Artifact $partial $artifact) -or [IO.File]::ReadAllText($target) -cne 'wrong') {
+                throw 'Сбой переноса скрыл причину или повредил файлы кэша.'
+            }
+        }
+
+        [ExamLabCacheCommitFixture]::FailuresRemaining = 0
+        Save-Artifact $artifact
+        if (-not (Test-Artifact $target $artifact) -or [IO.File]::Exists($partial)) {
+            throw 'Повторный запуск не использовал сохранённую проверенную часть.'
+        }
+        'PASS: перенос в кэш переживает краткую блокировку, сохраняет пакет после отказа и не повторяет прочие ошибки.'
+    } finally { Remove-Item -LiteralPath $cache -Recurse -Force }
+}
 
 & {
     $offline = $admin = $false

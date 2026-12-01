@@ -30,15 +30,35 @@ $serviceName = 'WazuhSvc'
 $msiHash = '54F83C01DD35573D8501EAB553EBDD72AD4DE75383636EFB25F01E782521E83281065F8075A369239C13A5A5E3F3599A754EB3204FF56CFCE2B2AFD9AE911152'
 $expectedResponseSha256 = 'D54F8305B4DE1D9F3887AC3C0C055435ECBBEFEBF05E8992C3E1E20B337E0BAE'
 $adminSids = @('S-1-5-18', 'S-1-5-32-544')
-$trustedSids = $adminSids + @(Get-LocalGroupMember -SID 'S-1-5-32-544' | ForEach-Object { $_.SID.Value })
+$localAccountsSource = $null
+# BEGIN EXAMLAB LOCAL ACCOUNTS
+$localAccountsSource = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\windows\ExamLab.LocalAccounts.ps1'))
+. ([ScriptBlock]::Create($localAccountsSource))
+# END EXAMLAB LOCAL ACCOUNTS
+$trustedSids = @(Get-ExamLabAdministratorSids -IncludeBuiltIn)
 $trustedInstallerSid = 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'
 $previousRunnerHashes = @('EE78FF7A7C7997FEB7BE809AC8AC4D6FF84BCFD8E4A4DE9C7EAF5507D32A3AB3',
-    '6E3A79D578AF46E53D50746BB216F7E9639DA8D4302F12B4DD6EED2885B16ADA')
+    '6E3A79D578AF46E53D50746BB216F7E9639DA8D4302F12B4DD6EED2885B16ADA',
+    'A7AFA121E339AA02D178EA399F2AA4FC5BC6D1993BFE790D7118C09A10894411')
 $utf8 = [Text.UTF8Encoding]::new($false)
 $staged = Join-Path $code 'wazuh-agent-4.14.10-1.msi'
 $msiexec = Join-Path $env:SystemRoot 'System32\msiexec.exe'
 $uninstallRoots = @('HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall',
     'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall')
+
+function Get-InstalledRunnerBytes([string]$Path) {
+    $bytes = [IO.File]::ReadAllBytes($Path)
+    if ($null -eq $localAccountsSource) { return ,$bytes }
+    # The installed runner is used independently of the setup bundle.
+    $source = $utf8.GetString($bytes)
+    $markerName = 'EXAMLAB LOCAL ACCOUNTS'
+    $begin = $source.IndexOf("# BEGIN $markerName", [StringComparison]::Ordinal)
+    $endMarker = "# END $markerName"
+    $end = $source.IndexOf($endMarker, [StringComparison]::Ordinal)
+    if ($begin -lt 0 -or $end -le $begin) { throw 'Не найден блок подготовки установленного сценария Wazuh.' }
+    $content = $source.Substring(0, $begin) + $localAccountsSource + $source.Substring($end + $endMarker.Length)
+    return ,($utf8.GetBytes($content))
+}
 
 function Assert-NoReparse([string]$Path) {
     for ($item = Get-Item -LiteralPath $Path -Force; $null -ne $item; $item = if ($item -is [IO.DirectoryInfo]) { $item.Parent } else { $item.Directory }) {
@@ -257,7 +277,7 @@ function Assert-OwnedInstallation($State, [switch]$CheckCollection, [string]$Run
     }
 }
 
-function Update-OwnedRunner($State, [string]$IncomingHash) {
+function Update-OwnedRunner($State, [string]$IncomingHash, [byte[]]$RunnerBytes) {
     Assert-AdministrativePath $installedScript -Private
     $installedHash = (Get-FileHash -LiteralPath $installedScript).Hash
     if ($State.SourceSha256 -ceq $IncomingHash -and $installedHash -ceq $IncomingHash) {
@@ -272,7 +292,7 @@ function Update-OwnedRunner($State, [string]$IncomingHash) {
     Assert-OwnedInstallation $State -CheckCollection -RunnerSha256 $installedHash
     if ((Get-AgentService).State -ne 'Stopped') { throw 'Обновление сценария требует остановленного WazuhSvc.' }
     if ($installedHash -cne $IncomingHash) {
-        Set-PreparedFile $installedScript ([IO.File]::ReadAllBytes($PSCommandPath)) $null
+        Set-PreparedFile $installedScript $RunnerBytes $null
     }
     if ((Get-FileHash -LiteralPath $installedScript).Hash -cne $IncomingHash) { throw 'Не совпал хеш после замены.' }
     Set-ItemProperty -LiteralPath $marker -Name SourceSha256 -Value $IncomingHash
@@ -293,6 +313,10 @@ function Get-AgentKeyLine([string]$Path) {
     }
 }
 
+if ($Action -in 'Install', 'UpdateInstalledRunner') {
+    $runnerBytes = Get-InstalledRunnerBytes $PSCommandPath
+    $sourceHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($runnerBytes))
+}
 if ($Action -eq 'Install') {
     $address = $null
     if (-not $MsiPath -or -not $AgentKeyPath -or -not [Net.IPAddress]::TryParse($ManagerIPv4, [ref]$address) -or
@@ -301,7 +325,6 @@ if ($Action -eq 'Install') {
     }
     $keyLine = Get-AgentKeyLine $AgentKeyPath
     $msi = (Get-Item -LiteralPath $MsiPath).FullName
-    $sourceHash = (Get-FileHash -LiteralPath $PSCommandPath -Algorithm SHA256).Hash
     $responseSource = Join-Path $PSScriptRoot '..\windows\alert\exam-lab-alert.cmd'
     $responseHash = (Get-FileHash -LiteralPath $responseSource -Algorithm SHA256).Hash
     if ($responseHash -cne $expectedResponseSha256) { throw 'Неизвестная команда Active Response из комплекта.' }
@@ -332,9 +355,8 @@ try {
         if ($null -eq $state -or $state.InstallState -cne 'Installed' -or $null -eq $service -or $service.State -ne 'Stopped') {
             throw 'Обновление сценария требует завершённой установки и остановленного WazuhSvc.'
         }
-        $incomingHash = (Get-FileHash -LiteralPath $PSCommandPath).Hash
-        $changed = Update-OwnedRunner $state $incomingHash
-        [pscustomobject]@{ Installed = $true; Changed = $changed; SourceSha256 = $incomingHash }
+        $changed = Update-OwnedRunner $state $sourceHash $runnerBytes
+        [pscustomobject]@{ Installed = $true; Changed = $changed; SourceSha256 = $sourceHash }
         return
     }
     if ($Action -ne 'Install') {
@@ -450,7 +472,7 @@ try {
             }
             Assert-WazuhMsiDirectory
         }
-        $changed = Update-OwnedRunner $state $sourceHash
+        $changed = Update-OwnedRunner $state $sourceHash $runnerBytes
         if ($productCode) {
             Set-ItemProperty -LiteralPath $marker -Name ProductCode -Value $productCode
             $changed = $true
@@ -551,7 +573,7 @@ try {
         Set-PreparedFile $config $utf8.GetBytes($agentConfig) $null
         Set-PreparedFile $internalOptions $utf8.GetBytes("agent.remote_conf=0`n") $null
         Set-PreparedFile $response ([IO.File]::ReadAllBytes((Get-Item -LiteralPath $responseSource).FullName)) $null
-        Set-PreparedFile $installedScript ([IO.File]::ReadAllBytes($PSCommandPath)) $null
+        Set-PreparedFile $installedScript $runnerBytes $null
         Assert-AdministrativePath $installedScript -Private
         if ((Get-FileHash -LiteralPath $installedScript).Hash -cne $sourceHash -or
             (Get-FileHash -LiteralPath $response).Hash -cne $responseHash) {
