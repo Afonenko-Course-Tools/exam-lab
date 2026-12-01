@@ -9,3 +9,4 @@ wazuh-agent-4.14.10-1.msi	4.14.10-1	https://packages.wazuh.com/4.x/windows/wazuh
 gradle-exam-cache.zip	локальный	-
 PowerShell-7.6.10-win-x64.msi	7.6.10	https://github.com/PowerShell/PowerShell/releases/download/v7.6.10/PowerShell-7.6.10-win-x64.msi
 WinDirStat-2.9.3-x64.msi	2.9.3	https://github.com/windirstat/windirstat/releases/download/release/v2.9.3/WinDirStat-x64.msi
+MicrosoftEdgeEnterprise-158.0.4370.45-x64.msi	158.0.4370.45	https://msedge.sf.dl.delivery.mp.microsoft.com/filestreamingservice/files/c2bf670e-30a9-46a9-b0e2-9ec403428385/MicrosoftEdgeEnterpriseX64.msi

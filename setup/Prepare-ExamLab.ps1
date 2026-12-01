@@ -33,6 +33,7 @@ param(
     [string]$ExpectedPlanPath,
     [string]$ReplaceIdeaPath,
     [switch]$ResolveIdeaConflict,
+    [switch]$RequireEdge,
     [switch]$HumanOutput
 )
 $ErrorActionPreference = 'Stop'
@@ -65,6 +66,10 @@ $pins = @{
         Uri='https://github.com/windirstat/windirstat/releases/download/release/v2.9.3/WinDirStat-x64.msi';
         Hash='96c4c4beb63c7c5ad6b1a206f96560d7a9a2b6063f3cd175a82f392977a9af5d';
         PayloadBytes=2486272; InstalledBytes=16MB; ScratchBytes=8MB }
+    Edge = @{ File='MicrosoftEdgeEnterprise-158.0.4370.45-x64.msi'; Version='158.0.4370.45'; Publisher='O=Microsoft Corporation';
+        Uri='https://msedge.sf.dl.delivery.mp.microsoft.com/filestreamingservice/files/c2bf670e-30a9-46a9-b0e2-9ec403428385/MicrosoftEdgeEnterpriseX64.msi';
+        Hash='8bfccaf626627e37b72e3e57108530b1479fac5710f939e528866cc1095ca172';
+        PayloadBytes=294813696; InstalledBytes=768MB; ScratchBytes=512MB }
 }
 
 function Invoke-Native([string]$Executable, [string[]]$Arguments, [string]$WorkingDirectory) {
@@ -178,6 +183,10 @@ function Get-JdkDestination {
     Join-Path $env:ProgramFiles 'ExamLab-JDK-25'
 }
 
+function Get-EdgeDestination {
+    Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Microsoft\Edge\Application'
+}
+
 function ConvertTo-ToolRoot([string]$Path, [string]$Kind) {
     $fullPath = [IO.Path]::GetFullPath($Path.Trim().Trim('"'))
     if ($fullPath -ne [IO.Path]::GetPathRoot($fullPath)) { $fullPath = $fullPath.TrimEnd('\', '/') }
@@ -284,6 +293,10 @@ function Get-Tool([string]$Kind, [string]$ExplicitPath, [object[]]$Entries, [swi
                 foreach ($entry in $registered) { if ($entry.Location) { $paths.Add($entry.Location) } }
                 $paths.Add("$env:ProgramFiles\WinDirStat")
             }
+            Edge {
+                $paths.Add((Get-EdgeDestination))
+                $paths.Add((Join-Path $env:ProgramFiles 'Microsoft\Edge\Application'))
+            }
         }
     }
     $candidates = [Collections.Generic.List[object]]::new()
@@ -382,6 +395,20 @@ function Get-Tool([string]$Kind, [string]$ExplicitPath, [object[]]$Entries, [swi
                     $compatible = $version -and [version]$version -ge [version]$pins.WinDirStat.Version
                     $probe = "PE: ProductVersion=$($metadata.ProductVersion); FileVersion=$($metadata.FileVersion)"
                 }
+                Edge {
+                    $exe = Join-Path $path 'msedge.exe'
+                    if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { continue }
+                    if (-not (Test-TrustedExecutable $exe)) { throw 'Путь Edge не защищён от записи обычным пользователем.' }
+                    $metadata = (Get-Item -LiteralPath $exe).VersionInfo
+                    $version = [regex]::Match($metadata.ProductVersion, '\d+(?:\.\d+){3}').Value
+                    $probe = "PE: ProductVersion=$($metadata.ProductVersion)"
+                    $compatible = [bool]$version
+                    if ($compatible -and $VerifyVersion) {
+                        $signature = Get-AuthenticodeSignature -LiteralPath $exe
+                        $compatible = $signature.Status -eq 'Valid' -and
+                            $signature.SignerCertificate.Subject -match [regex]::Escape($pins.Edge.Publisher)
+                    }
+                }
             }
         } catch { $errorText = $_.Exception.Message }
         $candidates.Add([pscustomobject]@{ Path=$path; Version=$version; Compatible=[bool]$compatible; Probe=$probe; Error=$errorText })
@@ -405,9 +432,11 @@ function Get-Tool([string]$Kind, [string]$ExplicitPath, [object[]]$Entries, [swi
 
 function Get-Inventory([switch]$VerifyVersions) {
     $entries = @(Get-UninstallEntries)
-    [pscustomobject]@{ IDEA=(Get-Tool IDEA $IdeaPath $entries); JDK=(Get-Tool JDK $JdkPath $entries -VerifyVersion:$VerifyVersions);
+    $inventory = [ordered]@{ IDEA=(Get-Tool IDEA $IdeaPath $entries); JDK=(Get-Tool JDK $JdkPath $entries -VerifyVersion:$VerifyVersions);
         Git=(Get-Tool Git $GitPath $entries -VerifyVersion:$VerifyVersions); Gradle=(Get-Tool Gradle $GradlePath $entries);
         WinDirStat=(Get-Tool WinDirStat '' $entries) }
+    if ($RequireEdge) { $inventory.Edge=Get-Tool Edge '' $entries -VerifyVersion:$VerifyVersions }
+    [pscustomobject]$inventory
 }
 
 function Get-IdeaReplacement($Inventory, [string]$Path) {
@@ -498,6 +527,7 @@ function Get-SoftwarePlan($Inventory) {
                 $_.Name -match 'Temurin' -and ($_.Version -match '^25(?:\.|$)' -or $_.Name -match '\b25(?:\.|\s|$)')
             }).Count -gt 0
             $destination = $destinations[$name]
+            if ($name -eq 'Edge') { $destination = Get-EdgeDestination }
             $reason = $null
             if ($existingTemurin25) {
                 $reason = 'Непригодный Temurin 25 уже зарегистрирован. Второй MSI этой версии может изменить прежний JDK.'
@@ -505,7 +535,7 @@ function Get-SoftwarePlan($Inventory) {
                 $reason = 'Обнаружена машинная установка WinDirStat, пригодность которой не подтверждена. Проверьте её перед установкой.'
             } elseif ($tool.State -eq 'Conflict' -and -not ($alongside -or $replaceIdea)) {
                 $reason = "Выберите подходящий каталог через -${name}Path. IDEA и Gradle можно установить рядом с -InstallAlongside."
-            } elseif ((Test-Path -LiteralPath $destination) -and (-not $remove -or $remove.Path -ine $destination)) {
+            } elseif ($name -ne 'Edge' -and (Test-Path -LiteralPath $destination) -and (-not $remove -or $remove.Path -ine $destination)) {
                 $reason = "Занят каталог назначения $destination."
             }
             if ($reason) {
@@ -755,7 +785,7 @@ function Get-Installer([string]$Kind) {
 }
 
 function Install-Tool([string]$Kind, [string]$Installer, [string]$Destination) {
-    if (Test-Path -LiteralPath $Destination) { throw "Каталог назначения уже существует: $Destination; автоматическая перезапись запрещена" }
+    if ($Kind -ne 'Edge' -and (Test-Path -LiteralPath $Destination)) { throw "Каталог назначения уже существует: $Destination; автоматическая перезапись запрещена" }
     $arguments = @(); $exe = $Installer
     $logDirectory = $script:WorkingDirectory
     if ($UsePublishedInstallers -and $env:EXAMLAB_DIAGNOSTICS_DIR) {
@@ -795,6 +825,10 @@ function Install-Tool([string]$Kind, [string]$Installer, [string]$Destination) {
             $arguments = @('/i', "`"$Installer`"", '/qn','/norestart', 'ENABLE_SHORTCUT=0',
                 'DISABLE_CONTEXTMENU=1', 'ENABLE_ADD_TO_PATH=0', "INSTALLFOLDER=`"$Destination`"",
                 '/L*v', "`"$logDirectory\windirstat-install.log`"")
+        }
+        Edge {
+            $exe = "$env:SystemRoot\System32\msiexec.exe"
+            $arguments = @('/i', "`"$Installer`"", '/qn', '/norestart', '/L*v', "`"$logDirectory\edge-install.log`"")
         }
         Git { $arguments = @('/VERYSILENT','/NORESTART','/ALLUSERS','/SP-','/o:PathOption=BashOnly', '/COMPONENTS=',"/DIR=`"$Destination`"", "/LOG=`"$logDirectory\git-install.log`"") }
         IDEA {
@@ -874,6 +908,7 @@ $report = [ordered]@{ Timestamp=[DateTime]::UtcNow.ToString('o'); ScriptSHA256=(
         'Gradle с JDK 25: запуск и сборка исходного проекта в IDEA из Guest',
         'Moodle и PrairieLearn','Физические флешки','Локальное завершение и сохранность обычных занятий') }
 $installOrder = @('JDK','Git','IDEA','Gradle','WinDirStat')
+if ($RequireEdge) { $installOrder += 'Edge' }
 $exitCode = 0
 try {
     if (-not [Environment]::Is64BitProcess) { throw 'Conflict: запустите 64-битный PowerShell.' }
@@ -910,7 +945,7 @@ try {
             -not (Test-Path -LiteralPath $CacheDirectory -PathType Container) -or -not (Test-TrustedExecutable $CacheDirectory))) {
             throw 'Для локального пилота укажите защищённый каталог опубликованных установщиков.'
         }
-        foreach ($actionItem in @($report.Plan.Actions | Where-Object { $_.Operation -eq 'Keep' -and $_.Name -in @('JDK','Git') })) {
+        foreach ($actionItem in @($report.Plan.Actions | Where-Object { $_.Operation -eq 'Keep' -and $_.Name -in @('JDK','Git','Edge') })) {
             $observed = Get-Tool $actionItem.Name $actionItem.ExistingPath @() -VerifyVersion
             if ($observed.State -ne 'Compatible' -or $observed.Selected.Version -ne $actionItem.ExistingVersion) {
                 throw "Conflict: проба $($actionItem.Name) не подтвердила план. См. Before и After."
@@ -942,7 +977,8 @@ try {
         if (-not $script:RebootRequired) {
             foreach ($package in $pending) {
                 $name = $package.Name
-                $installed = Get-Tool $name $package.Destination @() -VerifyVersion
+                $location = if ($name -eq 'Edge') { '' } else { $package.Destination }
+                $installed = Get-Tool $name $location @() -VerifyVersion
                 if ($installed.State -ne 'Compatible' -or $installed.Selected.Version -ne $pins[$name].Version) {
                     throw "Не подтверждена версия $name $($pins[$name].Version) в $($package.Destination)."
                 }

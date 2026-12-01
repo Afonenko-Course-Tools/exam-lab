@@ -22,6 +22,8 @@ PWSH_MSI = f"PowerShell-{PWSH_VERSION}-win-x64.msi"
 PWSH_SHA256 = "7d8daea48b450d4d62fcd1ac4d6faa7ac2db5e11aba5061ee81b7496adca8c07"
 # https://github.com/windirstat/windirstat/releases/tag/release/v2.9.3
 WINDIRSTAT_MSI = "WinDirStat-2.9.3-x64.msi"
+EDGE_MSI = "MicrosoftEdgeEnterprise-158.0.4370.45-x64.msi"
+EDGE_SHA256 = "8bfccaf626627e37b72e3e57108530b1479fac5710f939e528866cc1095ca172"
 WINDIRSTAT_SHA256 = "96c4c4beb63c7c5ad6b1a206f96560d7a9a2b6063f3cd175a82f392977a9af5d"
 SOURCES = (
     "setup/Prepare-ExamLab.ps1",
@@ -78,6 +80,8 @@ def published_tools(git, revision, tools_dir):
         raise ValueError(f"{PWSH_MSI} не соответствует SHA-256 опубликованного выпуска PowerShell")
     if WINDIRSTAT_MSI in hashes and hashes[WINDIRSTAT_MSI] != WINDIRSTAT_SHA256:
         raise ValueError(f"{WINDIRSTAT_MSI} не соответствует SHA-256 опубликованного выпуска WinDirStat")
+    if EDGE_MSI in hashes and hashes[EDGE_MSI] != EDGE_SHA256:
+        raise ValueError(f"{EDGE_MSI} не соответствует SHA-256 опубликованного выпуска Edge")
     return hashes
 
 
@@ -203,6 +207,9 @@ def main():
     trace_sources = TRACE_SOURCES if git("ls-tree", revision, "windows/trace") else LEGACY_TRACE_SOURCES
     files = {path: git("show", f"{revision}:{path}") for path in (*SOURCES, *trace_sources)}
     accounts_path = "windows/ExamLab.LocalAccounts.ps1"
+    winrm_setup_path = "setup/Prepare-ExamLabWinRM.ps1"
+    if git("ls-tree", revision, winrm_setup_path):
+        files[winrm_setup_path] = git("show", f"{revision}:{winrm_setup_path}")
     local_accounts = ""
     if git("ls-tree", revision, accounts_path):
         files[accounts_path] = git("show", f"{revision}:{accounts_path}")
@@ -317,6 +324,7 @@ def main():
         "BUNDLE_SHA256": digest,
         "BOOTSTRAP_TOOLS": "@(" + ", ".join(bootstrap_tools) + ")",
         "EARLY_CHECK_PAYLOAD": bootstrap_payload("EARLY_CHECK", files["setup/Prepare-ExamLab.ps1"]),
+        "EDGE_REQUIRED": "$true" if args.moodle_activity_url else "$false",
     }
     if "@BOOTSTRAP_PRIVATE_PATHS@" in (native or cmd):
         cmd_substitutions["BOOTSTRAP_PRIVATE_PATHS"] = local_accounts + bootstrap_private_paths(

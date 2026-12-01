@@ -21,6 +21,7 @@ function Invoke-Native { throw 'План запустил программу в�
 function Get-Item([string]$LiteralPath) {
     if ($LiteralPath -eq $gitBinaryFixture) { return [pscustomobject]@{ VersionInfo=$gitVersionFixture } }
     if ($LiteralPath -eq $winDirStatBinaryFixture) { return [pscustomobject]@{ VersionInfo=$winDirStatVersionFixture } }
+    if ($LiteralPath -eq $edgeBinaryFixture) { return [pscustomobject]@{ VersionInfo=[pscustomobject]@{ ProductVersion=$pins.Edge.Version } } }
     Microsoft.PowerShell.Management\Get-Item -LiteralPath $LiteralPath
 }
 
@@ -75,12 +76,13 @@ catch { $refused = $_.Exception.Message -like 'Cannot verify ownership*' }
 if (-not $refused) { throw 'Неподтверждённая установка IDEA была допущена к ремонту.' }
 'PASS IDEA: защищённая конфигурация обновляется отдельно, неподтверждённая установка остаётся на месте.'
 
-$UsePublishedInstallers = $InstallAlongside = $ResolveIdeaConflict = $false
+$UsePublishedInstallers = $InstallAlongside = $ResolveIdeaConflict = $RequireEdge = $false
 $IdeaPath = $JdkPath = $GitPath = $GradlePath = $ReplaceIdeaPath = $null
 $installOrder = @('JDK', 'Git', 'IDEA', 'Gradle', 'WinDirStat')
 $registeredFixture = @()
 $gitBinaryFixture = $gitVersionFixture = $null
 $winDirStatBinaryFixture = $winDirStatVersionFixture = $null
+$edgeBinaryFixture = $null
 $previous = @{}
 $temporary = Join-Path ([IO.Path]::GetTempPath()) ('exam-lab-software-plan-' + [Guid]::NewGuid().ToString('N'))
 foreach ($name in 'ProgramFiles', 'LOCALAPPDATA', 'JAVA_HOME', 'GRADLE_HOME') {
@@ -191,6 +193,23 @@ try {
         throw 'Несовместимая существующая версия WinDirStat должна блокировать автоматическую замену.'
     }
     'PASS WinDirStat: прежняя неподходящая версия сохраняется, требуется проверка администратора.'
+
+    $winDirStatVersionFixture.ProductVersion=$pins.WinDirStat.Version
+    $RequireEdge=$true
+    $installOrder += 'Edge'
+    function Get-EdgeDestination { Join-Path $env:ProgramFiles 'Microsoft/Edge/Application' }
+    $plan = Get-SoftwarePlan (Get-Inventory)
+    if (($plan.Actions | Where-Object Name -eq Edge).Operation -ne 'Install' -or
+        ($plan.Packages | Where-Object Name -eq Edge).SHA256 -ne $pins.Edge.Hash) {
+        throw 'Для отсутствующего Edge должен быть запланирован закреплённый MSI.'
+    }
+    $edgeBinaryFixture = Join-Path (Get-EdgeDestination) 'msedge.exe'
+    New-FixtureFile $edgeBinaryFixture
+    $plan = Get-SoftwarePlan (Get-Inventory)
+    if (($plan.Actions | Where-Object Name -eq Edge).Operation -ne 'Keep' -or $plan.Packages.Count) {
+        throw 'Установленный Edge не должен загружаться повторно.'
+    }
+    'PASS Edge: официальный MSI планируется только при отсутствии браузера.'
 } finally {
     foreach ($name in $previous.Keys) { [Environment]::SetEnvironmentVariable($name, $previous[$name]) }
     if (Test-Path -LiteralPath $temporary) { Remove-Item -LiteralPath $temporary -Recurse -Force }

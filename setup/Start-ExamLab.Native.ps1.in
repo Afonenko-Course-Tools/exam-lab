@@ -361,13 +361,15 @@ function Invoke-EarlyCheck {
     $checkScript = Join-Path $work 'Prepare-ExamLab.ps1'
     [IO.File]::WriteAllBytes($checkScript, (Read-EmbeddedPowerShell 'EXAMLAB_EARLY_CHECK'))
     $checkReport = Join-Path $report 'early-check.json'
+    $checkArguments = @()
+    if (@EDGE_REQUIRED@) { $checkArguments += '-RequireEdge' }
     $previousTemp = $env:TEMP
     $previousTmp = $env:TMP
     try {
         $env:TEMP = $env:TMP = $work
         $ErrorActionPreference = 'Continue'
         & (Join-Path $PSHOME 'powershell.exe') -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass `
-            -File $checkScript -Action Check -ResolveIdeaConflict -HumanOutput -ReportPath $checkReport 2>&1 |
+            -File $checkScript -Action Check -ResolveIdeaConflict -HumanOutput -ReportPath $checkReport @checkArguments 2>&1 |
             ForEach-Object { [string]$_ } | Tee-Object -FilePath (Join-Path $report 'early-check.log') | Out-Host
         $script:checkExit = $LASTEXITCODE
     } finally {

@@ -257,6 +257,7 @@ $lines = @(
             'Общий план программ недоступен. Сведения из реестра установок сохранены в архиве.'
         } else {
             $softwareNames = [ordered]@{ IDEA='IntelliJ IDEA'; JDK='Java / JDK'; Git='Git'; Gradle='Gradle'; WinDirStat='WinDirStat' }
+            if ($check.Before.PSObject.Properties['Edge']) { $softwareNames.Edge='Microsoft Edge' }
             foreach ($kind in $softwareNames.Keys) {
                 $tool = $check.Before.$kind
                 $name = $softwareNames[$kind]

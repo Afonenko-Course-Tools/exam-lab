@@ -60,14 +60,17 @@
         }
     }
 
-    function Invoke-Setup([string]$Name, [string[]]$Arguments, [ref]$RestartRequired) {
+    function Invoke-Setup([string]$Name, [string[]]$Arguments, [ref]$RestartRequired, [switch]$WindowsPowerShell) {
         $step = [IO.Path]::GetFileNameWithoutExtension($Name)
         $log = Join-Path $diagnosticReport "$step.log"
         Add-InstallPhase $step
         $PSNativeCommandUseErrorActionPreference = $false
+        $engine = if ($WindowsPowerShell) {
+            Join-Path ([Environment]::GetFolderPath('System')) 'WindowsPowerShell\v1.0\powershell.exe'
+        } else { $examLabPowerShell }
         try {
             $env:EXAMLAB_DIAGNOSTICS_DIR = $diagnosticReport
-            & $examLabPowerShell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $setup $Name) @Arguments 2>&1 |
+            & $engine -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $setup $Name) @Arguments 2>&1 |
                 ForEach-Object { [string]$_ } | Tee-Object -FilePath $log | Out-Host
             $code = $LASTEXITCODE
         } finally { $env:EXAMLAB_DIAGNOSTICS_DIR = $diagnosticDirectory }
@@ -136,7 +139,9 @@
     function Install-PilotMoodleShortcut {
         $activity = '@MOODLE_ACTIVITY_URL@'
         if (-not $activity) { return }
-        $edge = Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Microsoft\Edge\Application\msedge.exe'
+        $software = Read-ExamLabProtectedJson $softwareReport
+        $edge = Join-Path $software.After.Edge.Selected.Path 'msedge.exe'
+        Assert-ExamLabProtectedPath $edge -Readable
         if (-not (Test-Path -LiteralPath $edge -PathType Leaf)) { throw 'Microsoft Edge is missing.' }
         $proxy = 'http://{0}:{1}' -f $pc.Network.ProxyEndpointIP, $pc.Network.ProxyEndpointPort
         $browserRoot = Join-Path $programFiles 'ExamLabBrowser'
@@ -260,7 +265,9 @@
         $reportFile = Join-Path $diagnosticReport 'software.json'
         $errors = [Collections.Generic.List[string]]::new()
         try {
-            Invoke-Setup 'Prepare-ExamLab.ps1' @('-Action', 'Verify', '-HumanOutput', '-ReportPath', $reportFile)
+            $verifyArguments = @('-Action', 'Verify', '-HumanOutput', '-ReportPath', $reportFile)
+            if ('@MOODLE_ACTIVITY_URL@') { $verifyArguments += '-RequireEdge' }
+            Invoke-Setup 'Prepare-ExamLab.ps1' $verifyArguments
             Invoke-Setup 'Install-ExamLabIdea.ps1' @('-Verify', '-SoftwareReportPath', $reportFile)
         }
         catch { $errors.Add($_.Exception.Message) }
@@ -328,6 +335,11 @@
         Assert-ExamLabArp $ownership
         $boot = $os.LastBootUpTime.ToUniversalTime().ToString('o')
         if ($ownership.RebootBootUtc -ceq $boot) { exit 3010 }
+        if (([uri]'@CONTROLLER_URL@').Host -eq '10.135.250.231') {
+            try {
+                Invoke-Setup 'Prepare-ExamLabWinRM.ps1' @('-ReportPath', (Join-Path $diagnosticReport 'winrm.json')) -WindowsPowerShell
+            } catch { Write-Warning "WinRM check could not complete: $($_.Exception.Message)" }
+        }
 
         $lgpoZip = Get-PublishedTool 'LGPO.zip'
         $pfeZip = Get-PublishedTool 'PolicyFileEditor-3.0.1.zip'
@@ -357,6 +369,7 @@
         $prepareArguments = @('-Action', 'Prepare', '-HumanOutput', '-ReportPath', $softwareReport,
             '-CacheDirectory', $published, '-UsePublishedInstallers', '-ResolveIdeaConflict',
             '-ExpectedPlanPath', (Join-Path $diagnosticReport 'early-check.json'))
+        if ('@MOODLE_ACTIVITY_URL@') { $prepareArguments += '-RequireEdge' }
         $restartRequired = $false
         Write-Host 'Checking and preparing IDEA, JDK, Git, and Gradle.'
         Invoke-Setup 'Prepare-ExamLab.ps1' $prepareArguments -RestartRequired ([ref]$restartRequired)
