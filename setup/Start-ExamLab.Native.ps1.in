@@ -877,8 +877,9 @@ function Save-ExamLabSeatPreflight {
     $policy = Read-SeatEvidence {
         $policyPath = Join-Path ([Environment]::GetFolderPath('System')) 'GroupPolicy\Machine\Registry.pol'
         $file = Get-Item -LiteralPath $policyPath -Force -ErrorAction SilentlyContinue
+        $policyBytes = if ($file -is [IO.FileInfo]) { $file.Length }
         [pscustomobject]@{
-            MachineRegistryPolBytes=if ($file -is [IO.FileInfo]) { $file.Length }
+            MachineRegistryPolBytes=$policyBytes
             SharedPCNodeValuesPresent=Test-Path -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\SharedPC\NodeValues'
             SharedPCPolicyManagerPresent=Test-Path -LiteralPath 'HKLM:\SOFTWARE\Microsoft\PolicyManager\current\device\SharedPC'
         }

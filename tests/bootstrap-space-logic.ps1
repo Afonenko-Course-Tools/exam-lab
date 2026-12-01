@@ -8,6 +8,14 @@ $source = [IO.File]::ReadAllText($launcher) -creplace '@[A-Z0-9_]+@', '0'
 $parseErrors = $null
 $ast = [Management.Automation.Language.Parser]::ParseInput($source, [ref]$null, [ref]$parseErrors)
 if ($parseErrors.Count) { throw ($parseErrors | Out-String) }
+foreach ($table in $ast.FindAll({ param($node) $node -is [Management.Automation.Language.HashtableAst] }, $true)) {
+    foreach ($pair in $table.KeyValuePairs) {
+        # Older PowerShell parsers lose the newline following a bare if with no else in a hash literal.
+        if ($pair.Item2 -is [Management.Automation.Language.IfStatementAst] -and -not $pair.Item2.ElseClause) {
+            throw "Несовместимый синтаксис Windows PowerShell возле ключа $($pair.Item1.Extent.Text)."
+        }
+    }
+}
 foreach ($name in 'Test-Artifact', 'New-SpaceNeed', 'Test-ReleaseSpace', 'Remove-CachedReleaseInstallers',
     'Invoke-ArtifactCacheCommit', 'Save-Artifact', 'Send-Diagnostics', 'Get-ExamLabPackageEvidence', 'Read-SeatEvidence') {
     $definition = $ast.EndBlock.Statements | Where-Object {
