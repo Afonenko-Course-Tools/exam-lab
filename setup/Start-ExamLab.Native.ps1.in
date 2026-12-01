@@ -838,6 +838,50 @@ function Invoke-VerifiedInstallerEntry([string]$EntryAction) {
     }
 }
 
+function Save-ExamLabSecurityDiagnostics {
+    $since = (Get-Date).AddHours(-12)
+    $names = @('ExamLab', 'LGPO.exe', 'PowerShell\7\pwsh.exe', $runtime.Name) + @($tools | ForEach-Object { $_.Name })
+    $relevant = ($names | ForEach-Object { [regex]::Escape($_) }) -join '|'
+    $sources = [ordered]@{
+        'Microsoft-Windows-Windows Defender/Operational' = @(1116, 1117, 1118, 1121, 1122, 1123, 1124)
+        'Microsoft-Windows-CodeIntegrity/Operational' = @(3033, 3034, 3076, 3077)
+        'Microsoft-Windows-AppLocker/EXE and DLL' = @(8003, 8004)
+        'Microsoft-Windows-AppLocker/MSI and Script' = @(8006, 8007, 8028, 8029)
+    }
+    $channels = foreach ($source in $sources.GetEnumerator()) {
+        $status = 'Read'
+        $reason = $null
+        $events = [Collections.Generic.List[object]]::new()
+        try {
+            $log = Get-WinEvent -ListLog $source.Key -ErrorAction Stop
+            if (-not $log.IsEnabled) { $status = 'Disabled' }
+            Get-WinEvent -FilterHashtable @{ LogName=$source.Key; Id=$source.Value; StartTime=$since } -MaxEvents 500 -ErrorAction Stop |
+                ForEach-Object {
+                    try {
+                        $xml = $_.ToXml()
+                        if ($xml -match $relevant) {
+                            $events.Add([pscustomobject]@{ Id=$_.Id; TimeUtc=$_.TimeCreated.ToUniversalTime(); Xml=$xml })
+                        }
+                    } finally { $_.Dispose() }
+                }
+        } catch {
+            if ($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound,*') {
+                $status = 'Unavailable'
+                $reason = $_.Exception.Message
+            }
+        }
+        [pscustomobject]@{ Channel=$source.Key; Status=$status; Reason=$reason; Events=$events.ToArray() }
+    }
+    $products = @()
+    $productError = $null
+    try {
+        $products = @(Get-CimInstance -Namespace root/SecurityCenter2 -ClassName AntiVirusProduct -OperationTimeoutSec 10 |
+            Select-Object DisplayName, ProductState)
+    } catch { $productError = $_.Exception.Message }
+    [ordered]@{ SinceUtc=$since.ToUniversalTime(); Channels=@($channels); Antivirus=$products; AntivirusError=$productError } |
+        ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $report 'windows-security-events.json') -Encoding UTF8
+}
+
 function Invoke-Bootstrap {
     if ($clean -and $action -eq 'Check') {
         if (-not (Test-PowerShellRuntime)) { throw 'PowerShell 7 x64 is needed to clean previously installed ExamLab tasks.' }
@@ -1016,6 +1060,8 @@ try {
                 $ErrorActionPreference = 'Stop'
             }
         } catch { Write-Warning "Native Windows events unavailable: $_" }
+        try { Save-ExamLabSecurityDiagnostics }
+        catch { Write-Warning "Windows security events unavailable: $_" }
         Write-Host "Attempt $attempt finished with exit $result."
         if ($transcribing) { try { Stop-Transcript | Out-Null } catch { Write-Warning $_ } }
         $archive = Join-Path $work 'diagnostics.zip'
