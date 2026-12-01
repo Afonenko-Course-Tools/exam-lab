@@ -73,6 +73,8 @@ $transcribing = $false
 $lock = $null
 $attemptLock = $null
 $result = 1
+$memoryBlocked = $false
+$inventoryReport = $null
 $sharedCacheRead = $false
 $transportStarted = $false
 $bootstrapTypesLoaded = $false
@@ -972,13 +974,23 @@ function Save-ExamLabSeatPreflight {
 }
 
 function Invoke-Bootstrap {
-    if ($clean -and $action -eq 'Check') {
-        if (-not (Test-PowerShellRuntime)) { throw 'PowerShell 7 x64 is needed to clean previously installed ExamLab tasks.' }
-        Save-Artifact $installer
-        $cleanupExit = Invoke-VerifiedInstallerEntry 'Cleanup'
-        if ($cleanupExit -ne 0) { return $cleanupExit }
-    }
     $check = Invoke-EarlyCheck
+    if ($action -ne 'Verify' -and $check.Platform -and $check.Platform.PhysicalMemory.Status -ne 'Sufficient') {
+        $script:memoryBlocked = $true
+        Write-Host $check.Platform.PhysicalMemory.Detail
+        Write-Host "Check report: $report"
+        return 2
+    }
+    if ($clean) {
+        Remove-CachedReleaseInstallers -Abandoned -IncludePartials -KeepCachePackages:($offline -and $action -eq 'Apply')
+        if ($action -eq 'Check') {
+            if (-not (Test-PowerShellRuntime)) { throw 'PowerShell 7 x64 is needed to clean previously installed ExamLab tasks.' }
+            Save-Artifact $installer
+            $cleanupExit = Invoke-VerifiedInstallerEntry 'Cleanup'
+            if ($cleanupExit -ne 0) { return $cleanupExit }
+            $check = Invoke-EarlyCheck
+        }
+    }
     $bootCheck = [Collections.Generic.List[string]]::new()
     if ($check.Platform) {
         $platform = $check.Platform
@@ -1113,9 +1125,6 @@ try {
         if (Test-Path -LiteralPath $reports) { Assert-ExamLabProtectedPath $reports }
         if (Test-Path -LiteralPath $cache) { Assert-ExamLabProtectedPath $cache }
         if ($action -eq 'Check') { $null = Get-ExamLabTrustedSids }
-        if ($clean) {
-            Remove-CachedReleaseInstallers -Abandoned -IncludePartials -KeepCachePackages:($offline -and $action -eq 'Apply')
-        }
         $sharedCacheRead = $true
     }
     $result = Invoke-Bootstrap
@@ -1128,7 +1137,7 @@ try {
     [Console]::Error.WriteLine($failure.ToString())
 } finally {
     if (Test-Path -LiteralPath $report) {
-        if ($action -eq 'Check') {
+        if ($action -eq 'Check' -and -not $memoryBlocked) {
             try { Save-ExamLabSeatPreflight }
             catch { Write-Warning "Seat preflight unavailable: $_" }
             Write-Host 'Собирается сводка Windows…'
@@ -1141,7 +1150,7 @@ try {
             }
         }
         try {
-            if (-not (Test-Path -LiteralPath (Join-Path $report 'powershell-transcript.log'))) {
+            if (-not $memoryBlocked -and -not (Test-Path -LiteralPath (Join-Path $report 'powershell-transcript.log'))) {
                 $eventLog = Join-Path ([Environment]::GetFolderPath('System')) 'wevtutil.exe'
                 $ErrorActionPreference = 'Continue'
                 & $eventLog qe Application "/q:*[System[Provider[@Name='MsiInstaller'] and TimeCreated[timediff(@SystemTime) <= 900000]]]" `
@@ -1151,18 +1160,19 @@ try {
                 $ErrorActionPreference = 'Stop'
             }
         } catch { Write-Warning "Native Windows events unavailable: $_" }
-        try { Save-ExamLabSecurityDiagnostics }
+        try { if (-not $memoryBlocked) { Save-ExamLabSecurityDiagnostics } }
         catch { Write-Warning "Windows security events unavailable: $_" }
         Write-Host "Attempt $attempt finished with exit $result."
         if ($transcribing) { try { Stop-Transcript | Out-Null } catch { Write-Warning $_ } }
         $archive = Join-Path $work 'diagnostics.zip'
         $currentReceipt = $null
         try {
-            [ordered]@{ Attempt=$attempt; Release=$release; Action=$action; ExitCode=$result; EndedUtc=[DateTime]::UtcNow } |
+            [ordered]@{ Attempt=$attempt; Release=$release; Action=$action; ExitCode=$result
+                ComputerName=[Environment]::MachineName; EndedUtc=[DateTime]::UtcNow } |
                 ConvertTo-Json | Set-Content -LiteralPath (Join-Path $report 'attempt.json') -Encoding UTF8
             Add-Type -AssemblyName System.IO.Compression.FileSystem
             Complete-DiagnosticArchive $work
-            $retryPrevious = -not $offline
+            $retryPrevious = -not $offline -and -not $memoryBlocked
             try { $currentReceipt = Send-Diagnostics $work }
             catch {
                 Write-Warning "Diagnostic delivery is pending: $_"
@@ -1197,7 +1207,7 @@ try {
                 }
                 if ($currentReceipt) { "Номер принятого архива $currentReceipt" }
                 elseif ([IO.File]::Exists($archive)) { 'Архив не отправлен. Передайте его владельцу стенда закрытым способом.' }
-                if ([IO.File]::Exists($inventoryReport)) { "Сводка $inventoryReport" }
+                if ($inventoryReport -and [IO.File]::Exists($inventoryReport)) { "Сводка $inventoryReport" }
                 if ([IO.File]::Exists($archive)) { "Локальный ZIP $archive" }
                 else { "Локальные материалы $work" }
             )

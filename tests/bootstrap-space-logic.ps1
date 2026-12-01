@@ -17,13 +17,35 @@ foreach ($table in $ast.FindAll({ param($node) $node -is [Management.Automation.
     }
 }
 foreach ($name in 'Test-Artifact', 'New-SpaceNeed', 'Test-ReleaseSpace', 'Remove-CachedReleaseInstallers',
-    'Invoke-ArtifactCacheCommit', 'Save-Artifact', 'Send-Diagnostics', 'Get-ExamLabPackageEvidence', 'Read-SeatEvidence') {
+    'Invoke-ArtifactCacheCommit', 'Save-Artifact', 'Send-Diagnostics', 'Get-ExamLabPackageEvidence', 'Read-SeatEvidence',
+    'Invoke-Bootstrap') {
     $definition = $ast.EndBlock.Statements | Where-Object {
         $_ -is [Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -ceq $name
     }
     if (-not $definition) { throw "Не найдена функция $name." }
     . ([ScriptBlock]::Create($definition.Extent.Text))
 }
+
+& {
+    $report = 'test report'
+    $offline = $false
+    $clean = $true
+    function Invoke-EarlyCheck {
+        [pscustomobject]@{ Platform=[pscustomobject]@{PhysicalMemory=$memoryFixture} }
+    }
+    function Save-Artifact { throw 'Загрузка запущена до проверки ОЗУ.' }
+    function Remove-CachedReleaseInstallers { throw 'Очистка запущена до проверки ОЗУ.' }
+    foreach ($action in 'Check','Apply','Prefetch') {
+        foreach ($status in 'Insufficient','Unknown') {
+            $memoryFixture = [pscustomobject]@{ Status=$status; Detail='Требуется 8 ГиБ ОЗУ.' }
+            $script:memoryBlocked = $false
+            if ((Invoke-Bootstrap) -ne 2 -or -not $script:memoryBlocked) {
+                throw "$action не завершился с кодом 2 при результате проверки ОЗУ $status."
+            }
+        }
+    }
+}
+'PASS Check, Apply и Prefetch останавливаются до очистки и загрузки, если ОЗУ недостаточно или не подтверждена.'
 
 function Get-ReleaseVolume([string]$Path) {
     if (-not $script:fixtureVolumes.ContainsKey($Path)) { throw "Неожиданный путь тома $Path." }

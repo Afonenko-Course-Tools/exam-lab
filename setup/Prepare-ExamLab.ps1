@@ -626,6 +626,29 @@ function Remove-ReplacedIdea($Approved) {
     }
 }
 
+function Get-PhysicalMemoryAssessment {
+    $minimum = 8GB
+    try {
+        $modules = @(Get-CimInstance -ClassName Win32_PhysicalMemory -Property Capacity -OperationTimeoutSec 8 -ErrorAction Stop)
+        if (-not $modules.Count -or @($modules | Where-Object { $_.Capacity -le 0 }).Count) {
+            throw 'Windows не вернула ёмкость всех установленных модулей.'
+        }
+        $installed = [uint64](($modules | Measure-Object -Property Capacity -Sum).Sum)
+        $status = if ($installed -ge $minimum) { 'Sufficient' } else { 'Insufficient' }
+        $detail = if ($status -eq 'Insufficient') {
+            'Установлено {0:0.##} ГиБ ОЗУ. Для подготовки ExamLab требуется минимум 8 ГиБ.' -f ($installed / 1GB)
+        } else { $null }
+    } catch {
+        $installed = $null
+        $status = 'Unknown'
+        $detail = 'Не удалось подтвердить минимум 8 ГиБ установленной ОЗУ. ' + $_.Exception.Message
+    }
+    [pscustomobject]@{
+        Status=$status; InstalledBytes=$installed; MinimumBytes=$minimum
+        Source='Win32_PhysicalMemory.Capacity'; Detail=$detail
+    }
+}
+
 function Get-Platform {
     # Первые признаки ОС читаются через registry/native API до inventory и установок.
     $registry = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
@@ -678,7 +701,8 @@ public static class ExamLabNativePlatform {
         SoftwareEligible=($x64 -and $client -and $build -ge 17763);
         SharedPCPlatformEligible=($client -and $build -ge 14393 -and $editionEligible); SharedPCBridge=$bridge;
         SharedPCEditionRecognition=$(if ($editionEligible) { 'KnownSupportedFamily' } elseif ($edition -match '^Core') { 'HomeUnsupported' } else { 'UnknownEdition' });
-        PartOfDomain=$domain; FreeMemoryGiB=$memory; OptionalObservations=@($observations.ToArray());
+        PartOfDomain=$domain; PhysicalMemory=(Get-PhysicalMemoryAssessment);
+        FreeMemoryGiB=$memory; OptionalObservations=@($observations.ToArray());
         MatchesTestedOsBuild=($edition -eq 'EnterpriseEval' -and $build -eq 19045 -and [int]$registry.UBR -eq 2006);
         OsBuildMatchMeaning='Совпадает с ОС испытательного стенда; это не приёмка данного ПК и не проверка Guest/IDEA/USB/network.' }
 }
@@ -917,6 +941,9 @@ try {
     }
     if ($UsePublishedInstallers) { Write-Host 'Checking Windows prerequisites...' }
     $report.Platform = Get-Platform
+    if ($Action -ne 'Verify' -and $report.Platform.PhysicalMemory.Status -ne 'Sufficient') {
+        throw ('Conflict: ' + $report.Platform.PhysicalMemory.Detail)
+    }
     $report.Preflight = Get-EarlyPreflight $report.Platform -InspectOnly:$inspectOnly
     if (-not $report.Platform.SoftwareEligible) {
         throw 'Conflict: нужна клиентская Windows 10 1809+ x64.'

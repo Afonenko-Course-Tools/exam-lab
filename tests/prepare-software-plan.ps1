@@ -17,6 +17,12 @@ function Test-TrustedExecutable([string]$Path, [switch]$ParentTrusted) { $true }
 function Get-ItemProperty { [CmdletBinding()]param([string]$Path) }
 function Get-Command { [CmdletBinding()]param([string[]]$Name, [string]$CommandType, [switch]$All) }
 function Get-UninstallEntries { $registeredFixture }
+function Get-CimInstance {
+    [CmdletBinding()]param([string]$ClassName, [string[]]$Property, [int]$OperationTimeoutSec)
+    if ($ClassName -ne 'Win32_PhysicalMemory' -or $Property -ne 'Capacity') { throw 'Unexpected CIM query.' }
+    if ($memoryQueryFails) { throw 'Simulated CIM error.' }
+    foreach ($capacity in $moduleCapacities) { [pscustomobject]@{ Capacity=$capacity } }
+}
 function Invoke-Native { throw 'План запустил программу вместо чтения метаданных.' }
 function Get-Item([string]$LiteralPath) {
     if ($LiteralPath -eq $gitBinaryFixture) { return [pscustomobject]@{ VersionInfo=$gitVersionFixture } }
@@ -53,6 +59,25 @@ if ($warnings.Count -ne 1 -or $warnings[0] -isnot [Management.Automation.Warning
     throw 'Apply должен продолжиться с предупреждением, если временные копии помещаются.'
 }
 'PASS Место: Check предупреждает, Apply блокируется только ниже размера временных копий.'
+
+$memoryQueryFails = $false
+foreach ($test in @(
+    @{ Modules=@(4GB); ExpectedBytes=4GB; Status='Insufficient' },
+    @{ Modules=@(4GB, 4GB); ExpectedBytes=8GB; Status='Sufficient' },
+    @{ Modules=@(16GB); ExpectedBytes=16GB; Status='Sufficient' },
+    @{ Modules=@(); ExpectedBytes=$null; Status='Unknown' },
+    @{ Modules=@(8GB, 0); ExpectedBytes=$null; Status='Unknown' }
+)) {
+    $moduleCapacities = $test.Modules
+    $memory = Get-PhysicalMemoryAssessment
+    if ($memory.Status -ne $test.Status -or $memory.InstalledBytes -ne $test.ExpectedBytes -or
+        $memory.MinimumBytes -ne 8GB -or ($memory.Status -ne 'Sufficient' -and -not $memory.Detail)) {
+        throw "Некорректная оценка установленной памяти: $($memory | ConvertTo-Json -Compress)."
+    }
+}
+$memoryQueryFails = $true
+if ((Get-PhysicalMemoryAssessment).Status -ne 'Unknown') { throw 'Ошибка CIM должна остаться в отчёте.' }
+'PASS ОЗУ: 4 ГиБ отклоняются, 8 и 16 ГиБ проходят, недоступная ёмкость отмечается отдельно.'
 
 $ideaSource = Join-Path $PSScriptRoot '../setup/Install-ExamLabIdea.ps1'
 $ideaAst = [Management.Automation.Language.Parser]::ParseFile($ideaSource, [ref]$null, [ref]$parseErrors)
