@@ -1,6 +1,6 @@
 #requires -Version 5.1
 [CmdletBinding()]
-param([Parameter(Mandatory)][string]$ReportPath)
+param([string]$ReportPath, [switch]$PassThru)
 
 $ErrorActionPreference='Stop'
 $ProgressPreference='SilentlyContinue'
@@ -29,7 +29,7 @@ try {
         if (-not $profiles.Count -or @($profiles | Where-Object { $_.Enabled -ne 'True' }).Count) {
             throw 'Windows Firewall must be enabled on all profiles before exposing a new WinRM listener.'
         }
-        $blocked = @('0.0.0.0-10.135.250.230', '10.135.250.232-255.255.255.255', '::/0')
+        $blocked = @('0.0.0.0-10.135.250.230', '10.135.250.232-255.255.255.255', '::2-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff')
         $rules = @(
             @{ Name='ExamLab-WinRM-Block'; Action='Block'; RemoteAddress=$blocked }
             @{ Name='ExamLab-WinRM-Allow'; Action='Allow'; RemoteAddress=$vmAddress }
@@ -92,5 +92,8 @@ try {
     } catch { $report.RecoveryError = $_.Exception.Message }
     Write-Warning "WinRM needs review: $($report.Error)"
 } finally {
-    $report | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $ReportPath -Encoding UTF8
+    if ($ReportPath) {
+        $report | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $ReportPath -Encoding UTF8
+    }
 }
+if ($PassThru) { [pscustomobject]$report }

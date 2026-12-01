@@ -37,6 +37,15 @@ http {
             add_header Cache-Control 'no-store';
         }
 
+        location = /a {
+            limit_except GET { deny all; }
+            alias /srv/exam-lab-bootstrap/Open-ExamLabDiagnostics.cmd;
+            types {}
+            default_type application/octet-stream;
+            add_header Content-Disposition 'attachment; filename="Open-ExamLabDiagnostics.cmd"';
+            add_header Cache-Control 'no-store';
+        }
+
         location ~ "^/c-release/check-[0-9a-f]{40}\.ps1$" {
             limit_except GET { deny all; }
             root /srv/exam-lab-bootstrap;
