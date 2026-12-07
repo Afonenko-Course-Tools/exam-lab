@@ -20,7 +20,7 @@ try {
     }
     function Assert-ExamLabProtectedPath([string]$Path, [switch]$Readable) {
         if (-not (Test-Path -LiteralPath $Path) -or
-            -not ([IO.Path]::GetFullPath($Path)).StartsWith($temporary, [StringComparison]::Ordinal)) {
+            -not ([IO.Path]::GetFullPath($Path)).StartsWith($script:temporary, [StringComparison]::Ordinal)) {
             throw "Unexpected test path $Path."
         }
     }
@@ -107,6 +107,69 @@ try {
         }
     } finally { Set-Item Function:Open-ExamLabInstallWorkerLock $openWorker }
 
+    $installer = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '../setup/Install-FromHttps.ps1.in')) -creplace '@[A-Z0-9_]+@', '0'
+    $installerAst = [Management.Automation.Language.Parser]::ParseInput($installer, [ref]$null, [ref]$null)
+    $launcherDefinition = $installerAst.Find({
+        param($node)
+        $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Install-PilotMoodleLauncher'
+    }, $true)
+    . ([ScriptBlock]::Create($launcherDefinition.Extent.Text))
+    function New-SetupDirectory([string]$Path, [switch]$ReadOnlyForUsers) {
+        [void][IO.Directory]::CreateDirectory($Path)
+        if ($changeDuringStaging -and $Path -ceq (Join-Path $stage 'browser')) {
+            [IO.File]::WriteAllText($launcher, 'changed during staging')
+        }
+    }
+    $changeDuringStaging = $false
+    $stage = Join-Path $temporary 'stage'
+    $browser = Join-Path $temporary 'ExamLabBrowser'
+    $launcher = Join-Path $browser 'Open-ExamLabMoodle.cmd'
+    $oldContent = 'https://old.example/mod/lti/view.php?id=1'
+    $newContent = 'https://new.example/mod/lti/view.php?id=2'
+    $ownership = Read-ExamLabOwnership
+    Register-ExamLabResource $ownership $browser $false
+    Start-ExamLabInstallChanges
+    Install-PilotMoodleLauncher $launcher $oldContent $ownership
+    Complete-ExamLabInstallChanges
+    $oldProof = (Read-ExamLabOwnership).Trees.PSObject.Properties[$browser].Value.'Open-ExamLabMoodle.cmd'
+
+    Start-ExamLabInstallChanges
+    Install-PilotMoodleLauncher $launcher $newContent (Read-ExamLabOwnership)
+    Assert-FileContent $launcher $newContent
+    $null = Invoke-ExamLabInstallRecovery
+    Assert-FileContent $launcher $oldContent
+    if ((Read-ExamLabOwnership).Trees.PSObject.Properties[$browser].Value.'Open-ExamLabMoodle.cmd' -cne $oldProof) {
+        throw 'Rollback did not restore Moodle launcher ownership proof.'
+    }
+
+    Start-ExamLabInstallChanges
+    Install-PilotMoodleLauncher $launcher $newContent (Read-ExamLabOwnership)
+    Complete-ExamLabInstallChanges
+    $ownership = Read-ExamLabOwnership
+    $newProof = $ownership.Trees.PSObject.Properties[$browser].Value.'Open-ExamLabMoodle.cmd'
+    if ($newProof -ceq $oldProof -or $newProof -cne (Get-FileHash -LiteralPath $launcher).Hash) {
+        throw 'Moodle launcher ownership proof did not follow the updated file.'
+    }
+    Start-ExamLabInstallChanges
+    Install-PilotMoodleLauncher $launcher $newContent $ownership
+    if ((Read-ExamLabInstallChanges).Changes.Count) { throw 'Repeating Apply rewrote the current Moodle launcher.' }
+    [IO.File]::WriteAllText($launcher, 'foreign change')
+    $blocked = $false
+    try { Install-PilotMoodleLauncher $launcher $newContent $ownership }
+    catch { $blocked = $_.Exception.Message -like '*ExamLabBrowser installation requires administrator review*' }
+    if (-not $blocked) { throw 'A foreign change to the Moodle launcher was not rejected.' }
+    Assert-FileContent $launcher 'foreign change'
+    [IO.File]::WriteAllText($launcher, $newContent)
+    $changeDuringStaging = $true
+    $blocked = $false
+    try { Install-PilotMoodleLauncher $launcher $oldContent $ownership }
+    catch { $blocked = $_.Exception.Message -like 'The file changed before installation:*' }
+    if (-not $blocked -or (Read-ExamLabInstallChanges).Changes.Count) {
+        throw 'An intervening change to the Moodle launcher was not rejected before journaling.'
+    }
+    Assert-FileContent $launcher 'changed during staging'
+    $null = Invoke-ExamLabInstallRecovery
+
     $folder = Join-Path $temporary 'owned-tree'
     $nested = Join-Path $folder 'nested'
     [void][IO.Directory]::CreateDirectory($nested)
@@ -143,7 +206,7 @@ try {
     if ($differences.Count -ne 1 -or $differences[0].Field -cne 'Task.Actions[0].Arguments') {
         throw 'Task comparison omitted the changed action field.'
     }
-    'PASS: файловый журнал установки, сохранность чужого файла и поля сверки задач. Windows API не вызывались.'
+    'PASS: журнал установки, обновление ярлыка Moodle, сохранность чужого файла и сверка задач. Windows API не вызывались.'
 } finally {
     Remove-Item -LiteralPath $temporary -Recurse -Force
 }

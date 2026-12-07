@@ -10,8 +10,10 @@ set "RESULT=%ERRORLEVEL%"
 if not "%RESULT%"=="100" goto :Finish
 exit /b 0
 :Finish
+setlocal EnableDelayedExpansion
+for %%A in (2 3 4) do if /i "!EXAMLAB_ARG%%A!"=="--quiet" exit /b !RESULT!
 if not defined EXAMLAB_NO_PAUSE pause
-exit /b %RESULT%
+exit /b !RESULT!
 
 @EARLY_CHECK_PAYLOAD@
 @INVENTORY_PAYLOAD@

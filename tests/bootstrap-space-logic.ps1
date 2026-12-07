@@ -18,13 +18,57 @@ foreach ($table in $ast.FindAll({ param($node) $node -is [Management.Automation.
 }
 foreach ($name in 'Test-Artifact', 'New-SpaceNeed', 'Test-ReleaseSpace', 'Remove-CachedReleaseInstallers',
     'Invoke-ArtifactCacheCommit', 'Save-Artifact', 'Send-Diagnostics', 'Get-ExamLabPackageEvidence', 'Read-SeatEvidence',
-    'Invoke-Bootstrap', 'Get-ExamLabSessionPlan', 'Get-ExamLabLoadedNonAdminProfiles') {
+    'Invoke-Bootstrap', 'Get-ExamLabSessionPlan', 'Get-ExamLabLoadedNonAdminProfiles', 'Select-ExamLabMaintenance') {
     $definition = $ast.EndBlock.Statements | Where-Object {
         $_ -is [Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -ceq $name
     }
     if (-not $definition) { throw "Не найдена функция $name." }
     . ([ScriptBlock]::Create($definition.Extent.Text))
 }
+
+& {
+    $start = $source.IndexOf('if (0) {')
+    $end = $source.IndexOf('if ($action -eq ''Check'' -and [Console]::IsOutputRedirected)')
+    $parseArguments = [ScriptBlock]::Create($source.Substring($start, $end - $start))
+    $elevation = $ast.EndBlock.Statements | Where-Object { $_.Extent.Text.StartsWith('if (-not $admin -and') }
+    $requireElevation = [ScriptBlock]::Create($elevation.Extent.Text)
+    $previous = @{}
+    foreach ($number in 1..5) {
+        $name = "EXAMLAB_ARG$number"
+        $previous[$name] = [Environment]::GetEnvironmentVariable($name)
+    }
+    $previous['EXAMLAB_NO_PAUSE'] = $env:EXAMLAB_NO_PAUSE
+    try {
+        $env:EXAMLAB_ARG1 = 'Apply'
+        $env:EXAMLAB_ARG2 = '--quiet'
+        $env:EXAMLAB_ARG3 = '--offline'
+        $env:EXAMLAB_ARG4 = '--clean'
+        $env:EXAMLAB_ARG5 = $null
+        . $parseArguments
+        if ($action -cne 'Apply' -or -not ($quiet -and $offline -and $clean)) {
+            throw 'Apply --quiet должен сохранять явные параметры offline и clean.'
+        }
+        $admin = $false
+        function Start-Process { throw 'Quiet запустил UAC.' }
+        $refused = $false
+        try { . $requireElevation }
+        catch { $refused = $_.Exception.Message -like 'Quiet mode requires an already elevated*' }
+        if (-not $refused) { throw 'Quiet должен отклонять запуск без повышения до UAC.' }
+
+        $admin = $true
+        $env:EXAMLAB_ARG4 = $null
+        $env:EXAMLAB_NO_PAUSE = $null
+        . $parseArguments
+        $calls = [Collections.Generic.List[string]]::new()
+        function Get-ScheduledTask { $calls.Add('Get-ScheduledTask') }
+        $maintenance = (Get-Item Function:Select-ExamLabMaintenance).Definition.Replace('[Console]::IsInputRedirected', '$false')
+        & ([ScriptBlock]::Create($maintenance))
+        if ($calls.Count) { throw 'Quiet не должен открывать меню обслуживания.' }
+    } finally {
+        foreach ($name in $previous.Keys) { [Environment]::SetEnvironmentVariable($name, $previous[$name]) }
+    }
+}
+'PASS: Apply --quiet сохраняет параметры и пропускает UAC и меню обслуживания.'
 
 & {
     $report = 'test report'

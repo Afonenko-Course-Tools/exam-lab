@@ -21,14 +21,15 @@ if (@CHECK_ONLY@) {
     $action = if ($env:EXAMLAB_ARG1) { $env:EXAMLAB_ARG1 } else { 'Apply' }
     $options = @($env:EXAMLAB_ARG2, $env:EXAMLAB_ARG3, $env:EXAMLAB_ARG4 | Where-Object { $_ })
     if ($action -notin 'Check', 'Prefetch', 'Apply', 'Verify' -or $env:EXAMLAB_ARG5 -or
-        @($options | Where-Object { $_ -notin '--offline', '--elevated', '--clean' }).Count -or
+        @($options | Where-Object { $_ -notin '--offline', '--elevated', '--clean', '--quiet' }).Count -or
         ($options -contains '--clean' -and $action -notin 'Check', 'Apply') -or
         @($options | Select-Object -Unique).Count -ne $options.Count) {
-        throw 'Usage: Start-ExamLab.cmd [Check|Prefetch|Apply|Verify] [--offline] [--clean]'
+        throw 'Usage: Start-ExamLab.cmd [Check|Prefetch|Apply|Verify] [--offline] [--clean] [--quiet]'
     }
 }
 $offline = $options -contains '--offline'
 $clean = $options -contains '--clean'
+$quiet = $options -contains '--quiet'
 if ($action -eq 'Check' -and [Console]::IsOutputRedirected) {
     try { [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false) }
     catch [IO.IOException] { }
@@ -36,7 +37,8 @@ if ($action -eq 'Check' -and [Console]::IsOutputRedirected) {
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $admin = [Security.Principal.WindowsPrincipal]::new($identity).IsInRole(
     [Security.Principal.WindowsBuiltInRole]::Administrator)
-if (-not $admin -and ($action -ne 'Check' -or $clean)) {
+if (-not $admin -and ($quiet -or $action -ne 'Check' -or $clean)) {
+    if ($quiet) { throw 'Quiet mode requires an already elevated Windows administrator session.' }
     if ($options -contains '--elevated') { throw 'Run the verified Start-ExamLab.cmd as an administrator.' }
     $arguments = "$action --elevated"
     if ($offline) { $arguments += ' --offline' }
@@ -718,7 +720,7 @@ function Test-PowerShellRuntimeMetadata {
 }
 
 function Select-ExamLabMaintenance {
-    if (@CHECK_ONLY@ -or -not $admin -or $clean -or $action -notin 'Check', 'Apply' -or
+    if (@CHECK_ONLY@ -or $quiet -or -not $admin -or $clean -or $action -notin 'Check', 'Apply' -or
         $env:EXAMLAB_NO_PAUSE -or [Console]::IsInputRedirected) { return }
     $taskNames = @('ExamLab-Local-prepare', 'ExamLab-Local-check', 'ExamLab-Local-exam',
         'ExamLab-Local-normal', 'ExamLab-Controller-Poll')

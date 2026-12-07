@@ -61,44 +61,71 @@
         }
     }
 
-    function Set-PilotSignInPolicy([string]$LgpoPath) {
+    function Get-PilotSignInPolicySource([string]$LgpoPath, [string]$PolicyPath, [string]$Key, [string]$Name) {
+        if (-not (Test-Path -LiteralPath $PolicyPath -ErrorAction Stop)) { return 'NotConfigured' }
+        Assert-ExamLabProtectedPath $PolicyPath -Readable
+        $PSNativeCommandUseErrorActionPreference = $false
+        $output = & $LgpoPath /parse /q /m $PolicyPath 2>&1
+        if ($LASTEXITCODE -ne 0) { throw "LGPO could not read machine Registry.pol (exit code $LASTEXITCODE)." }
+        $entry = '(?im)^Computer[ \t]*\r?\n{0}\r?\n{1}\r?\n([^\r\n]+)' -f [regex]::Escape($Key), [regex]::Escape($Name)
+        $entries = [regex]::Matches(($output -join "`n"), $entry)
+        if (-not $entries.Count) { return 'NotConfigured' }
+        if ($entries.Count -ne 1) { return 'Unexpected' }
+        switch ($entries[0].Groups[1].Value.Trim()) {
+            'DWORD:0' { 'Shown' }
+            'DWORD:1' { 'Hidden' }
+            default { 'Unexpected' }
+        }
+    }
+
+    function Set-PilotSignInPolicy([string]$LgpoPath, [string]$PolicyPath, [string]$GpupdatePath) {
         $before = Get-ExamLabSignInPolicy
+        $key = 'Software\Microsoft\Windows\CurrentVersion\Policies\System'
         $policy = [ordered]@{
             Before=$before; After=$before; Status='NeedsReview'; Error=$null
+            LocalSourceBefore='Unknown'; LocalSourceAfter='Unknown'
             ScreenProbed=$false; GuestSignOutProbed=$false
         }
         try {
-            if ($before.Status -eq 'Hidden') {
-                Assert-ExamLabProtectedPath $LgpoPath
-                $signature = Get-AuthenticodeSignature -LiteralPath $LgpoPath
-                if ($signature.Status -ne 'Valid' -or
-                    $signature.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation') {
-                    throw 'Microsoft signature on LGPO.exe could not be verified.'
-                }
-                $template = Join-Path $stage 'sign-in-visibility.inf'
-                [IO.File]::WriteAllLines($template, [string[]]@(
-                    '[Unicode]'
-                    'Unicode=yes'
-                    '[Version]'
-                    'signature="$CHICAGO$"'
-                    'Revision=1'
-                    '[Registry Values]'
-                    'MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System\DontDisplayLastUserName=4,0'
-                ), [Text.Encoding]::Unicode)
+            if ($before.Status -notin 'Hidden','Shown','NotConfigured') {
+                throw "Unable to confirm the sign-in policy state ($($before.Status)). $($before.Error)"
+            }
+            Assert-ExamLabProtectedPath $LgpoPath
+            $signature = Get-AuthenticodeSignature -LiteralPath $LgpoPath
+            if ($signature.Status -ne 'Valid' -or
+                $signature.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation') {
+                throw 'Microsoft signature on LGPO.exe could not be verified.'
+            }
+            $policy.LocalSourceBefore = Get-PilotSignInPolicySource $LgpoPath $PolicyPath $key $before.Name
+            $policy.LocalSourceAfter = $policy.LocalSourceBefore
+            if ($policy.LocalSourceBefore -eq 'Hidden') {
+                $template = Join-Path $stage 'sign-in-visibility.txt'
+                [IO.File]::WriteAllLines($template, [string[]]@('Computer', $key, $before.Name, 'DWORD:0'), [Text.Encoding]::Unicode)
                 Add-ExamLabInstallResidual 'Local sign-in visibility' 'Verify the Windows sign-in setting after interruption.'
                 $PSNativeCommandUseErrorActionPreference = $false
-                & $LgpoPath /s $template 2>&1 | ForEach-Object { [string]$_ } |
-                    Tee-Object -FilePath (Join-Path $diagnosticReport 'sign-in-lgpo.log') | Out-Host
+                $policy.LocalSourceAfter = 'Unknown'
+                & $LgpoPath /t $template 2>&1 | ForEach-Object { [string]$_ } |
+                    Tee-Object -FilePath (Join-Path $diagnosticReport 'sign-in-lgpo.log') | Out-Null
                 if ($LASTEXITCODE -ne 0) { throw "LGPO returned exit code $LASTEXITCODE." }
+                $policy.LocalSourceAfter = Get-PilotSignInPolicySource $LgpoPath $PolicyPath $key $before.Name
                 $policy.After = Get-ExamLabSignInPolicy
-                if ($policy.After.Status -ne 'Shown') {
-                    throw 'Windows did not confirm the sign-in policy change.'
-                }
-                $policy.Status = 'Applied'
-            } elseif ($before.Status -in 'Shown','NotConfigured') {
+                if ($policy.LocalSourceAfter -ne 'Shown') { throw 'LGPO did not confirm the local sign-in policy change.' }
+            }
+            if ($policy.LocalSourceAfter -eq 'Shown' -and $policy.After.Status -ne 'Shown') {
+                $PSNativeCommandUseErrorActionPreference = $false
+                & $GpupdatePath /target:computer /wait:30 2>&1 | ForEach-Object { [string]$_ } |
+                    Tee-Object -FilePath (Join-Path $diagnosticReport 'sign-in-gpupdate.log') | Out-Null
+                if ($LASTEXITCODE -ne 0) { throw "Computer policy refresh returned exit code $LASTEXITCODE." }
+                $policy.LocalSourceAfter = Get-PilotSignInPolicySource $LgpoPath $PolicyPath $key $before.Name
+                $policy.After = Get-ExamLabSignInPolicy
+            }
+            if ($policy.LocalSourceAfter -eq 'Shown' -and $policy.After.Status -eq 'Shown') {
+                $policy.Status = if ($policy.LocalSourceBefore -eq 'Hidden' -or $before.Status -ne 'Shown') { 'Applied' }
+                    else { 'Unchanged' }
+            } elseif ($policy.LocalSourceBefore -eq 'NotConfigured' -and $before.Status -in 'Shown','NotConfigured') {
                 $policy.Status = 'Unchanged'
             } else {
-                throw "Unable to confirm the sign-in policy state ($($before.Status)). $($before.Error)"
+                throw 'The effective sign-in setting does not match the confirmed local machine policy.'
             }
             Write-Host "Sign-in policy: $($policy.Status)."
         } catch {
@@ -184,7 +211,36 @@
         Write-Host "Gradle shared dependency cache: $target"
     }
 
-    function Install-PilotMoodleShortcut {
+    function Install-PilotMoodleLauncher([string]$Launcher, [string]$Content, $Ownership) {
+        $browserRoot = [IO.Path]::GetDirectoryName($Launcher)
+        $filename = [IO.Path]::GetFileName($Launcher)
+        $rootExists = Test-Path -LiteralPath $browserRoot
+        $currentHash = $null
+        if ($rootExists) {
+            Assert-ExamLabProtectedPath $browserRoot -Readable
+            $currentHash = Get-ExamLabProtectedFileHash $Launcher $true
+            if ($currentHash -and [IO.File]::ReadAllText($Launcher) -ceq $Content) { return }
+            $tree = $Ownership.Trees.PSObject.Properties[$browserRoot]
+            $record = if ($tree) { $tree.Value.PSObject.Properties[$filename] }
+            if (-not $currentHash -or -not (Test-ExamLabOwnedResource $Ownership $browserRoot) -or
+                -not $record -or $currentHash -cne $record.Value) {
+                throw 'An existing ExamLabBrowser installation requires administrator review.'
+            }
+        }
+
+        $browserStage = Join-Path $stage 'browser'
+        New-SetupDirectory $browserStage -ReadOnlyForUsers
+        $stagedLauncher = Join-Path $browserStage $filename
+        [IO.File]::WriteAllText($stagedLauncher, $Content, [Text.Encoding]::ASCII)
+        if (-not $rootExists) {
+            Add-ExamLabInstallChange ([ordered]@{ Kind='Directory'; Target=$browserRoot })
+            New-SetupDirectory $browserRoot -ReadOnlyForUsers
+        }
+        Set-ExamLabInstallFile $stagedLauncher $Launcher -Readable -ExpectedPriorHash $currentHash
+        Save-ExamLabOwnedTree $Ownership $browserRoot -VerifiedFiles @($Launcher)
+    }
+
+    function Install-PilotMoodleShortcut($Ownership) {
         $activity = '@MOODLE_ACTIVITY_URL@'
         if (-not $activity) { return }
         $software = Read-ExamLabProtectedJson $softwareReport
@@ -192,28 +248,10 @@
         Assert-ExamLabProtectedPath $edge -Readable
         if (-not (Test-Path -LiteralPath $edge -PathType Leaf)) { throw 'Microsoft Edge is missing.' }
         $proxy = 'http://{0}:{1}' -f $pc.Network.ProxyEndpointIP, $pc.Network.ProxyEndpointPort
-        $browserRoot = Join-Path $programFiles 'ExamLabBrowser'
-        $filename = 'Open-ExamLabMoodle.cmd'
-        $launcher = Join-Path $browserRoot $filename
+        $launcher = Join-Path $programFiles 'ExamLabBrowser\Open-ExamLabMoodle.cmd'
         $content = "@echo off`r`nsetlocal DisableDelayedExpansion`r`n" +
             ('start "" "{0}" --user-data-dir="%LOCALAPPDATA%\ExamLab\Edge" --proxy-server="{1}" "{2}"' -f $edge, $proxy, $activity) + "`r`n"
-        if (Test-Path -LiteralPath $browserRoot) {
-            Assert-ExamLabProtectedPath $browserRoot -Readable
-            if ((Get-Item -LiteralPath $browserRoot -Force).Attributes -band [IO.FileAttributes]::ReparsePoint -or
-                -not (Test-Path -LiteralPath $launcher -PathType Leaf) -or
-                (Get-Item -LiteralPath $launcher -Force).Attributes -band [IO.FileAttributes]::ReparsePoint -or
-                [IO.File]::ReadAllText($launcher) -cne $content) {
-                throw 'An existing ExamLabBrowser installation requires administrator review.'
-            }
-        } else {
-            $browserStage = Join-Path $stage 'browser'
-            New-SetupDirectory $browserStage -ReadOnlyForUsers
-            $stagedLauncher = Join-Path $browserStage $filename
-            [IO.File]::WriteAllText($stagedLauncher, $content, [Text.Encoding]::ASCII)
-            Add-ExamLabInstallChange ([ordered]@{ Kind='Directory'; Target=$browserRoot })
-            New-SetupDirectory $browserRoot -ReadOnlyForUsers
-            Set-ExamLabInstallFile $stagedLauncher $launcher -Readable
-        }
+        Install-PilotMoodleLauncher $launcher $content $Ownership
 
         $desktop = [Environment]::GetFolderPath('CommonDesktopDirectory')
         $linkPath = Join-Path $desktop 'ExamLab - Moodle.lnk'
@@ -515,13 +553,13 @@
             throw 'Local normal was not verified. See system-normal.log.'
         }
         Add-InstallPhase 'configure-sign-in-visibility'
-        Set-PilotSignInPolicy $lgpo.FullName
+        $systemPath = [Environment]::GetFolderPath('System')
+        $machinePolicy = Join-Path $systemPath 'GroupPolicy\Machine\Registry.pol'
+        Set-PilotSignInPolicy $lgpo.FullName $machinePolicy (Join-Path $systemPath 'gpupdate.exe')
         Add-InstallPhase 'publish-local-installation'
-        Install-PilotMoodleShortcut
+        Install-PilotMoodleShortcut $ownership
         Save-ExamLabOwnedTree $ownership $examLabCodePath $verifiedCode
-        foreach ($name in 'ExamLabAlert', 'ExamLabBrowser') {
-            Save-ExamLabOwnedTree $ownership (Join-Path $programFiles $name)
-        }
+        Save-ExamLabOwnedTree $ownership (Join-Path $programFiles 'ExamLabAlert')
         Save-ExamLabOwnedFile $ownership (Join-Path ([Environment]::GetFolderPath('CommonDesktopDirectory')) 'ExamLab - Moodle.lnk')
         Save-ExamLabOwnedFile $ownership (Join-Path $examLabStatePath 'controller-registration.json')
         Save-ExamLabAlertRegistration $ownership

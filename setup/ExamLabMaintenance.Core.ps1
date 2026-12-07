@@ -510,8 +510,11 @@ function Get-ExamLabProtectedFileHash([string]$Path, [bool]$Readable) {
     (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash
 }
 
-function Set-ExamLabInstallFile([string]$Staged, [string]$Target, [switch]$Readable) {
+function Set-ExamLabInstallFile([string]$Staged, [string]$Target, [switch]$Readable, [string]$ExpectedPriorHash) {
     $prior = Get-ExamLabProtectedFileHash $Target $Readable
+    if ($PSBoundParameters.ContainsKey('ExpectedPriorHash') -and "$prior" -cne "$ExpectedPriorHash") {
+        throw "The file changed before installation: $Target."
+    }
     $next = Get-ExamLabProtectedFileHash $Staged $Readable
     if (-not $next) { throw "Missing staged installation file $Staged." }
     if ($prior -ceq $next) { return }
