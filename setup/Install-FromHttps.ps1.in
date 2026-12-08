@@ -479,6 +479,10 @@
         $taskChecks = @(Get-ExamLabTaskCheck)
         Save-InstallReport 'task-checks-before.json' $taskChecks
         New-SetupDirectory $stage
+        if ($Action -eq 'Apply') {
+            Add-InstallPhase 'check-guest-audit-policy'
+            Save-InstallReport 'guest-audit-policy-before.json' (Get-PilotGuestAuditState $auditpolPath $auditPolicyPath)
+        }
         $package = Get-CachedBundle
         $setup = Join-Path $package 'setup'
         if ($Action -eq 'Verify') {

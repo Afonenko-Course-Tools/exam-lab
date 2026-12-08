@@ -444,6 +444,15 @@ catch {
     $policyConsole['auditpol'] = Get-InventoryReadFailure $_
     $_ | Format-List * -Force | Out-File -LiteralPath (Join-Path $raw 'auditpol-error.txt') -Encoding UTF8
 }
+$guestAudit = $null
+if ($policyConsole['auditpol'] -eq 'Прочитан') {
+    try {
+        $guestAuditRows = @(Import-Csv -LiteralPath (Join-Path $raw 'auditpol.txt') -Encoding UTF8 `
+            -Header Machine,Target,Subcategory,Guid,Inclusion,Exclusion -ErrorAction Stop |
+            Where-Object { $_.Target -ieq 'System' -and $_.Guid -ieq '{0CCE9235-69AE-11D9-BED3-505054503030}' })
+        if ($guestAuditRows.Count -eq 1) { $guestAudit = $guestAuditRows[0].Inclusion }
+    } catch { $guestAudit = $null }
+}
 
 $examlab = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'ExamLab'
 try {
@@ -472,6 +481,8 @@ $lines += @(
     }
     Section 'Действующие политики в пределах текущих прав' {
         "Аудит Windows: $($policyConsole['auditpol'])."
+        if ($guestAudit) { "Аудит создания учётной записи Guest — $guestAudit." }
+        else { 'Настройку аудита создания учётной записи Guest прочитать не удалось.' }
         "Групповые политики пользователя: $($policyConsole['gpresult-USER']); компьютера: $($policyConsole['gpresult-COMPUTER'])."
         $policyNames = [ordered]@{
             'applocker-local'='AppLocker, локальная политика'; 'applocker-effective'='AppLocker, результирующая политика';
