@@ -281,10 +281,28 @@ function Read-NetView($Config,[string]$Revision){
  if($present.Count -ne $specs.Count){$complete=$false}
  [pscustomobject]@{Intent=$state;Issues=$issues;ApplyIssues=$applyIssues;Complete=$complete;Present=$present;Specs=$specs;Profiles=$gpoProfiles;Identity=$identity}
 }
-function Update-NetPolicy {
- $old=$ErrorActionPreference
- try{$ErrorActionPreference='Continue';& "$env:SystemRoot\System32\gpupdate.exe" /target:computer /force /wait:30 2>&1|Out-Null;$code=$LASTEXITCODE}finally{$ErrorActionPreference=$old}
- if($code -ne 0){throw 'gpupdate отказал; own intent сохранён, Normal отдельно.'}
+function Update-NetPolicy([string]$Phase) {
+ $elapsed = [Diagnostics.Stopwatch]::StartNew()
+ $ErrorActionPreference = 'Stop'
+ $PSNativeCommandUseErrorActionPreference = $false
+ try {
+  $output = @(& "$env:SystemRoot\System32\gpupdate.exe" /target:computer /force /wait:30 2>&1)
+  $code = $LASTEXITCODE
+ } catch {
+  $code = $null
+  $output = @($_)
+ }
+ if ($null -eq $code -or $code -ne 0) {
+  $exitStatus = if ($null -eq $code) { 'нет' } else { [string]$code }
+  $details = (($output -join ' ') -replace '[\p{C}\s]+', ' ').Trim()
+  if ($details.Length -gt 1200) {
+   $details = $details.Substring(0, 600) + ' … ' + $details.Substring($details.Length - 600)
+  }
+  $message = 'gpupdate отказал на этапе «{0}» (код {1}, {2:F1} с). Сохранён признак владения политикой.' -f `
+   $Phase, $exitStatus, $elapsed.Elapsed.TotalSeconds
+  if ($details) { $message += ' ' + $details }
+  throw $message
+ }
 }
 function Assert-NetActive($View,[switch]$RulesOnly){
  if($View.Specs.Count){
@@ -384,12 +402,12 @@ function Invoke-ExamNetworkUnderLock {
    if($spec.LocalUser -ne 'Any'){$filters.LocalUser=$spec.LocalUser}
    New-NetFirewallRule -PolicyStore localhost -Name $spec.Name -DisplayName $spec.Name -Description ('ExamLab Network '+$state.RunId) -Group $script:Group -Enabled True -Profile Any -Action Allow @filters|Out-Null
   }
-  Update-NetPolicy
+  Update-NetPolicy 'публикация разрешающих правил'
   $view=Read-NetView $Config $ConfigRevision
   if($view.Issues.Count -or $view.ApplyIssues.Count -or $view.Present.Count -ne $specs.Count){throw 'Собственные GPO rules не подтверждены до no-merge.'}
   Assert-NetActive $view -RulesOnly
   foreach($profileName in $script:Profiles){Set-NetFirewallProfile -PolicyStore localhost -Name $profileName -ThrottleLimit 1 -Enabled True -DefaultInboundAction Block -DefaultOutboundAction Block -AllowInboundRules True -AllowLocalFirewallRules False -AllowLocalIPsecRules False}
-  Update-NetPolicy
+  Update-NetPolicy 'применение ограничений профилей'
   $view=Read-NetView $Config $ConfigRevision
   if($view.Issues.Count -or -not $view.Complete){throw 'GPO Apply не подтверждён; Normal отдельно.'}
   $status=Get-NetStatusFromView $view $Config $ConfigRevision
@@ -397,9 +415,9 @@ function Invoke-ExamNetworkUnderLock {
   return $status
  }elseif($view.Intent){
   foreach($profileName in $script:Profiles){Set-NetFirewallProfile -PolicyStore localhost -Name $profileName -ThrottleLimit 1 -Enabled NotConfigured -DefaultInboundAction NotConfigured -DefaultOutboundAction NotConfigured -AllowInboundRules NotConfigured -AllowLocalFirewallRules NotConfigured -AllowLocalIPsecRules NotConfigured}
-  Update-NetPolicy
+  Update-NetPolicy 'возврат настроек профилей'
   foreach($name in $view.Present){Remove-NetFirewallRule -PolicyStore localhost -Name $name}
-  Update-NetPolicy
+  Update-NetPolicy 'удаление разрешающих правил ExamLab'
   $after=Read-NetView $Config $ConfigRevision
   if($after.Issues.Count -or $after.Present.Count){throw 'Normal не подтверждён; intent сохранён.'}
   foreach($p in $after.Profiles){foreach($name in $script:Fields.Keys){if([string]$p.$name -cne 'NotConfigured'){throw 'Normal поля не NotConfigured; intent сохранён.'}}}
