@@ -4,6 +4,7 @@ from contextlib import closing
 from datetime import timedelta, timezone
 from http.client import HTTPConnection, RemoteDisconnected
 from http.server import ThreadingHTTPServer
+from importlib.util import find_spec
 from io import BytesIO
 import json
 import os
@@ -17,8 +18,8 @@ from zipfile import ZipFile
 
 from server import (
     DIAGNOSTIC_ENROLLMENT_SCHEMA, DIAGNOSTICS_PATH, ENROLLMENT_PATH, MAX_BODY, MAX_DIAGNOSTICS_BODY,
-    LTI_BINDING_PATH, POLL_PATH, READINESS_TIMEOUT, SCHEMA, TEACHER_PATH, TEACHER_PROXY_HEADER,
-    DiagnosticEnrollment, DiagnosticStore, EnrollmentSlot, PollHandler, WazuhEnrollment, WazuhEnrollmentError,
+    LTI_BINDING_PATH, LTI_CERTIFICATE_PATH, POLL_PATH, READINESS_TIMEOUT, SCHEMA, TEACHER_PATH, TEACHER_PROXY_HEADER,
+    DiagnosticEnrollment, DiagnosticStore, EnrollmentSlot, GuestCertificateIssuer, PollHandler, WazuhEnrollment, WazuhEnrollmentError,
     assign, bind_lti_certificate, confirm_guest, connect, enrollment_receipt,
     iso_utc, parse_utc, read_teacher_proxy_token, readiness_table, register, revoke_lti_certificate,
     status, teacher_dispatch, utc_now,
@@ -133,6 +134,79 @@ class ControllerTest(unittest.TestCase):
 
     def post_lti(self, payload, token="d" * 64):
         return self.send(json.dumps(payload), token, path=LTI_BINDING_PATH)[0]
+
+    @unittest.skipUnless(find_spec("cryptography") is not None, "Optional Guest CA requires cryptography")
+    def test_guest_certificate_is_scoped_idempotent_and_client_only(self):
+        from cryptography import x509
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import rsa
+
+        clock = self.clock("2026-11-24T17:00:15.000Z")
+        report, first, second, second_token = self.lti_seats(clock)
+        ca_path = self.path.parent / "issuer"
+        ca_path.mkdir(mode=0o700)
+        ca_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        ca_name = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, "Test Guest CA")])
+        ca = (
+            x509.CertificateBuilder().subject_name(ca_name).issuer_name(ca_name).public_key(ca_key.public_key())
+            .serial_number(1).not_valid_before(clock.return_value - timedelta(days=1))
+            .not_valid_after(clock.return_value + timedelta(days=1))
+            .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
+            .add_extension(x509.KeyUsage(False, False, False, False, False, True, True, False, False), critical=True)
+            .sign(ca_key, hashes.SHA256())
+        )
+        for name, data in {
+            "client-ca.crt": ca.public_bytes(serialization.Encoding.PEM),
+            "client-ca.key": ca_key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                                  serialization.NoEncryption()),
+        }.items():
+            path = ca_path / name
+            path.write_bytes(data)
+            path.chmod(0o600)
+
+        def make_csr(key):
+            return (x509.CertificateSigningRequestBuilder()
+                    .subject_name(x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, "ExamLab Guest")]))
+                    .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
+                    .sign(key, hashes.SHA256()).public_bytes(serialization.Encoding.PEM).decode("ascii"))
+
+        guest_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        request = {"deviceId": "pc-01", "examId": "exam-a", **first, "csr": make_csr(guest_key)}
+
+        def send(request_body, token=self.token):
+            return self.send(json.dumps(request_body), token, path=LTI_CERTIFICATE_PATH)
+
+        self.assertEqual(404, send(request)[0])
+        self.server.lti_issuer = GuestCertificateIssuer(ca_path)
+        self.server.automatic_lti_exams = {"exam-a"}
+        self.server.lti_binding_token = "d" * 64
+        self.assertEqual(401, send(request, token=second_token)[0])
+        self.assertEqual(403, send({**request, "examId": "unconfigured-exam"})[0])
+        self.assertEqual(409, send({**request, "guestSessionId": "another-guest"})[0])
+        self.assertEqual(400, send({**request, "csr": "invalid"})[0])
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            issued, retry = list(pool.map(send, [request, request]))
+        self.assertEqual(200, issued[0])
+        self.assertEqual(issued, retry)
+        leaf = x509.load_der_x509_certificate(base64.b64decode(issued[1]["leaf"]))
+        self.assertEqual(ca, x509.load_der_x509_certificate(base64.b64decode(issued[1]["issuer"])))
+        leaf.verify_directly_issued_by(ca)
+        self.assertEqual(guest_key.public_key(), leaf.public_key())
+        self.assertFalse(leaf.extensions.get_extension_for_class(x509.BasicConstraints).value.ca)
+        self.assertEqual([x509.ExtendedKeyUsageOID.CLIENT_AUTH],
+                         list(leaf.extensions.get_extension_for_class(x509.ExtendedKeyUsage).value))
+        replacement = make_csr(rsa.generate_private_key(public_exponent=65537, key_size=2048))
+        self.assertEqual(409, send({**request, "csr": replacement})[0])
+        manual_id = self.lti_certificate(second, "02", device_id="pc-02")
+        self.assertEqual(409, self.post_lti(self.lti_payload(manual_id, "b", "Ручной сертификат")))
+        serial = leaf.serial_number.to_bytes((leaf.serial_number.bit_length() + 7) // 8, "big").hex().upper()
+        cert_id = f"{self.server.lti_issuer.issuer_id}:{serial}"
+        self.assertEqual(204, self.post_lti(self.lti_payload(cert_id, "a", "Студент Moodle")))
+        self.assertEqual("Студент Moodle", self.teacher("details", deviceId="pc-01")["sessionStudent"])
+        clock.return_value += timedelta(seconds=1)
+        self.observe_guest(clock, report, first, "absent")
+        self.assertEqual(409, send(request)[0])
+        self.assertEqual(409, self.post_lti(self.lti_payload(cert_id, "a", "Студент Moodle")))
 
     def test_lti_binding_opt_in_exact_exit_submission_and_normal_without_roster(self):
         clock = self.clock("2026-11-24T17:00:15.000Z")

@@ -41,6 +41,8 @@ FILE_TRACE_EXAM_PREFIX = "file-trace-"
 TEACHER_PATH = "/exam/teacher/readiness"
 TEACHER_PROXY_HEADER = "X-Exam-Teacher-Proxy"
 LTI_BINDING_PATH = "/exam/internal/lti-binding"
+LTI_CERTIFICATE_PATH = "/exam/v1/lti-certificate"
+LTI_CERTIFICATE_LIFETIME = timedelta(minutes=15)
 LTI_CERT_ID = re.compile(r"[a-f0-9]{64}:(?:[0-9A-F]{2}){1,20}")
 LTI_UID = re.compile(r"gw-[a-f0-9]{64}@example\.invalid")
 LTI_BEARER = re.compile(r"Bearer ([a-f0-9]{64})", re.ASCII)
@@ -106,6 +108,12 @@ CREATE TABLE IF NOT EXISTS lti_guest_bindings (
     UNIQUE (exam_id, device_id, revision, boot_utc, guest_session_id)
 );
 CREATE INDEX IF NOT EXISTS lti_guest_bindings_uid ON lti_guest_bindings (exam_id, uid);
+CREATE TABLE IF NOT EXISTS lti_issued_certificates (
+    cert_id TEXT PRIMARY KEY NOT NULL REFERENCES lti_guest_bindings(cert_id),
+    csr_digest BLOB NOT NULL,
+    leaf_der BLOB NOT NULL,
+    issuer_der BLOB NOT NULL
+);
 """
 READINESS_SCHEMA = """
 CREATE TABLE IF NOT EXISTS device_readiness (
@@ -144,6 +152,95 @@ CREATE TABLE IF NOT EXISTS diagnostic_claims (
 
 class RequestError(ValueError):
     pass
+
+
+class CertificateUnavailable(ValueError):
+    pass
+
+
+def read_issuer_file(directory_fd, filename):
+    flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
+    with os.fdopen(os.open(filename, flags, dir_fd=directory_fd), "rb") as source:
+        info = os.fstat(source.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+            raise ValueError("Файлы удостоверяющего центра должны принадлежать контроллеру и иметь права 0600 или строже")
+        data = source.read(16385)
+    if not data or len(data) > 16384:
+        raise ValueError("Недопустимый размер файла удостоверяющего центра")
+    return data
+
+
+class GuestCertificateIssuer:
+    """Dedicated client-only CA, enabled explicitly for automatic LTI."""
+
+    def __init__(self, path):
+        try:
+            from cryptography import x509
+            from cryptography.exceptions import InvalidSignature, UnsupportedAlgorithm
+            from cryptography.hazmat.primitives import hashes, serialization
+            from cryptography.hazmat.primitives.asymmetric import rsa
+        except ImportError:
+            raise ValueError("Для выдачи сертификатов требуется библиотека cryptography") from None
+
+        directory = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            info = os.fstat(directory)
+            if info.st_uid != os.geteuid() or info.st_mode & 0o077:
+                raise ValueError("Каталог удостоверяющего центра должен быть закрытым и принадлежать контроллеру")
+            key = serialization.load_pem_private_key(read_issuer_file(directory, "client-ca.key"), password=None)
+            ca = x509.load_pem_x509_certificate(read_issuer_file(directory, "client-ca.crt"))
+        except (TypeError, UnsupportedAlgorithm, ValueError):
+            raise ValueError("Не удалось загрузить удостоверяющий центр Guest") from None
+        finally:
+            os.close(directory)
+
+        try:
+            constraints = ca.extensions.get_extension_for_class(x509.BasicConstraints).value
+            usage = ca.extensions.get_extension_for_class(x509.KeyUsage).value
+            ca.verify_directly_issued_by(ca)
+            if (not constraints.ca or constraints.path_length != 0 or not usage.key_cert_sign
+                    or not isinstance(key, rsa.RSAPrivateKey) or key.key_size < 2048
+                    or key.public_key() != ca.public_key()):
+                raise ValueError("Неверные параметры выделенного CA")
+        except (x509.ExtensionNotFound, InvalidSignature, UnsupportedAlgorithm, ValueError, TypeError):
+            raise ValueError("Не подтверждён выделенный удостоверяющий центр Guest") from None
+        self.x509, self.hashes, self.serialization, self.rsa = x509, hashes, serialization, rsa
+        self.request_errors = (TypeError, UnsupportedAlgorithm, ValueError)
+        self.ca, self.key = ca, key
+        self.issuer_der = ca.public_bytes(serialization.Encoding.DER)
+        self.issuer_id = hashlib.sha256(self.issuer_der).hexdigest()
+
+    def issue(self, csr, now):
+        x509 = self.x509
+        try:
+            request = x509.load_pem_x509_csr(csr)
+            public_key = request.public_key()
+            subject = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, "ExamLab Guest")])
+            if (request.subject != subject or not isinstance(public_key, self.rsa.RSAPublicKey)
+                    or public_key.key_size != 2048 or public_key.public_numbers().e != 65537
+                    or not isinstance(request.signature_hash_algorithm, self.hashes.SHA256)
+                    or not request.is_signature_valid):
+                raise ValueError("invalid-csr")
+        except self.request_errors:
+            raise RequestError("invalid-csr") from None
+
+        expires = (now + LTI_CERTIFICATE_LIFETIME).replace(microsecond=0)
+        if self.ca.not_valid_before_utc > now or self.ca.not_valid_after_utc <= expires:
+            raise CertificateUnavailable("Недопустимый срок действия удостоверяющего центра Guest")
+        starts = max(now.replace(microsecond=0) - timedelta(minutes=1), self.ca.not_valid_before_utc)
+        serial = x509.random_serial_number()
+        leaf = (
+            x509.CertificateBuilder().subject_name(subject).issuer_name(self.ca.subject).public_key(public_key)
+            .serial_number(serial).not_valid_before(starts).not_valid_after(expires)
+            .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+            .add_extension(x509.KeyUsage(True, False, False, False, False, False, False, False, False), critical=True)
+            .add_extension(x509.ExtendedKeyUsage([x509.ExtendedKeyUsageOID.CLIENT_AUTH]), critical=True)
+            .add_extension(x509.SubjectKeyIdentifier.from_public_key(public_key), critical=False)
+            .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(self.ca.public_key()), critical=False)
+            .sign(self.key, self.hashes.SHA256())
+        )
+        serial_hex = serial.to_bytes((serial.bit_length() + 7) // 8, "big").hex().upper()
+        return f"{self.issuer_id}:{serial_hex}", leaf.public_bytes(self.serialization.Encoding.DER), expires
 
 
 def valid_code(pattern, value):
@@ -1008,12 +1105,16 @@ def bind_lti_certificate(db, cert_id, exam_id, device_id, target, now=None, minu
         ):
             return
         raise ValueError("Сертификат уже использован для привязки Guest")
+    save_lti_certificate(db, cert_id, exam_id, device_id, target, observation, now + timedelta(minutes=minutes))
+
+
+def save_lti_certificate(db, cert_id, exam_id, device_id, target, observation, expires):
     try:
         db.execute(
             """INSERT INTO lti_guest_bindings (cert_id, exam_id, device_id, revision, boot_utc, guest_session_id, expires_utc)
                VALUES (?, ?, ?, ?, ?, ?, ?)""",
             (cert_id, exam_id, device_id, *(target[key] for key in SESSION_FIELDS),
-             iso_utc(now + timedelta(minutes=minutes))),
+             iso_utc(expires)),
         )
     except sqlite3.IntegrityError:
         raise ValueError("У этого сеанса Guest уже есть привязка сертификата") from None
@@ -1022,6 +1123,52 @@ def bind_lti_certificate(db, cert_id, exam_id, device_id, target, now=None, minu
         db.execute("UPDATE device_readiness SET guest_confirmed = 0 WHERE device_id = ?", (device_id,))
     db.execute("UPDATE device_campaign SET guest_observation = ? WHERE device_id = ?",
                (json.dumps(observation), device_id))
+
+
+def parse_guest_certificate_request(body):
+    try:
+        value = json.loads(body.decode("utf-8"), object_pairs_hook=unique_keys)
+    except (ValueError, RecursionError):
+        raise RequestError("invalid-json") from None
+    if (not isinstance(value, dict) or value.keys() != {"deviceId", "examId", "csr", *SESSION_FIELDS}
+            or not valid_code(IDENTIFIER, value["deviceId"]) or not valid_code(IDENTIFIER, value["examId"])
+            or not isinstance(value["csr"], str) or not value["csr"].isascii()):
+        raise RequestError("invalid-guest-certificate-request")
+    target = {key: value[key] for key in SESSION_FIELDS}
+    if not valid_session_target(target):
+        raise RequestError("invalid-guest-certificate-request")
+    return value["deviceId"], value["examId"], target, value["csr"].encode("ascii")
+
+
+def issue_guest_certificate(db, issuer, exams, token, body):
+    device_id, exam_id, target, csr = parse_guest_certificate_request(body)
+    db.execute("BEGIN IMMEDIATE")
+    authenticated_device(db, device_id, token)
+    if exam_id not in exams:
+        raise PermissionError("certificate-issuance-not-enabled")
+    now = utc_now()
+    observation = selected_lti_guest(db, device_id, exam_id, target, now)
+    digest = hashlib.sha256(csr).digest()
+    existing = db.execute("""SELECT binding.cert_id, binding.closed, binding.state, binding.expires_utc,
+                                    issued.csr_digest, issued.leaf_der, issued.issuer_der
+                              FROM lti_guest_bindings binding
+                              LEFT JOIN lti_issued_certificates issued ON issued.cert_id = binding.cert_id
+                              WHERE binding.exam_id = ? AND binding.device_id = ? AND binding.revision = ?
+                                AND binding.boot_utc = ? AND binding.guest_session_id = ?""",
+                          (exam_id, device_id, *(target[key] for key in SESSION_FIELDS))).fetchone()
+    if existing is not None:
+        if (existing["closed"] or existing["state"] not in ("pending", "verified")
+                or existing["expires_utc"] <= iso_utc(now) or existing["csr_digest"] != digest
+                or existing["issuer_der"] != issuer.issuer_der or observation.get("ltiCertId") != existing["cert_id"]):
+            raise ValueError("Сертификат не соответствует текущему сеансу Guest")
+        leaf, issuer_der = existing["leaf_der"], existing["issuer_der"]
+    else:
+        cert_id, leaf, expires = issuer.issue(csr, now)
+        observation = selected_lti_guest(db, device_id, exam_id, target, utc_now())
+        save_lti_certificate(db, cert_id, exam_id, device_id, target, observation, expires)
+        issuer_der = issuer.issuer_der
+        db.execute("INSERT INTO lti_issued_certificates VALUES (?, ?, ?, ?)", (cert_id, digest, leaf, issuer_der))
+    return {"leaf": base64.b64encode(leaf).decode("ascii"), "issuer": base64.b64encode(issuer_der).decode("ascii")}
 
 
 def revoke_lti_certificate(db, cert_id):
@@ -1041,7 +1188,7 @@ def valid_lti_payload(payload):
     )
 
 
-def record_lti_binding(db, payload, now=None):
+def record_lti_binding(db, payload, now=None, *, automatic_issuance_exams=()):
     if not valid_lti_payload(payload):
         raise RequestError("invalid-lti-binding")
     cert_id, exam_id, uid = payload["certId"], payload["examId"], payload["uid"]
@@ -1052,6 +1199,10 @@ def record_lti_binding(db, payload, now=None):
         binding is None or binding["exam_id"] != exam_id or binding["closed"]
         or binding["state"] not in ("pending", "verified") or binding["expires_utc"] <= iso_utc(now)
     ):
+        return HTTPStatus.CONFLICT
+    if exam_id in automatic_issuance_exams and not db.execute(
+        "SELECT 1 FROM lti_issued_certificates WHERE cert_id = ?", (cert_id,),
+    ).fetchone():
         return HTTPStatus.CONFLICT
     device_id = binding["device_id"]
     try:
@@ -1864,6 +2015,9 @@ class PollHandler(BaseHTTPRequestHandler):
         if self.path == LTI_BINDING_PATH:
             self.receive_lti_binding()
             return
+        if self.path == LTI_CERTIFICATE_PATH:
+            self.receive_guest_certificate()
+            return
         if self.path == ENROLLMENT_PATH:
             self.receive_enrollment()
             return
@@ -1908,6 +2062,47 @@ class PollHandler(BaseHTTPRequestHandler):
         else:
             self.reply(HTTPStatus.OK, response)
 
+    def receive_guest_certificate(self):
+        issuer = getattr(self.server, "lti_issuer", None)
+        if issuer is None:
+            self.reply(HTTPStatus.NOT_FOUND, {"error": "not-found"})
+            return
+        auth = self.headers.get_all("Authorization", [])
+        bearer = BEARER.fullmatch(auth[0]) if len(auth) == 1 else None
+        if bearer is None:
+            self.reply(HTTPStatus.UNAUTHORIZED, {"error": "invalid-credentials"})
+            return
+        lengths = self.headers.get_all("Content-Length", [])
+        if len(lengths) != 1 or not re.fullmatch(r"[0-9]{1,12}", lengths[0]) or "Transfer-Encoding" in self.headers:
+            self.reply(HTTPStatus.BAD_REQUEST, {"error": "invalid-content-length"})
+            return
+        length = int(lengths[0])
+        if length > MAX_BODY:
+            self.reply(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": "body-too-large"})
+            return
+        if len(self.headers.get_all("Content-Type", [])) != 1 or self.headers.get_content_type() != "application/json":
+            self.reply(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, {"error": "invalid-content-type"})
+            return
+        try:
+            body = self.rfile.read(length)
+            if len(body) != length:
+                raise RequestError("incomplete-body")
+            with closing(connect(self.server.db_path)) as db, db:
+                response = issue_guest_certificate(db, issuer, self.server.automatic_lti_exams, bearer[1], body)
+        except RequestError as error:
+            self.reply(HTTPStatus.BAD_REQUEST, {"error": str(error)})
+        except PermissionError as error:
+            status = HTTPStatus.UNAUTHORIZED if str(error) == "invalid-credentials" else HTTPStatus.FORBIDDEN
+            self.reply(status, {"error": str(error)})
+        except (CertificateUnavailable, sqlite3.Error):
+            self.reply(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "certificate-issuance-unavailable"})
+        except ValueError:
+            self.reply(HTTPStatus.CONFLICT, {"error": "guest-certificate-conflict"})
+        except TimeoutError:
+            self.reply(HTTPStatus.REQUEST_TIMEOUT, {"error": "guest-certificate-timeout"})
+        else:
+            self.reply(HTTPStatus.OK, response)
+
     def receive_lti_binding(self):
         token = getattr(self.server, "lti_binding_token", None)
         if token is None:
@@ -1938,7 +2133,11 @@ class PollHandler(BaseHTTPRequestHandler):
             except (ValueError, RecursionError):
                 raise RequestError("invalid-json") from None
             with closing(connect(self.server.db_path)) as db, db:
-                result = record_lti_binding(db, payload)
+                result = record_lti_binding(
+                    db, payload, automatic_issuance_exams=(
+                        self.server.automatic_lti_exams if getattr(self.server, "lti_issuer", None) else ()
+                    ),
+                )
         except RequestError as error:
             self.reply(HTTPStatus.BAD_REQUEST, {"error": str(error)})
         except TimeoutError:
@@ -2116,6 +2315,8 @@ def main():
     serve_cmd.add_argument("--port", default=21651, type=int, metavar="PORT")
     serve_cmd.add_argument("--teacher-proxy-token-file", type=Path, metavar="PATH")
     serve_cmd.add_argument("--lti-binding-token-file", type=Path, metavar="PATH")
+    serve_cmd.add_argument("--lti-issuer-directory", type=Path, metavar="PATH",
+                           help="Защищённый каталог выделенного удостоверяющего центра Guest")
     serve_cmd.add_argument("--automatic-lti-exam", action="append", default=[], metavar="EXAM_ID",
                            help="Требовать подтверждённое имя LTI для указанного экзамена")
     serve_cmd.add_argument("--diagnostic-enrollment-config", type=Path, metavar="PATH")
@@ -2170,6 +2371,8 @@ def main():
                for exam_id in args.automatic_lti_exam)
     ):
         parser.error("Для автоматического LTI задайте допустимый экзамен, сокет TUI и файл токена LTI")
+    if command == "serve" and args.lti_issuer_directory and not args.automatic_lti_exam:
+        parser.error("Выдачу сертификатов включают только для явно настроенного автоматического экзамена")
     if hasattr(args, "device_id") and not valid_code(IDENTIFIER, args.device_id):
         parser.error("Недопустимый идентификатор устройства")
     if command == "revoke-diagnostic-enrollment" and not valid_code(DIAGNOSTIC_DEVICE_ID, args.device_id):
@@ -2238,6 +2441,7 @@ def main():
                 lti_binding_token = read_private_hex_token(args.lti_binding_token_file, "LTI")
                 if lti_binding_token == teacher_proxy_token:
                     raise ValueError("Для LTI требуется отдельный секрет")
+            lti_issuer = GuestCertificateIssuer(args.lti_issuer_directory) if args.lti_issuer_directory else None
             teacher = nullcontext()
             if args.teacher_socket:
                 try:
@@ -2256,6 +2460,8 @@ def main():
             with ControllerHTTPServer(("127.0.0.1", args.port), PollHandler) as server, teacher:
                 server.db_path = path
                 server.lti_binding_token = lti_binding_token
+                server.lti_issuer = lti_issuer
+                server.automatic_lti_exams = frozenset(args.automatic_lti_exam)
                 server.diagnostic_enrollment = pilot
                 server.diagnostics_store = DiagnosticStore(path.parent / "diagnostics")
                 server.file_trace_store = FileTraceStore(path.parent / "file-traces")
