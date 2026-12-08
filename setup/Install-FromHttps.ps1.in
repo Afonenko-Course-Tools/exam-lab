@@ -18,6 +18,7 @@
     @MAINTENANCE_CORE@
     @ENROLLMENT_CORE@
     @SIGN_IN_POLICY@
+    $guestAuditSubcategory = '{0CCE9235-69AE-11D9-BED3-505054503030}'
 
     function Add-InstallPhase([string]$Phase) {
         try {
@@ -59,6 +60,67 @@
                 StartType=[string]$current.StartType; Status=[string]$current.Status
             })
         }
+    }
+
+    function Read-PilotGuestAuditSetting([string]$Path) {
+        # Audit.csv has a numeric Setting Value even when its display text is localized.
+        $rows = @(Import-Csv -LiteralPath $Path -Header Machine,Target,Name,Guid,Inclusion,Exclusion,Setting |
+            Where-Object { $_.Guid -ieq $guestAuditSubcategory -and $_.Target -ieq 'System' })
+        if ($rows.Count -eq 0) { return }
+        if ($rows.Count -ne 1 -or $rows[0].Setting -cnotmatch '\A[0-4]\z') {
+            throw 'Invalid numeric User Account Management audit setting.'
+        }
+        [int]$rows[0].Setting
+    }
+
+    function Get-PilotGuestAuditState([string]$AuditpolPath, [string]$PolicyPath) {
+        $localSetting = if (Test-Path -LiteralPath $PolicyPath -ErrorAction Stop) {
+            Assert-ExamLabProtectedPath $PolicyPath -Readable
+            Read-PilotGuestAuditSetting $PolicyPath
+        }
+        if ($localSetting -in 2, 4) {
+            throw 'Local Group Policy explicitly omits success auditing for User Account Management.'
+        }
+        $backup = Join-Path $stage ('guest-audit-' + [Guid]::NewGuid().ToString('N') + '.csv')
+        $PSNativeCommandUseErrorActionPreference = $false
+        try {
+            & $AuditpolPath /backup "/file:$backup" 2>&1 | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "Audit policy query returned exit code $LASTEXITCODE." }
+            $setting = Read-PilotGuestAuditSetting $backup
+            if ($null -eq $setting) { throw 'User Account Management was not found in the system audit policy.' }
+            [pscustomobject]@{
+                Setting=$setting; LocalPolicySetting=$localSetting
+                Success=[bool]($setting -band 1); Failure=[bool]($setting -band 2)
+            }
+        } finally { [IO.File]::Delete($backup) }
+    }
+
+    function Enable-PilotGuestAudit([string]$AuditpolPath, [string]$PolicyPath) {
+        $report = [ordered]@{
+            Subcategory=$guestAuditSubcategory; Status='Error'; Before=$null; After=$null; EventProbed=$false
+        }
+        $PSNativeCommandUseErrorActionPreference = $false
+        try {
+            $report.Before = Get-PilotGuestAuditState $AuditpolPath $PolicyPath
+            $report.After = $report.Before
+            if ($report.Before.Success) {
+                $report.Status = 'Unchanged'
+                return
+            }
+            Add-ExamLabInstallResidual 'User Account Management audit' 'Verify success auditing after interruption.'
+            $report.After = $null
+            & $AuditpolPath /set "/subcategory:$guestAuditSubcategory" /success:enable 2>&1 |
+                Tee-Object -FilePath (Join-Path $diagnosticReport 'guest-audit-auditpol.log') | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "Audit policy change returned exit code $LASTEXITCODE." }
+            $report.After = Get-PilotGuestAuditState $AuditpolPath $PolicyPath
+            if (-not $report.After.Success -or $report.After.Failure -ne $report.Before.Failure) {
+                throw 'User Account Management audit policy did not retain the expected success and failure settings.'
+            }
+            $report.Status = 'Enabled'
+        } catch {
+            $report.Error = $_.Exception.Message
+            throw
+        } finally { Save-InstallReport 'guest-audit-policy.json' $report }
     }
 
     function Get-PilotSignInPolicySource([string]$LgpoPath, [string]$PolicyPath, [string]$Key, [string]$Name) {
@@ -368,10 +430,15 @@
         if (Test-Path -LiteralPath $examLabInstallChangesPath) { $errors.Add('The installation has an unfinished change journal.') }
         $wazuh = Get-Service -Name 'WazuhSvc' -ErrorAction SilentlyContinue
         if (-not $wazuh) { $errors.Add('The Wazuh service is absent.') }
+        $guestAudit = $null
+        try {
+            $guestAudit = Get-PilotGuestAuditState $auditpolPath $auditPolicyPath
+            if (-not $guestAudit.Success) { $errors.Add('User Account Management success auditing is inactive.') }
+        } catch { $errors.Add($_.Exception.Message) }
         Save-InstallReport 'verification.json' ([ordered]@{
             Release='@REVISION@'; Completion=$final; Tasks=$TaskChecks; Errors=$errors.ToArray()
             WazuhService=$(if ($wazuh) { [string]$wazuh.Status }); NetworkProbed=$false; GuestProbed=$false
-            SignInPolicy=(Get-ExamLabSignInPolicy)
+            SignInPolicy=(Get-ExamLabSignInPolicy); GuestAuditPolicy=$guestAudit
         })
         if ($errors.Count) { throw ($errors -join ' ') }
         Write-Host 'The installed software, task definitions and completion receipt passed local verification.'
@@ -385,6 +452,9 @@
         throw 'The test installation requires a standalone Windows client, build 19041 or newer.'
     }
     $programFiles = $examLabProgramFiles
+    $systemPath = [Environment]::GetFolderPath('System')
+    $auditpolPath = Join-Path $systemPath 'auditpol.exe'
+    $auditPolicyPath = Join-Path $systemPath 'GroupPolicy\Machine\Microsoft\Windows NT\Audit\Audit.csv'
     $published = Join-Path $examLabReportsPath 'Downloads'
     Assert-ExamLabProtectedPath $examLabReportsPath
     Assert-ExamLabProtectedPath $published
@@ -553,9 +623,10 @@
             throw 'Local normal was not verified. See system-normal.log.'
         }
         Add-InstallPhase 'configure-sign-in-visibility'
-        $systemPath = [Environment]::GetFolderPath('System')
         $machinePolicy = Join-Path $systemPath 'GroupPolicy\Machine\Registry.pol'
         Set-PilotSignInPolicy $lgpo.FullName $machinePolicy (Join-Path $systemPath 'gpupdate.exe')
+        Add-InstallPhase 'configure-guest-audit'
+        Enable-PilotGuestAudit $auditpolPath $auditPolicyPath
         Add-InstallPhase 'publish-local-installation'
         Install-PilotMoodleShortcut $ownership
         Save-ExamLabOwnedTree $ownership $examLabCodePath $verifiedCode

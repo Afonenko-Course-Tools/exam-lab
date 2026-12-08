@@ -95,6 +95,96 @@ if ($errors.Count) { throw ($errors | Out-String) }
 }
 'PASS: восстановление отключённой службы Shared PC и сохранение результата.'
 
+& {
+    foreach ($name in 'Read-PilotGuestAuditSetting', 'Get-PilotGuestAuditState', 'Enable-PilotGuestAudit', 'Test-LocalInstallation') {
+        $definition = $installerAst.Find({
+            param($node)
+            $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name
+        }, $true)
+        . ([ScriptBlock]::Create($definition.Extent.Text))
+    }
+    $guestAuditSubcategory = '{0CCE9235-69AE-11D9-BED3-505054503030}'
+    $header = 'Имя,Цель,Подкатегория,GUID,Включение,Исключение,Значение'
+    $auditpolPath = 'Invoke-AuditpolFixture'
+    $stage = Join-Path ([IO.Path]::GetTempPath()) ('exam-lab-audit-' + [guid]::NewGuid().ToString('N'))
+    $diagnosticReport = $stage
+    $auditPolicyPath = Join-Path $stage 'Audit.csv'
+    $examLabFinalReport = Join-Path $stage 'receipt.json'
+    $examLabInstallChangesPath = Join-Path $stage 'pending.json'
+    $audit = @{ Setting=2; Writes=0; Residuals=0; ForceSetting=$null; Report=$null; FailureCode=0; Protected=$true }
+    function Invoke-AuditpolFixture {
+        $script:LASTEXITCODE = 0
+        if ($args.Count -eq 2 -and $args[0] -ceq '/backup' -and $args[1].StartsWith('/file:')) {
+            [IO.File]::WriteAllLines($args[1].Substring(6), [string[]]@(
+                $header,
+                ('HOST,System,"Управление, пользователи",' + $guestAuditSubcategory + ',Текст,,' + $audit.Setting),
+                ('HOST,OtherUser,Имя,' + $guestAuditSubcategory + ',Текст,,3')
+            ))
+        } elseif (($args -join ' ') -ceq "/set /subcategory:$guestAuditSubcategory /success:enable") {
+            $audit.Writes++
+            if ($audit.FailureCode) { $script:LASTEXITCODE = $audit.FailureCode; return }
+            $audit.Setting = if ($null -ne $audit.ForceSetting) { $audit.ForceSetting } else { ($audit.Setting -band 2) -bor 1 }
+        } else { throw "Неожиданный вызов auditpol: $args" }
+    }
+    function Add-ExamLabInstallResidual { $audit.Residuals++ }
+    function Save-InstallReport($Name,$Value) { $audit.Report = $Value }
+    function Invoke-Setup {}
+    function Get-Service { [pscustomobject]@{ Status='Running' } }
+    function Get-ExamLabSignInPolicy { [pscustomobject]@{ Status='Shown' } }
+    function Read-ExamLabProtectedJson { [pscustomobject]@{ version='@REVISION@' } }
+    function Assert-ExamLabProtectedPath([string]$Path, [switch]$Readable) {
+        if ($Path -cne $auditPolicyPath -or -not $Readable -or -not $audit.Protected) { throw 'Путь политики не защищён.' }
+    }
+    try {
+        [void][IO.Directory]::CreateDirectory($stage)
+        [IO.File]::WriteAllText($examLabFinalReport, '{}')
+        Enable-PilotGuestAudit $auditpolPath $auditPolicyPath
+        Assert-Expected ($audit.Report.Status -ceq 'Enabled' -and $audit.Report.Before.Setting -eq 2 -and
+            $audit.Report.After.Setting -eq 3 -and $audit.Writes -eq 1 -and $audit.Residuals -eq 1) $true 'сохранения аудита отказов'
+        Enable-PilotGuestAudit $auditpolPath $auditPolicyPath
+        Assert-Expected ($audit.Report.Status -ceq 'Unchanged' -and $audit.Writes -eq 1 -and
+            $audit.Residuals -eq 1) $true 'повтора без изменения аудита'
+        Test-LocalInstallation @()
+        Assert-Expected ($audit.Report.GuestAuditPolicy.Setting -eq 3 -and $audit.Writes -eq 1) $true 'неизменяющей проверки аудита'
+
+        foreach ($setting in 0, 4) {
+            $audit.Setting = $setting
+            $failed = $false
+            try { Test-LocalInstallation @() } catch { $failed = $_.Exception.Message -like '*success auditing is inactive*' }
+            Assert-Expected ($failed -and $audit.Report.GuestAuditPolicy.Setting -eq $setting) $true 'отказа Verify без успехов'
+            Enable-PilotGuestAudit $auditpolPath $auditPolicyPath
+            Assert-Expected ($audit.Report.Before.Setting -eq $setting -and $audit.Report.After.Setting -eq 1) $true 'включения успехов без включения отказов'
+        }
+
+        foreach ($setting in 2, 4, 'unknown') {
+            $row = 'HOST,System,Аудит,' + $guestAuditSubcategory + ',Настройка,,' + $setting
+            [IO.File]::WriteAllLines($auditPolicyPath, [string[]]@($header, $row))
+            $failed = $false
+            try { Enable-PilotGuestAudit $auditpolPath $auditPolicyPath } catch { $failed = $true }
+            Assert-Expected ($failed -and $audit.Writes -eq 3 -and
+                [IO.File]::ReadAllLines($auditPolicyPath)[1] -ceq $row) $true 'сохранения конфликтующей локальной политики'
+        }
+        $audit.Protected = $false
+        $failed = $false
+        try { Enable-PilotGuestAudit $auditpolPath $auditPolicyPath } catch { $failed = $_.Exception.Message -ceq 'Путь политики не защищён.' }
+        Assert-Expected ($failed -and $audit.Writes -eq 3) $true 'отказа от чтения незащищённой политики'
+        [IO.File]::Delete($auditPolicyPath)
+
+        $audit.Setting = 2
+        $audit.FailureCode = 5
+        $failed = $false
+        try { Enable-PilotGuestAudit $auditpolPath $auditPolicyPath } catch { $failed = $_.Exception.Message -like '*exit code 5*' }
+        Assert-Expected ($failed -and $audit.Report.Status -ceq 'Error') $true 'отказа native auditpol'
+        $audit.FailureCode = 0
+        $audit.ForceSetting = 1
+        $failed = $false
+        try { Enable-PilotGuestAudit $auditpolPath $auditPolicyPath } catch { $failed = $_.Exception.Message -like '*expected success and failure*' }
+        Assert-Expected ($failed -and $audit.Report.After.Setting -eq 1) $true 'отказа при изменении флага аудита отказов'
+        Assert-Expected (@(Get-ChildItem -LiteralPath $stage -Filter 'guest-audit-*.csv').Count -eq 0) $true 'удаления временного CSV'
+    } finally { Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue }
+}
+'PASS: точная подкатегория аудита Guest, сохранение отказов, локализованный CSV и read-only Verify.'
+
 # Имитируется обрыв после принятого запроса. Проверяется настоящий формат файлов,
 # ACL и сеть Windows в этом тесте не используются.
 . $enrollment
