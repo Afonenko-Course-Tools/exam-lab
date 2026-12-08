@@ -105,23 +105,32 @@ def call(args, action, *, exam_id=None, **fields):
     return reply["result"]
 
 
-def exam_places(places, exam_id):
-    return {row["deviceId"] for row in places if row["student"] is not None or row["examId"] == exam_id}
+def exam_places(places, exam_id, *, manual=False):
+    return {
+        row["deviceId"] for row in places
+        if row["examId"] == exam_id or (manual and row["student"] is not None)
+    }
 
 
 def place_student(row, *, manual=False):
     if row.get("sessionIdentityStatus") in IDENTITY_REFUSAL:
         return None
-    student = row.get("sessionStudent")
-    if student is None and manual:
-        return row["student"]
-    return student
-
-
-def student_for_guest(row, *, manual=False):
-    if manual or row.get("sessionStudentSource") == "lti":
-        return place_student(row, manual=manual)
+    if row.get("sessionStudentSource") == "lti":
+        return row.get("sessionStudent")
+    if manual:
+        return row.get("sessionStudent") or row["student"]
     return None
+
+
+def visible_guest_exit(row, *, manual=False):
+    last_exit = row.get("lastGuestExit")
+    if last_exit and (manual or last_exit.get("source") == "lti"):
+        return last_exit
+    return None
+
+
+def visible_submission(row, *, manual=False):
+    return row["submitted"] and (manual or row.get("submissionSource") == "lti")
 
 
 def place_title(row, *, manual=False):
@@ -193,14 +202,14 @@ def place_guidance(row, exam_id, *, brief=False, owner=False, manual=False):
             return label("Снятие истекло", "Истёк срок команды снятия тревоги.", RED)
     if identity_refusal := IDENTITY_REFUSAL.get(row.get("sessionIdentityStatus")):
         return label(*identity_refusal, RED)
-    if row["submitted"]:
+    if visible_submission(row, manual=manual):
         if row.get("canReturnToNormal"):
             return label("Вернуть режим", "Guest вышел. Доступен обычный режим.", GREEN)
         return label("Дождаться выхода", "Дождитесь подтверждения выхода Guest.", YELLOW)
-    student = student_for_guest(row, manual=manual)
+    student = place_student(row, manual=manual)
     if row["guestReady"] and student:
         return label("Можно начинать", "Преподаватель сверил Guest. Можно начинать.", GREEN)
-    if row.get("canSubmitAfterExit"):
+    if row.get("canSubmitAfterExit") and visible_guest_exit(row, manual=manual):
         return label("Сверить сдачу", "Guest вышел. Сверьте сдачу в PrairieLearn.", CYAN)
     if row["machineReady"]:
         if row["guestState"] == "absent":
@@ -232,17 +241,19 @@ def place_information(row, exam_id, *, compact=False, owner=False, manual=False)
         result.append("\nГотовность ПК · ")
         result.append("есть" if row["machineReady"] else "не подтверждена", GREEN if row["machineReady"] else YELLOW)
     guest_separator = " · Guest · " if exam_place and compact else "\nGuest · "
-    last_exit = row.get("lastGuestExit")
+    last_exit = visible_guest_exit(row, manual=manual)
+    student = place_student(row, manual=manual)
     if row["guestState"] == "present":
         result.append(f"{guest_separator}открыт")
     elif row["guestState"] == "absent":
-        state = "вышел" if last_exit and row.get("sessionStudent") else "отсутствует"
+        state = "вышел" if last_exit and student else "отсутствует"
         result.append(f"{guest_separator}{state}")
     elif exam_place:
         result.append(f"{guest_separator}состояние неизвестно")
-    if place_student(row, manual=manual) or row["submitted"]:
+    submitted = visible_submission(row, manual=manual)
+    if student or submitted:
         result.append("\nСверка сдачи · ")
-        if row["submitted"]:
+        if submitted:
             result.append("преподаватель сверил в PrairieLearn", GREEN)
         else:
             result.append("отметки преподавателя пока нет", YELLOW)
@@ -254,7 +265,7 @@ def place_information(row, exam_id, *, compact=False, owner=False, manual=False)
         label, color = ALERT[alert["status"]]
         result.append("\n")
         result.append(f"Тревога · {label} · {alert_label(alert)}", color)
-    if last_exit and (not compact or not row.get("sessionStudent")):
+    if last_exit and (not compact or not (student and row.get("sessionStudent"))):
         label = "Прошлый выход" if compact else "Последний подтверждённый выход Guest"
         source = f"{MANUAL_STUDENT} · " if last_exit.get("source") != "lti" else ""
         result.append(f"\n{label} · {source}{last_exit['student']}")
@@ -352,8 +363,11 @@ class PlaceDialog(Dialog):
         row = self.detail
         name = place_title(row, manual=self.manual)
         can_dismiss = any(alert["current"] and alert["status"] in ("received", "shown") for alert in row["alerts"])
-        guest_confirmable = row["guestState"] == "present" and bool(student_for_guest(row, manual=self.manual))
-        can_submit = (row["guestReady"] and place_student(row, manual=self.manual)) or row.get("canSubmitAfterExit")
+        student = place_student(row, manual=self.manual)
+        guest_confirmable = row["guestState"] == "present" and bool(student)
+        can_submit = (row["guestReady"] and student) or (
+            row.get("canSubmitAfterExit") and visible_guest_exit(row, manual=self.manual)
+        )
         with Vertical(classes="dialog"):
             yield Static(name, classes="dialog-title", markup=False)
             with VerticalScroll(classes="dialog-content"):
@@ -364,7 +378,8 @@ class PlaceDialog(Dialog):
                     yield Button("Пересадить", id="move", disabled=not row["student"])
             with Horizontal(classes="button-row"):
                 yield Button("Подтвердить Guest", id="guest", disabled=not (guest_confirmable and row["machineReady"]))
-                yield Button("Сверить сдачу", id="submit", variant="success", disabled=not can_submit or row["submitted"])
+                yield Button("Сверить сдачу", id="submit", variant="success",
+                             disabled=not can_submit or visible_submission(row, manual=self.manual))
                 if self.owner:
                     yield Button("Снять тревогу", id="dismiss-alert", variant="error", disabled=not can_dismiss)
             with Horizontal(classes="button-row"):
@@ -631,7 +646,7 @@ class ExamTUI(App):
         rows = self.rows.values()
         fresh = sum(row["connection"] == "fresh" for row in rows)
         alerts = sum(bool(row["alert"] and row["alert"]["current"] and row["alert"]["status"] != "acknowledged") for row in rows)
-        ready = sum(row["guestReady"] and bool(student_for_guest(row, manual=self.manual_placement)) for row in rows)
+        ready = sum(row["guestReady"] and bool(place_student(row, manual=self.manual_placement)) for row in rows)
         compact = self.terminal_width < 72
         divider = " · " if compact else "  ·  "
         line = Text(f"Опрос ПК {fresh}/{len(rows)}{divider}Guest {ready}{divider}")
@@ -764,7 +779,7 @@ class ExamTUI(App):
     def action_mark_exam(self):
         if self.screen is not self.screen_stack[0]:
             return
-        eligible = exam_places(self.rows.values(), self.scope.exam_id)
+        eligible = exam_places(self.rows.values(), self.scope.exam_id, manual=self.manual_placement)
         if not eligible:
             self.notice("Пока нет назначенных мест этого экзамена", YELLOW)
         else:
@@ -801,7 +816,9 @@ class ExamTUI(App):
         fields = {"devices": selection}
         if mode == "normal":
             fields["targets"] = {
-                device: session for device in selection if (session := self.rows[device].get("normalTarget"))
+                device: session for device in selection
+                if visible_submission(self.rows[device], manual=self.manual_placement)
+                and (session := self.rows[device].get("normalTarget"))
             }
         scope = self.scope
         self.push_screen(
@@ -833,6 +850,22 @@ class ExamTUI(App):
         if action is None or scope != self.scope:
             return
         if action == "details":
+            if not self.manual_placement:
+                last_exit = visible_guest_exit(detail)
+                submitted = visible_submission(detail)
+                is_lti = detail.get("sessionStudentSource") == "lti"
+                guest_ready = detail["guestReady"] and is_lti
+                device = detail["device"]
+                detail = {
+                    **detail, "student": None, "sessionStudent": place_student(detail),
+                    "sessionStudentSource": "lti" if is_lti else None, "guestReady": guest_ready,
+                    "device": {**device, "readiness": {**device["readiness"], "guestReady": guest_ready}},
+                    "lastGuestExit": last_exit, "canSubmitAfterExit": bool(last_exit and detail["canSubmitAfterExit"]),
+                    "submitted": submitted, "submission": detail["submission"] if submitted else None,
+                    "submissionSource": detail.get("submissionSource") if submitted else None,
+                    "normalTarget": detail["normalTarget"] if submitted else None,
+                    "canReturnToNormal": detail["canReturnToNormal"] and (submitted or detail["normalTarget"] is None),
+                }
             self.push_screen(MessageDialog("Технический отчёт", json.dumps(detail, ensure_ascii=False, indent=2)))
             return
         device = detail["deviceId"]
@@ -865,13 +898,13 @@ class ExamTUI(App):
             question = f"{device} · {alert_label(alert)}\nТекущий Guest · событие {alert['alertId']}"
         elif action in ("guest", "submit"):
             guest = detail["guestObservation"]
-            exited = action == "submit" and detail.get("canSubmitAfterExit")
-            if action == "guest":
-                student = student_for_guest(detail, manual=self.manual_placement)
-            else:
-                student = place_student(detail, manual=self.manual_placement)
+            exited = (
+                action == "submit" and detail.get("canSubmitAfterExit")
+                and visible_guest_exit(detail, manual=self.manual_placement)
+            )
+            student = place_student(detail, manual=self.manual_placement)
             if exited:
-                session = detail["lastGuestExit"]
+                session = exited
                 name = session["student"]
             elif guest and guest["state"] == "present" and student:
                 session = guest

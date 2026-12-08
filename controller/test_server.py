@@ -95,10 +95,10 @@ class ControllerTest(unittest.TestCase):
         self.addCleanup(clock.stop)
         return clock.start()
 
-    def teacher(self, action, *, exam_id="exam-a", **fields):
+    def teacher(self, action, *, exam_id="exam-a", automatic_lti_exams=(), **fields):
         return teacher_dispatch(self.path, 10, "test-release", 20, {
             "action": action, "examId": exam_id, "version": "test-release", **fields,
-        })
+        }, automatic_lti_exams=automatic_lti_exams)
 
     def observe_guest(self, clock, report, target, guest_state, *, device_id="pc-01", token=None):
         response = self.poll(report, device_id=device_id, token=token, readiness={
@@ -170,7 +170,46 @@ class ControllerTest(unittest.TestCase):
         self.assertEqual(["pending", "blocked"], [row["status"] for row in result])
         one, two = self.teacher("list")["places"]
         self.assertEqual(("normal", ended, True), (one["assignedMode"], one["lastGuestExit"], one["submitted"]))
+        self.assertEqual("lti", one["submissionSource"])
         self.assertEqual(("exam", b["student"], True), (two["assignedMode"], two["sessionStudent"], two["guestReady"]))
+
+    def test_lti_automatic_exam_requires_signed_identity_even_with_legacy_roster(self):
+        clock = self.clock("2026-11-24T17:00:15.000Z")
+        report, target, _, _ = self.lti_seats(clock)
+        checks = ["file", "project", "wazuh"]
+        self.teacher("bind", deviceId="pc-01", student="Учебная запись")
+        self.teacher("guest", deviceId="pc-01", target=target, checks=checks)
+        self.teacher("submit", deviceId="pc-01", target=target)
+
+        def automatic(action, **fields):
+            return self.teacher(action, automatic_lti_exams={"exam-a"}, **fields)
+
+        row = automatic("details", deviceId="pc-01")
+        self.assertIsNone(row["student"])
+        self.assertIsNone(row["sessionStudent"])
+        self.assertFalse(row["submitted"] or row["guestReady"] or row["device"]["readiness"]["guestReady"])
+        for action, fields in (("bind", {"student": "Другая запись"}), ("move", {"destination": "pc-02"}),
+                               ("guest", {"target": target, "checks": checks}), ("submit", {"target": target})):
+            with self.subTest(action=action), self.assertRaisesRegex(ValueError, "Moodle"):
+                automatic(action, deviceId="pc-01", **fields)
+
+        clock.return_value += timedelta(seconds=1)
+        self.observe_guest(clock, report, target, "absent")
+        result = automatic("normal", devices=["pc-01"], targets={"pc-01": target})
+        self.assertEqual("blocked", result[0]["status"])
+
+        clock.return_value += timedelta(seconds=1)
+        second = {**target, "guestSessionId": "guest-new"}
+        self.observe_guest(clock, report, second, "present")
+        self.teacher("guest", deviceId="pc-01", target=second, checks=checks)
+        claim = self.lti_payload(self.lti_certificate(second, "01"), "a", "Студент Moodle")
+        self.server.lti_binding_token = "d" * 64
+        self.assertEqual(204, self.post_lti(claim))
+        row = automatic("details", deviceId="pc-01")
+        self.assertEqual((claim["student"], "lti", False),
+                         (row["sessionStudent"], row["sessionStudentSource"], row["guestReady"]))
+        automatic("guest", deviceId="pc-01", target=second, checks=checks)
+        self.assertTrue(automatic("details", deviceId="pc-01")["guestReady"])
 
     def test_lti_conflict_does_not_replace_uid_and_new_guest_cannot_reuse_certificate(self):
         clock = self.clock("2026-11-24T17:00:15.000Z")

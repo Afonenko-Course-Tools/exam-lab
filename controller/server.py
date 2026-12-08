@@ -883,15 +883,17 @@ def confirmed_report(db, device_id, active, report, now):
     return None
 
 
-def teacher_snapshot(db, device, exam_id, version, now, details=False):
+def teacher_snapshot(db, device, exam_id, version, now, details=False, *, automatic_lti=False):
     device_id = device["device_id"]
     snapshot = device_status(db, device, now, READINESS_TIMEOUT)
     active = snapshot["assignment"]
-    place = get_place(db, device_id, exam_id)
+    place = None if automatic_lti else get_place(db, device_id, exam_id)
     intended_exam = active["examId"] == exam_id
     saved = read_campaign_guest(db, device_id)
     observation = campaign_observation(db, device_id, saved, active, now) if intended_exam else None
     last_exit = saved.get("lastGuestExit") if saved and saved.get("examId") == exam_id else None
+    if automatic_lti and last_exit and last_exit["source"] != "lti":
+        last_exit = None
     binding = get_lti_binding(db, saved) if saved and saved.get("examId") == exam_id else None
     alert_rows = db.execute(
         "SELECT * FROM device_alerts WHERE device_id = ? ORDER BY rowid DESC LIMIT ?", (device_id, 10 if details else 1),
@@ -909,7 +911,7 @@ def teacher_snapshot(db, device, exam_id, version, now, details=False):
     eligible_exit = can_submit_after_exit(place, observation, binding)
     session_student = None
     if observation and (observation["state"] == "present" or eligible_exit):
-        if binding is None:
+        if binding is None and not automatic_lti:
             session_student = observation.get("confirmedStudent")
         elif verified_lti(binding) and (
             eligible_exit or (not binding["closed"] and snapshot["readiness"]["machineReady"])
@@ -939,6 +941,7 @@ def teacher_snapshot(db, device, exam_id, version, now, details=False):
         "reportReason": report["reason"] if report else None,
         "machineReady": intended_exam and snapshot["readiness"]["machineReady"], "guestReady": guest_ready,
         "guestState": observation["state"] if observation else None, "submitted": submission is not None,
+        "submissionSource": ("lti" if binding else "manual") if submission else None,
         "lastGuestExit": last_exit, "canSubmitAfterExit": eligible_exit and submission is None,
         "normalTarget": normal_target, "canReturnToNormal": bool(
             active["mode"] == "normal" or (intended_exam and (is_local_cleanup(report) or normal_target))
@@ -946,6 +949,8 @@ def teacher_snapshot(db, device, exam_id, version, now, details=False):
         "alert": {key: alerts[0][key] for key in ("current", "status", "reason")} if alerts else None,
     }
     if details:
+        if automatic_lti:
+            snapshot["readiness"]["guestReady"] = guest_ready
         summary.update({
             "device": snapshot, "alerts": alerts, "submission": submission,
             "guestObservation": {key: observation[key] for key in (
@@ -1013,6 +1018,8 @@ def bind_lti_certificate(db, cert_id, exam_id, device_id, target, now=None, minu
     except sqlite3.IntegrityError:
         raise ValueError("У этого сеанса Guest уже есть привязка сертификата") from None
     observation["ltiCertId"] = cert_id
+    if observation.pop("confirmedStudent", None) is not None:
+        db.execute("UPDATE device_readiness SET guest_confirmed = 0 WHERE device_id = ?", (device_id,))
     db.execute("UPDATE device_campaign SET guest_observation = ? WHERE device_id = ?",
                (json.dumps(observation), device_id))
 
@@ -1125,12 +1132,13 @@ def reset_place_confirmation(db, device_id, exam_id):
                        (json.dumps(observation), device_id))
 
 
-def group_assign(db, exam_id, mode, selection, targets, now):
+def group_assign(db, exam_id, mode, selection, targets, now, *, automatic_lti=False):
     devices = [row["device_id"] for row in db.execute("SELECT device_id FROM devices ORDER BY device_id")]
     if selection == "*":
         selection = [
             device_id for device_id in devices
-            if get_place(db, device_id, exam_id) is not None or current_assignment(db, device_id)["examId"] == exam_id
+            if current_assignment(db, device_id)["examId"] == exam_id
+            or (not automatic_lti and get_place(db, device_id, exam_id) is not None)
         ]
     results = []
     for device_id in selection:
@@ -1148,7 +1156,7 @@ def group_assign(db, exam_id, mode, selection, targets, now):
             if mode == "normal" and local_cleanup and target is not None:
                 raise ValueError("ПК уже локально вышел из экзамена. Обновите список")
             if mode == "normal" and active["mode"] == "exam" and not local_cleanup:
-                place = get_place(db, device_id, exam_id)
+                place = None if automatic_lti else get_place(db, device_id, exam_id)
                 saved = read_campaign_guest(db, device_id)
                 binding = get_lti_binding(db, saved)
                 submission = submission_for_place(place, binding)
@@ -1175,7 +1183,7 @@ TEACHER_ACTIONS = {
 }
 
 
-def teacher_dispatch(db_path, owner_uid, expected_version, uid, request):
+def teacher_dispatch(db_path, owner_uid, expected_version, uid, request, *, automatic_lti_exams=()):
     if not isinstance(request, dict):
         raise ValueError("Недопустимая команда TUI")
     action = request.get("action")
@@ -1192,19 +1200,25 @@ def teacher_dispatch(db_path, owner_uid, expected_version, uid, request):
     exam_id, version = request["examId"], request["version"]
     if exam_id.startswith(FILE_TRACE_EXAM_PREFIX) and uid != owner_uid:
         raise PermissionError("Файловая диагностика доступна владельцу")
+    automatic_lti = exam_id in automatic_lti_exams
+    if automatic_lti and action in ("bind", "move"):
+        raise ValueError("Для этого экзамена ФИО поступают из Moodle через LTI")
     read_only = action in ("list", "details")
     try:
         with closing(connect(db_path, read_only=read_only)) as db, db:
             db.execute("BEGIN" if read_only else "BEGIN IMMEDIATE")
-            return teacher_command(db, uid, owner_uid, exam_id, version, action, request, utc_now())
+            return teacher_command(db, uid, owner_uid, exam_id, version, action, request, utc_now(),
+                                   automatic_lti=automatic_lti)
     except sqlite3.Error:
         raise ValueError("База контроллера недоступна") from None
 
 
-def teacher_command(db, uid, owner_uid, exam_id, version, action, request, now):
+def teacher_command(db, uid, owner_uid, exam_id, version, action, request, now, *, automatic_lti=False):
     if action == "list":
         devices = db.execute("SELECT * FROM devices ORDER BY device_id")
-        return {"owner": uid == owner_uid, "places": [teacher_snapshot(db, device, exam_id, version, now) for device in devices]}
+        return {"owner": uid == owner_uid, "places": [
+            teacher_snapshot(db, device, exam_id, version, now, automatic_lti=automatic_lti) for device in devices
+        ]}
     if action in ("exam", "normal"):
         selected = request["devices"]
         if selected != "*" and (
@@ -1222,14 +1236,14 @@ def teacher_command(db, uid, owner_uid, exam_id, version, action, request, now):
             )
         ):
             raise ValueError("Недопустимая привязка текущего сеанса")
-        return group_assign(db, exam_id, action, selected, targets, now)
+        return group_assign(db, exam_id, action, selected, targets, now, automatic_lti=automatic_lti)
     device_id = request["deviceId"]
     device = device_row(db, device_id) if valid_code(IDENTIFIER, device_id) else None
     if device is None:
         raise ValueError("ПК не зарегистрирован")
     if action == "details":
-        return teacher_snapshot(db, device, exam_id, version, now, details=True)
-    place = get_place(db, device_id, exam_id)
+        return teacher_snapshot(db, device, exam_id, version, now, details=True, automatic_lti=automatic_lti)
+    place = None if automatic_lti else get_place(db, device_id, exam_id)
     if action == "bind":
         student = request["student"]
         if not valid_text(student, 100):
@@ -1264,6 +1278,8 @@ def teacher_command(db, uid, owner_uid, exam_id, version, action, request, now):
     if binding is not None and not verified_lti(binding):
         raise ValueError("Личность LTI для текущего Guest не подтверждена")
     if binding is None and not place:
+        if automatic_lti:
+            raise ValueError("Ожидается подтверждённый вход этого Guest через Moodle")
         raise ValueError("Сначала укажите студента на этом месте")
     if action == "guest":
         observation = selected_guest(db, device, exam_id, target, now)
@@ -2100,6 +2116,8 @@ def main():
     serve_cmd.add_argument("--port", default=21651, type=int, metavar="PORT")
     serve_cmd.add_argument("--teacher-proxy-token-file", type=Path, metavar="PATH")
     serve_cmd.add_argument("--lti-binding-token-file", type=Path, metavar="PATH")
+    serve_cmd.add_argument("--automatic-lti-exam", action="append", default=[], metavar="EXAM_ID",
+                           help="Требовать подтверждённое имя LTI для указанного экзамена")
     serve_cmd.add_argument("--diagnostic-enrollment-config", type=Path, metavar="PATH")
     serve_cmd.add_argument("--teacher-socket", type=Path, metavar="PATH")
     serve_cmd.add_argument("--teacher-version", metavar="VERSION")
@@ -2146,6 +2164,12 @@ def main():
         or (args.teacher_socket and any(not 1 <= uid < 4_294_967_295 for uid in (args.owner_uid, *args.teacher_uid)))
     ):
         parser.error("Для Unix-сокета TUI задайте версию комплекта, ненулевой UID владельца и, при необходимости, UID преподавателей")
+    if command == "serve" and args.automatic_lti_exam and (
+        not args.teacher_socket or not args.lti_binding_token_file
+        or any(not valid_code(IDENTIFIER, exam_id) or exam_id.startswith(FILE_TRACE_EXAM_PREFIX)
+               for exam_id in args.automatic_lti_exam)
+    ):
+        parser.error("Для автоматического LTI задайте допустимый экзамен, сокет TUI и файл токена LTI")
     if hasattr(args, "device_id") and not valid_code(IDENTIFIER, args.device_id):
         parser.error("Недопустимый идентификатор устройства")
     if command == "revoke-diagnostic-enrollment" and not valid_code(DIAGNOSTIC_DEVICE_ID, args.device_id):
@@ -2224,7 +2248,10 @@ def main():
                     raise ValueError("Недопустимое имя учётной записи владельца TUI")
                 teacher = serve_teacher(
                     args.teacher_socket, (args.owner_uid, *args.teacher_uid),
-                    lambda uid, request: teacher_dispatch(path, args.owner_uid, args.teacher_version, uid, request),
+                    lambda uid, request: teacher_dispatch(
+                        path, args.owner_uid, args.teacher_version, uid, request,
+                        automatic_lti_exams=args.automatic_lti_exam,
+                    ),
                 )
             with ControllerHTTPServer(("127.0.0.1", args.port), PollHandler) as server, teacher:
                 server.db_path = path

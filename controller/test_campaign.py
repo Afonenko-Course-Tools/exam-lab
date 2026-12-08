@@ -237,6 +237,8 @@ class CampaignTest(TestCase):
                 await pilot.press("escape", "up")
                 self.assertEqual("pc-01", app.cursor_device())
                 self.assertTrue(await pilot.click("#mark-exam"))
+                self.assertEqual({"pc-02"}, app.marked)
+                await pilot.press("space")
                 self.assertEqual({"pc-01", "pc-02"}, app.marked)
                 self.assertTrue(await pilot.click("#exam"))
                 self.assertIsInstance(app.screen, ConfirmDialog)
@@ -325,12 +327,11 @@ class CampaignTest(TestCase):
                 self.assertIn("Готовность ПК · есть", selected.content.plain)
                 self.assertIn("Сверка сдачи · отметки преподавателя пока нет", selected.content.plain)
                 self.assertIn("ФИО вручную", selected.content.plain)
-                self.assertEqual("Требуется LTI", app.table.get_cell("pc-01", "action").plain)
+                self.assertEqual("Можно начинать", app.table.get_cell("pc-01", "action").plain)
                 await pilot.press("down")
                 self.assertIn("Связь с ПК · первого опроса ещё не было", selected.content.plain)
                 await pilot.press("up", "enter")
                 await app.workers.wait_for_complete()
-                self.assertTrue(app.screen.query_one("#guest", Button).disabled)
                 self.assertTrue(await pilot.click("#submit"))
                 self.assertIsInstance(app.screen, ConfirmDialog)
                 self.assertIn("PrairieLearn", app.screen.message)
@@ -343,6 +344,51 @@ class CampaignTest(TestCase):
                 self.assertIn("Связь с ПК · нет свежего опроса", selected.content.plain)
                 self.assertIn("Отчёт ПК · нет свежего результата", selected.content.plain)
                 self.assertIn("Сверка сдачи · преподаватель сверил в PrairieLearn", selected.content.plain)
+
+        self.run_tui(exercise, manual_pilot=True)
+
+    def test_tui_automatic_exam_ignores_legacy_manual_student_and_exit(self):
+        self.action("bind", deviceId="pc-01", student="Учебный Студент")
+        active = self.assign()
+        report = self.applied(active)
+        target = {"revision": active["revision"], "bootUtc": self.boot, "guestSessionId": self.session}
+        self.send(report, guest="present", session=self.session)
+        self.action("guest", deviceId="pc-01", target=target, checks=["file", "project", "wazuh"])
+
+        async def exercise(app):
+            app.POLL_SECONDS = 60
+            async with app.run_test(size=(80, 24)) as pilot:
+                await app.workers.wait_for_complete()
+                self.assertEqual("pc-01 · —", app.table.get_cell("pc-01", "place").plain)
+                self.assertEqual("Требуется LTI", app.table.get_cell("pc-01", "action").plain)
+                await pilot.press("enter")
+                await app.workers.wait_for_complete()
+                self.assertTrue(app.screen.query_one("#guest", Button).disabled)
+                self.assertTrue(app.screen.query_one("#submit", Button).disabled)
+                self.assertTrue(await pilot.click("#details"))
+                self.assertNotIn("Учебный Студент", app.screen.query_one("#message", Static).content)
+                await pilot.press("escape")
+
+                self.advance(1)
+                self.send(report, guest="absent")
+                app.action_reload()
+                await app.workers.wait_for_complete()
+                self.assertNotIn("Учебный Студент", app.query_one("#selected", Static).content.plain)
+                await pilot.press("enter")
+                await app.workers.wait_for_complete()
+                self.assertTrue(app.screen.query_one("#submit", Button).disabled)
+                await pilot.press("escape")
+
+                self.action("submit", deviceId="pc-01", target=target)
+                self.assertEqual("manual", self.current()["submissionSource"])
+                app.action_reload()
+                await app.workers.wait_for_complete()
+                self.assertNotEqual("Вернуть режим", app.table.get_cell("pc-01", "action").plain)
+                await pilot.press("n")
+                self.assertTrue(await pilot.click("#confirm"))
+                await app.workers.wait_for_complete()
+                self.assertEqual("blocked", app.screen.results[0]["status"])
+                self.assertEqual("exam", self.current()["assignedMode"])
 
         self.run_tui(exercise)
 
@@ -420,7 +466,7 @@ class CampaignTest(TestCase):
 
         async def exercise(app):
             app.POLL_SECONDS = 60
-            async with app.run_test(size=(57, 18)) as pilot:
+            async with app.run_test(size=(57, 24)) as pilot:
                 await app.workers.wait_for_complete()
                 selected = app.query_one("#selected", Static)
                 self.assertIn("Учебный Студент", selected.content.plain)
@@ -454,7 +500,7 @@ class CampaignTest(TestCase):
                 place_info = app.screen.query_one(".dialog-content Static", Static).content.plain
                 self.assertIn("Последний подтверждённый выход Guest · ФИО вручную · Учебный Студент", place_info)
 
-        self.run_tui(exercise, observe=observe)
+        self.run_tui(exercise, manual_pilot=True, observe=observe)
 
     def test_tui_file_trace_switch_is_owner_only_and_scopes_requests(self):
         file_trace_exam = "file-trace-20261124"
@@ -485,6 +531,8 @@ class CampaignTest(TestCase):
                 self.assertTrue(app.query_one("#scope-controls").display)
                 self.assertIn("Обычный экзамен", app.query_one("#scope-state", Static).content.plain)
                 await pilot.press("a")
+                self.assertFalse(app.marked)
+                await pilot.press("space")
                 self.assertEqual({"pc-01"}, app.marked)
                 hold_old_list.set()
                 app.reload()
