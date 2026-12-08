@@ -187,6 +187,24 @@ sudo -n bash vm/proxmox/activate-controller-tui.sh "$revision" --automatic-lti-e
 При активации следующей ревизии без этой опции сохраняется уже выбранный
 экзамен автоматической привязки.
 
+Чтобы включить выдачу клиентских сертификатов Guest, подготовьте в
+`/var/lib/exam-lab-controller/lti-issuer` отдельный CA с владельцем
+`examcontroller`. У каталога должны быть права `0700`, у файлов
+`client-ca.crt` и `client-ca.key` — `0600`. Выдача использует самоподписанный
+RSA CA с `pathLen=0` и `keyCertSign`. Сверьте SHA-256 DER-сертификата CA
+с закреплённым значением Windows и доверенным CA на входе mTLS.
+
+```bash
+sudo -n bash vm/proxmox/activate-controller-tui.sh "$revision" \
+  --automatic-lti-exam "$exam_id" --enable-lti-issuer
+```
+
+Подключите [точный маршрут выдачи](../vm/proxmox/exam-lab-lti-certificate.nginx.conf.example)
+в действующем HTTPS-сервере контроллера и проверьте `nginx -t` перед
+перечитыванием конфигурации. Неавторизованный `POST` к маршруту выдачи
+должен вернуть `401`. При последующих ротациях активация сохраняет выдачу
+и выбранный экзамен.
+
 Владелец импортирует [профиль Muon](../vm/proxmox/exam-lab-owner.muon.ssh-config.example)
 с собственным приватным ключом, сверяет ключ хоста и подключается как `examowner-ssh`.
 В терминале сервера он запускает `exam-lab-tui`. Служебная учётная запись
