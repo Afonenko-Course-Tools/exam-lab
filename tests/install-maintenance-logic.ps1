@@ -112,15 +112,10 @@ if ($errors.Count) { throw ($errors | Out-String) }
     $examLabFinalReport = Join-Path $stage 'receipt.json'
     $examLabInstallChangesPath = Join-Path $stage 'pending.json'
     $audit = @{ Setting=2; Writes=0; Residuals=0; ForceSetting=$null; Report=$null; FailureCode=0; Protected=$true }
+    function Get-PilotGuestAuditEffectiveSetting { $audit.Setting }
     function Invoke-AuditpolFixture {
         $script:LASTEXITCODE = 0
-        if ($args.Count -eq 2 -and $args[0] -ceq '/backup' -and $args[1].StartsWith('/file:')) {
-            [IO.File]::WriteAllLines($args[1].Substring(6), [string[]]@(
-                $header,
-                ('HOST,System,"Управление, пользователи",' + $guestAuditSubcategory + ',Текст,,' + $audit.Setting),
-                ('HOST,OtherUser,Имя,' + $guestAuditSubcategory + ',Текст,,3')
-            ))
-        } elseif (($args -join ' ') -ceq "/set /subcategory:$guestAuditSubcategory /success:enable") {
+        if (($args -join ' ') -ceq "/set /subcategory:$guestAuditSubcategory /success:enable") {
             $audit.Writes++
             if ($audit.FailureCode) { $script:LASTEXITCODE = $audit.FailureCode; return }
             $audit.Setting = if ($null -ne $audit.ForceSetting) { $audit.ForceSetting } else { ($audit.Setting -band 2) -bor 1 }
@@ -180,10 +175,9 @@ if ($errors.Count) { throw ($errors | Out-String) }
         $failed = $false
         try { Enable-PilotGuestAudit $auditpolPath $auditPolicyPath } catch { $failed = $_.Exception.Message -like '*expected success and failure*' }
         Assert-Expected ($failed -and $audit.Report.After.Setting -eq 1) $true 'отказа при изменении флага аудита отказов'
-        Assert-Expected (@(Get-ChildItem -LiteralPath $stage -Filter 'guest-audit-*.csv').Count -eq 0) $true 'удаления временного CSV'
     } finally { Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue }
 }
-'PASS: точная подкатегория аудита Guest, сохранение отказов, локализованный CSV и read-only Verify.'
+'PASS: точная подкатегория аудита Guest, сохранение отказов и read-only Verify без строки экспорта.'
 
 # Имитируется обрыв после принятого запроса. Проверяется настоящий формат файлов,
 # ACL и сеть Windows в этом тесте не используются.

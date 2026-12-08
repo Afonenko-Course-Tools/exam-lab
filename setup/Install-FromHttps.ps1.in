@@ -73,7 +73,49 @@
         [int]$rows[0].Setting
     }
 
-    function Get-PilotGuestAuditState([string]$AuditpolPath, [string]$PolicyPath) {
+    function Get-PilotGuestAuditEffectiveSetting {
+        if (-not ('ExamLabGuestAuditQuery' -as [type])) {
+            Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+
+public static class ExamLabGuestAuditQuery {
+    [StructLayout(LayoutKind.Sequential)]
+    private struct AuditPolicyInformation {
+        public Guid Subcategory;
+        public uint Setting;
+        public Guid Category;
+    }
+
+    [DllImport("advapi32.dll", SetLastError = true, ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.U1)]
+    private static extern bool AuditQuerySystemPolicy(ref Guid subcategory, uint count, out IntPtr policy);
+
+    [DllImport("advapi32.dll", ExactSpelling = true)]
+    private static extern void AuditFree(IntPtr buffer);
+
+    public static uint Read(Guid subcategory) {
+        if (!AuditQuerySystemPolicy(ref subcategory, 1, out IntPtr buffer))
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+        if (buffer == IntPtr.Zero)
+            throw new InvalidOperationException("Missing system audit policy.");
+        try {
+            AuditPolicyInformation policy = Marshal.PtrToStructure<AuditPolicyInformation>(buffer);
+            if (policy.Subcategory != subcategory || policy.Setting > 4)
+                throw new InvalidOperationException("Unexpected audit subcategory or setting.");
+            return policy.Setting;
+        } finally {
+            AuditFree(buffer);
+        }
+    }
+}
+'@
+        }
+        [ExamLabGuestAuditQuery]::Read([Guid]$guestAuditSubcategory)
+    }
+
+    function Get-PilotGuestAuditState([string]$PolicyPath) {
         $localSetting = if (Test-Path -LiteralPath $PolicyPath -ErrorAction Stop) {
             Assert-ExamLabProtectedPath $PolicyPath -Readable
             Read-PilotGuestAuditSetting $PolicyPath
@@ -81,18 +123,11 @@
         if ($localSetting -in 2, 4) {
             throw 'Local Group Policy explicitly omits success auditing for User Account Management.'
         }
-        $backup = Join-Path $stage ('guest-audit-' + [Guid]::NewGuid().ToString('N') + '.csv')
-        $PSNativeCommandUseErrorActionPreference = $false
-        try {
-            & $AuditpolPath /backup "/file:$backup" 2>&1 | Out-Null
-            if ($LASTEXITCODE -ne 0) { throw "Audit policy query returned exit code $LASTEXITCODE." }
-            $setting = Read-PilotGuestAuditSetting $backup
-            if ($null -eq $setting) { throw 'User Account Management was not found in the system audit policy.' }
-            [pscustomobject]@{
-                Setting=$setting; LocalPolicySetting=$localSetting
-                Success=[bool]($setting -band 1); Failure=[bool]($setting -band 2)
-            }
-        } finally { [IO.File]::Delete($backup) }
+        $setting = Get-PilotGuestAuditEffectiveSetting
+        [pscustomobject]@{
+            Setting=$setting; LocalPolicySetting=$localSetting
+            Success=[bool]($setting -band 1); Failure=[bool]($setting -band 2)
+        }
     }
 
     function Enable-PilotGuestAudit([string]$AuditpolPath, [string]$PolicyPath) {
@@ -101,7 +136,7 @@
         }
         $PSNativeCommandUseErrorActionPreference = $false
         try {
-            $report.Before = Get-PilotGuestAuditState $AuditpolPath $PolicyPath
+            $report.Before = Get-PilotGuestAuditState $PolicyPath
             $report.After = $report.Before
             if ($report.Before.Success) {
                 $report.Status = 'Unchanged'
@@ -112,7 +147,7 @@
             & $AuditpolPath /set "/subcategory:$guestAuditSubcategory" /success:enable 2>&1 |
                 Tee-Object -FilePath (Join-Path $diagnosticReport 'guest-audit-auditpol.log') | Out-Null
             if ($LASTEXITCODE -ne 0) { throw "Audit policy change returned exit code $LASTEXITCODE." }
-            $report.After = Get-PilotGuestAuditState $AuditpolPath $PolicyPath
+            $report.After = Get-PilotGuestAuditState $PolicyPath
             if (-not $report.After.Success -or $report.After.Failure -ne $report.Before.Failure) {
                 throw 'User Account Management audit policy did not retain the expected success and failure settings.'
             }
@@ -432,7 +467,7 @@
         if (-not $wazuh) { $errors.Add('The Wazuh service is absent.') }
         $guestAudit = $null
         try {
-            $guestAudit = Get-PilotGuestAuditState $auditpolPath $auditPolicyPath
+            $guestAudit = Get-PilotGuestAuditState $auditPolicyPath
             if (-not $guestAudit.Success) { $errors.Add('User Account Management success auditing is inactive.') }
         } catch { $errors.Add($_.Exception.Message) }
         Save-InstallReport 'verification.json' ([ordered]@{
@@ -481,7 +516,7 @@
         New-SetupDirectory $stage
         if ($Action -eq 'Apply') {
             Add-InstallPhase 'check-guest-audit-policy'
-            Save-InstallReport 'guest-audit-policy-before.json' (Get-PilotGuestAuditState $auditpolPath $auditPolicyPath)
+            Save-InstallReport 'guest-audit-policy-before.json' (Get-PilotGuestAuditState $auditPolicyPath)
         }
         $package = Get-CachedBundle
         $setup = Join-Path $package 'setup'
