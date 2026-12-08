@@ -2,10 +2,23 @@
 # Переводит существующий контроллер VM 103 на отдельного системного пользователя.
 set -euo pipefail
 
-if [[ $# != 1 || ! ${1:-} =~ ^[0-9a-f]{40}$ ]]; then
-    printf 'Использование: %s ПОЛНАЯ-РЕВИЗИЯ-ВЫПУСКА\n' "$0" >&2
+valid_exam_id() {
+    local LC_ALL=C
+    [[ $1 =~ ^[A-Za-z0-9._-]{1,64}$ && $1 != file-trace-* ]]
+}
+
+usage() {
+    printf 'Использование: %s ПОЛНАЯ-РЕВИЗИЯ-ВЫПУСКА [--automatic-lti-exam EXAM_ID]\n' "$0" >&2
     exit 2
-fi
+}
+
+case $# in
+    1) ;;
+    3) [[ $2 == --automatic-lti-exam ]] || usage
+       valid_exam_id "$3" || usage ;;
+    *) usage ;;
+esac
+[[ $1 =~ ^[0-9a-f]{40}$ ]] || usage
 if [[ $EUID != 0 || $(hostname -s) != exam-lab-pilot ]] ||
     ! grep -Fq ' 10.135.250.231/16 ' <<<"$(ip -4 -o addr show)"; then
     printf 'Требуется root на выделенной VM exam-lab-pilot с адресом 10.135.250.231/16.\n' >&2
@@ -13,6 +26,7 @@ if [[ $EUID != 0 || $(hostname -s) != exam-lab-pilot ]] ||
 fi
 
 revision=$1
+automatic_exam=${3:-}
 unit=exam-lab-pilot-controller-panel.service
 unit_file=/etc/systemd/system/$unit
 operator=examadmin
@@ -27,10 +41,19 @@ code_dir=$release_root/$revision
 current=$release_root/current
 service_user=examcontroller
 state=/var/lib/exam-lab-controller
+lti_token=$state/lti-binding-token
 socket=/run/exam-lab-controller/teacher.sock
 owner_uid=$(id -u examowner)
 
-exec 9>/run/lock/exam-lab-controller-activate.lock
+lock_dir=/run/exam-lab-controller-activation
+if [[ ! -e $lock_dir && ! -L $lock_dir ]]; then
+    mkdir -m 0700 -- "$lock_dir" || [[ -d $lock_dir ]]
+fi
+if [[ ! -d $lock_dir || -L $lock_dir || $(stat -c '%u:%a' "$lock_dir") != 0:700 ]]; then
+    printf 'Требуется защищённый каталог блокировки активации.\n' >&2
+    exit 1
+fi
+exec 9<"$lock_dir"
 flock --exclusive 9
 
 controller_ready() {
@@ -38,13 +61,18 @@ controller_ready() {
         [[ -S $socket && $(stat -c '%U:%a' "$socket") == "$service_user:666" ]] &&
         printf 'X-Exam-Teacher-Proxy: %s\n' "$(< "$state/teacher-proxy-token")" |
         curl --noproxy '*' --header @- --fail --silent --max-time 2 --output /dev/null \
-            http://127.0.0.1:21651/exam/teacher/readiness
+            http://127.0.0.1:21651/exam/teacher/readiness || return 1
+    if [[ ${1:-} ]]; then
+        local status
+        status=$(curl --noproxy '*' --request POST --silent --max-time 2 --output /dev/null --write-out '%{http_code}' \
+            http://127.0.0.1:21651/exam/internal/lti-binding) && [[ $status == 401 ]]
+    fi
 }
 
 wait_until_ready() {
     local attempt
     for ((attempt=0; attempt<30; attempt++)); do
-        if controller_ready; then
+        if controller_ready "${1:-}"; then
             return 0
         fi
         sleep .2
@@ -55,6 +83,30 @@ wait_until_ready() {
 
 service_command() {
     printf '%s' "/usr/bin/python3 -Es $release_root/$1/server.py --db $state/controller.sqlite3 serve --teacher-proxy-token-file $state/teacher-proxy-token --teacher-socket $socket --teacher-version $1 --owner-uid $owner_uid"
+    if [[ ${2:-} ]]; then
+        printf ' --lti-binding-token-file %s --automatic-lti-exam=%s' "$lti_token" "$2"
+    fi
+}
+
+read_existing_exam() {
+    local command prefix candidate
+    command=$(systemctl show -p ExecStart --value "$unit") || return 1
+    if [[ $command == *"argv[]=$(service_command "$1") ;"* ]]; then
+        return 0
+    fi
+    prefix="argv[]=$(service_command "$1") --lti-binding-token-file $lti_token --automatic-lti-exam="
+    candidate=${command#*"$prefix"}
+    candidate=${candidate%% ;*}
+    if ! valid_exam_id "$candidate" || [[ $command != *"argv[]=$(service_command "$1" "$candidate") ;"* ]]; then
+        return 1
+    fi
+    printf '%s' "$candidate"
+}
+
+service_configuration_clean() {
+    local reload dropins
+    reload=$(systemctl show -p NeedDaemonReload --value "$unit") &&
+        dropins=$(systemctl show -p DropInPaths --value "$unit") && [[ $reload == no && ! $dropins ]]
 }
 
 write_unit() {
@@ -74,7 +126,7 @@ RuntimeDirectoryMode=0755
 NoNewPrivileges=yes
 ProtectHome=yes
 ProtectSystem=strict
-ExecStart=$(service_command "$revision")
+ExecStart=$(service_command "$revision" "$automatic_exam")
 Restart=on-failure
 RestartSec=2
 
@@ -93,7 +145,7 @@ finish_rotation() {
             mv -fT -- "$link_stage/previous" "$current"
         fi
         if mv -fT -- "$rotation_stage/previous" "$unit_file" && systemctl daemon-reload &&
-            systemctl start "$unit" && wait_until_ready; then
+            systemctl start "$unit" && wait_until_ready "$previous_exam"; then
             printf 'Восстановлен запуск контроллера выпуска %s.\n' "$previous" >&2
         else
             printf 'Запуск прежнего контроллера требует проверки. Рабочая БД сохранена в %s.\n' "$state" >&2
@@ -124,14 +176,20 @@ if [[ -L $current ]]; then
         ! -d $state || -L $state || $(stat -c '%U:%a' "$state") != "$service_user:700" ||
         ! -s $state/controller.sqlite3 || -L $state/controller.sqlite3 ||
         $(systemctl show -p FragmentPath --value "$unit") != "$unit_file" ||
-        $(systemctl show -p User --value "$unit") != "$service_user" ||
-        $(systemctl show -p ExecStart --value "$unit") != *"argv[]=$(service_command "$previous") ;"* ]]; then
+        $(systemctl show -p User --value "$unit") != "$service_user" ]] ||
+        ! service_configuration_clean || ! previous_exam=$(read_existing_exam "$previous"); then
         printf 'Активная конфигурация контроллера требует проверки администратора.\n' >&2
         exit 1
     fi
+    automatic_exam=${automatic_exam:-$previous_exam}
+    if [[ $automatic_exam ]] && { [[ ! -s $lti_token || ! -f $lti_token || -L $lti_token ]] ||
+        [[ ! $(stat -c '%U:%a' "$lti_token") =~ ^${service_user}:(400|600)$ ]]; }; then
+        printf 'Требуется защищённый файл секрета LTI %s.\n' "$lti_token" >&2
+        exit 1
+    fi
     systemctl start "$unit"
-    wait_until_ready
-    if [[ $previous == "$revision" ]]; then
+    wait_until_ready "$previous_exam"
+    if [[ $previous == "$revision" && $previous_exam == "$automatic_exam" ]]; then
         printf 'Контроллер выпуска %s уже активирован.\n' "$revision"
         exit 0
     fi
@@ -151,13 +209,22 @@ if [[ -L $current ]]; then
     systemctl stop "$unit"
     mv -fT -- "$rotation_stage/next" "$unit_file"
     systemctl daemon-reload
+    if ! service_configuration_clean || ! active_exam=$(read_existing_exam "$revision") || [[ $active_exam != "$automatic_exam" ]]; then
+        printf 'systemd не принял параметры нового выпуска контроллера.\n' >&2
+        exit 1
+    fi
     systemctl start "$unit"
-    wait_until_ready
+    wait_until_ready "$automatic_exam"
     replaced_link=1
     mv -fT -- "$link_stage/next" "$current"
     restore_previous=0
     printf 'Контроллер переключён на выпуск %s, рабочая БД %s.\n' "$revision" "$state/controller.sqlite3"
     exit 0
+fi
+
+if [[ $automatic_exam ]]; then
+    printf 'Сначала активируйте отдельную службу контроллера и установите секрет LTI.\n' >&2
+    exit 1
 fi
 
 for target in "$state" "$current" "$unit_file"; do
