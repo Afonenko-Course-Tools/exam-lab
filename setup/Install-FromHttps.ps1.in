@@ -346,8 +346,16 @@ public static class ExamLabGuestAuditQuery {
         if (-not (Test-Path -LiteralPath $edge -PathType Leaf)) { throw 'Microsoft Edge is missing.' }
         $proxy = 'http://{0}:{1}' -f $pc.Network.ProxyEndpointIP, $pc.Network.ProxyEndpointPort
         $launcher = Join-Path $programFiles 'ExamLabBrowser\Open-ExamLabMoodle.cmd'
-        $content = "@echo off`r`nsetlocal DisableDelayedExpansion`r`n" +
-            ('start "" "{0}" --user-data-dir="%LOCALAPPDATA%\ExamLab\Edge" --proxy-server="{1}" "{2}"' -f $edge, $proxy, $activity) + "`r`n"
+        $content = "@echo off`r`nsetlocal DisableDelayedExpansion`r`n"
+        $ltiConfiguration = Join-Path $package 'windows\lti-client.json'
+        if ((Test-Path -LiteralPath $ltiConfiguration) -and (Read-ExamLabProtectedJson $ltiConfiguration)) {
+            $wait = Join-Path $examLabCodePath 'Wait-ExamLabLtiCertificate.ps1'
+            Assert-ExamLabProtectedPath $wait -Readable
+            $pwsh = Join-Path $programFiles 'PowerShell\7\pwsh.exe'
+            $content += ('"{0}" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{1}"' -f $pwsh, $wait) +
+                "`r`nif errorlevel 1 exit /b 1`r`n"
+        }
+        $content += ('start "" "{0}" --user-data-dir="%LOCALAPPDATA%\ExamLab\Edge" --proxy-server="{1}" "{2}"' -f $edge, $proxy, $activity) + "`r`n"
         Install-PilotMoodleLauncher $launcher $content $Ownership
 
         $desktop = [Environment]::GetFolderPath('CommonDesktopDirectory')

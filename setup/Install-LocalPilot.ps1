@@ -383,6 +383,11 @@ try {
     }
     if (Test-Path -LiteralPath $ltiConfiguration -PathType Leaf) {
         $files += Copy-Source $ltiConfiguration $ltiConfigurationTarget
+        if (Read-ExamLabProtectedJson $ltiConfiguration) {
+            $name = 'Wait-ExamLabLtiCertificate.ps1'
+            $files += Copy-Source (Join-Path $SourceDirectory "lti/$name") (Join-Path $code $name)
+            $files += Copy-Source (Join-Path $SourceDirectory 'lti-client-ca.cer') (Join-Path $code 'lti-client-ca.cer')
+        }
     } else { $files += Copy-GeneratedSource 'null' $ltiConfigurationTarget }
     $files += Copy-GeneratedSource $fileTraceExam (Join-Path $code 'file-trace-exam.txt')
     $fileTraceLauncher = @'

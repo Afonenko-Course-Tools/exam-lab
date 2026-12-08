@@ -160,15 +160,22 @@ def main():
     parser.add_argument("--file-trace-exam", default="", help="Точный examId для файловой пробы этой поставки")
     parser.add_argument("--lti-proof-origin", default="", help="Точный HTTPS origin привязки Exam Guest")
     parser.add_argument("--lti-issuer-sha256", default="", help="SHA-256 DER выделенной CA сертификатов Exam Guest")
+    parser.add_argument("--lti-issuer-certificate", type=Path, help="Публичный DER сертификат выделенной CA Exam Guest")
     args = parser.parse_args()
-    if bool(args.lti_proof_origin) != bool(args.lti_issuer_sha256):
-        parser.error("--lti-proof-origin и --lti-issuer-sha256 передаются вместе")
+    if len({bool(args.lti_proof_origin), bool(args.lti_issuer_sha256), bool(args.lti_issuer_certificate)}) != 1:
+        parser.error("--lti-proof-origin, --lti-issuer-sha256 и --lti-issuer-certificate передаются вместе")
     if args.lti_proof_origin:
         origin = re.fullmatch(r"https://[a-z0-9][a-z0-9.-]*:([1-9][0-9]{0,4})", args.lti_proof_origin)
         if not origin or int(origin[1]) == 443 or int(origin[1]) > 65535:
             parser.error("--lti-proof-origin требует точный HTTPS origin с отдельным портом")
         if not re.fullmatch(r"[a-fA-F0-9]{64}", args.lti_issuer_sha256):
             parser.error("--lti-issuer-sha256 требует 64 шестнадцатеричные цифры")
+        try:
+            lti_issuer = read_root(args.lti_issuer_certificate)
+        except (ValueError, OSError, subprocess.CalledProcessError) as exc:
+            parser.error(str(exc))
+        if sha256(lti_issuer) != args.lti_issuer_sha256.lower():
+            parser.error("Публичный DER сертификат Exam Guest не соответствует отпечатку")
     if args.file_trace_exam and not re.fullmatch(r"file-trace-[A-Za-z0-9._-]{1,53}", args.file_trace_exam):
         parser.error("--file-trace-exam требует допустимый examId с префиксом file-trace-")
     if args.moodle_activity_url and not re.fullmatch(
@@ -225,6 +232,11 @@ def main():
         files.update({path: git("show", f"{revision}:{path}") for path in LTI_SOURCES})
         lti_configuration = None
         if args.lti_proof_origin:
+            waiter = "windows/lti/Wait-ExamLabLtiCertificate.ps1"
+            if not git("ls-tree", revision, waiter):
+                parser.error("Настройка LTI требует проверки готовности сертификата перед запуском браузера")
+            files[waiter] = git("show", f"{revision}:{waiter}")
+            files["windows/lti-client-ca.cer"] = lti_issuer
             lti_configuration = {"proofOrigin": args.lti_proof_origin, "issuerSha256": args.lti_issuer_sha256.lower()}
         files["windows/lti-client.json"] = json.dumps(lti_configuration).encode("utf-8")
     elif args.lti_proof_origin:
