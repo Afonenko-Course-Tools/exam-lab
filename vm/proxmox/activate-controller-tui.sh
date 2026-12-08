@@ -8,7 +8,7 @@ valid_exam_id() {
 }
 
 usage() {
-    printf 'Использование: %s ПОЛНАЯ-РЕВИЗИЯ-ВЫПУСКА [--automatic-lti-exam EXAM_ID] [--enable-lti-issuer]\n' "$0" >&2
+    printf 'Использование: %s ПОЛНАЯ-РЕВИЗИЯ [--automatic-lti-exam EXAM_ID] [--enable-lti-issuer] [--recovery-key-id SHA256]\n' "$0" >&2
     exit 2
 }
 
@@ -17,6 +17,7 @@ revision=$1
 shift
 automatic_exam=
 enable_lti_issuer=0
+recovery_key_id=
 while (( $# )); do
     case $1 in
         --automatic-lti-exam)
@@ -29,6 +30,10 @@ while (( $# )); do
             (( ! enable_lti_issuer )) || usage
             enable_lti_issuer=1
             shift ;;
+        --recovery-key-id)
+            [[ ! $recovery_key_id && ${2:-} =~ ^[0-9a-f]{64}$ ]] || usage
+            recovery_key_id=$2
+            shift 2 ;;
         *) usage ;;
     esac
 done
@@ -74,11 +79,12 @@ controller_ready() {
         printf 'X-Exam-Teacher-Proxy: %s\n' "$(< "$state/teacher-proxy-token")" |
         curl --noproxy '*' --header @- --fail --silent --max-time 2 --output /dev/null \
             http://127.0.0.1:21651/exam/teacher/readiness || return 1
-    [[ ! ${1:-} ]] || lti_route_ready /exam/internal/lti-binding || return 1
-    [[ ${2:-0} == 0 ]] || lti_route_ready /exam/v1/lti-certificate
+    [[ ! ${1:-} ]] || protected_post_ready /exam/internal/lti-binding || return 1
+    [[ ${2:-0} == 0 ]] || protected_post_ready /exam/v1/lti-certificate || return 1
+    [[ ! ${3:-} ]] || protected_post_ready /install/recovery-key
 }
 
-lti_route_ready() {
+protected_post_ready() {
     local status
     status=$(curl --noproxy '*' --request POST --silent --max-time 2 --output /dev/null --write-out '%{http_code}' \
         "http://127.0.0.1:21651$1") && [[ $status == 401 ]]
@@ -104,26 +110,35 @@ service_command() {
     if [[ ${3:-0} == 1 ]]; then
         printf ' --lti-issuer-directory %s' "$lti_issuer"
     fi
+    if [[ ${4:-} ]]; then
+        printf ' --recovery-key-id=%s' "$4"
+    fi
 }
 
 read_service_options() {
-    local command prefix arguments candidate issuer=0
+    local command prefix arguments candidate= issuer=0 key=
     command=$(systemctl show -p ExecStart --value "$unit") || return 1
-    if [[ $command == *"argv[]=$(service_command "$1") ;"* ]]; then
-        printf '|0\n'
-        return 0
-    fi
-    prefix="argv[]=$(service_command "$1") --lti-binding-token-file $lti_token --automatic-lti-exam="
+    prefix="argv[]=$(service_command "$1")"
+    [[ $command == *"$prefix"* ]] || return 1
     arguments=${command#*"$prefix"}
-    candidate=${arguments%% ;*}
-    if [[ $candidate == *" --lti-issuer-directory $lti_issuer" ]]; then
-        candidate=${candidate%" --lti-issuer-directory $lti_issuer"}
-        issuer=1
+    arguments=${arguments%% ;*}
+    if [[ $arguments == *' --recovery-key-id='* ]]; then
+        key=${arguments##* --recovery-key-id=}
+        [[ $key =~ ^[0-9a-f]{64}$ ]] || return 1
+        arguments=${arguments%" --recovery-key-id=$key"}
     fi
-    if ! valid_exam_id "$candidate" || [[ $command != *"argv[]=$(service_command "$1" "$candidate" "$issuer") ;"* ]]; then
-        return 1
+    if [[ $arguments ]]; then
+        prefix=" --lti-binding-token-file $lti_token --automatic-lti-exam="
+        [[ $arguments == "$prefix"* ]] || return 1
+        candidate=${arguments#"$prefix"}
+        if [[ $candidate == *" --lti-issuer-directory $lti_issuer" ]]; then
+            candidate=${candidate%" --lti-issuer-directory $lti_issuer"}
+            issuer=1
+        fi
+        valid_exam_id "$candidate" || return 1
     fi
-    printf '%s|%s\n' "$candidate" "$issuer"
+    [[ $command == *"argv[]=$(service_command "$1" "$candidate" "$issuer" "$key") ;"* ]] || return 1
+    printf '%s|%s|%s\n' "$candidate" "$issuer" "$key"
 }
 
 service_configuration_clean() {
@@ -149,7 +164,7 @@ RuntimeDirectoryMode=0755
 NoNewPrivileges=yes
 ProtectHome=yes
 ProtectSystem=strict
-ExecStart=$(service_command "$revision" "$automatic_exam" "$enable_lti_issuer")
+ExecStart=$(service_command "$revision" "$automatic_exam" "$enable_lti_issuer" "$recovery_key_id")
 Restart=on-failure
 RestartSec=2
 
@@ -168,7 +183,7 @@ finish_rotation() {
             mv -fT -- "$link_stage/previous" "$current"
         fi
         if mv -fT -- "$rotation_stage/previous" "$unit_file" && systemctl daemon-reload &&
-            systemctl start "$unit" && wait_until_ready "$previous_exam" "$previous_issuer"; then
+            systemctl start "$unit" && wait_until_ready "$previous_exam" "$previous_issuer" "$previous_recovery"; then
             printf 'Восстановлен запуск контроллера выпуска %s.\n' "$previous" >&2
         else
             printf 'Запуск прежнего контроллера требует проверки. Рабочая БД сохранена в %s.\n' "$state" >&2
@@ -204,8 +219,13 @@ if [[ -L $current ]]; then
         printf 'Активная конфигурация контроллера требует проверки администратора.\n' >&2
         exit 1
     fi
-    IFS='|' read -r previous_exam previous_issuer <<< "$previous_options"
+    IFS='|' read -r previous_exam previous_issuer previous_recovery <<< "$previous_options"
     automatic_exam=${automatic_exam:-$previous_exam}
+    if [[ $previous_recovery && $recovery_key_id && $previous_recovery != "$recovery_key_id" ]]; then
+        printf 'Активный ключ хранения менять через обычную активацию выпуска нельзя.\n' >&2
+        exit 1
+    fi
+    recovery_key_id=${recovery_key_id:-$previous_recovery}
     if (( previous_issuer )); then
         enable_lti_issuer=1
     fi
@@ -220,8 +240,9 @@ if [[ -L $current ]]; then
         exit 1
     fi
     systemctl start "$unit"
-    wait_until_ready "$previous_exam" "$previous_issuer"
-    if [[ $previous == "$revision" && $previous_exam == "$automatic_exam" && $previous_issuer == "$enable_lti_issuer" ]]; then
+    wait_until_ready "$previous_exam" "$previous_issuer" "$previous_recovery"
+    if [[ $previous == "$revision" && $previous_exam == "$automatic_exam" && $previous_issuer == "$enable_lti_issuer" &&
+        $previous_recovery == "$recovery_key_id" ]]; then
         printf 'Контроллер выпуска %s уже активирован.\n' "$revision"
         exit 0
     fi
@@ -242,12 +263,12 @@ if [[ -L $current ]]; then
     mv -fT -- "$rotation_stage/next" "$unit_file"
     systemctl daemon-reload
     if ! service_configuration_clean || ! active_options=$(read_service_options "$revision") ||
-        [[ $active_options != "$automatic_exam|$enable_lti_issuer" ]]; then
+        [[ $active_options != "$automatic_exam|$enable_lti_issuer|$recovery_key_id" ]]; then
         printf 'systemd не принял параметры нового выпуска контроллера.\n' >&2
         exit 1
     fi
     systemctl start "$unit"
-    wait_until_ready "$automatic_exam" "$enable_lti_issuer"
+    wait_until_ready "$automatic_exam" "$enable_lti_issuer" "$recovery_key_id"
     replaced_link=1
     mv -fT -- "$link_stage/next" "$current"
     restore_previous=0
@@ -255,8 +276,8 @@ if [[ -L $current ]]; then
     exit 0
 fi
 
-if [[ $automatic_exam || $enable_lti_issuer == 1 ]]; then
-    printf 'Сначала активируйте отдельную службу контроллера и установите секрет LTI.\n' >&2
+if [[ $automatic_exam || $enable_lti_issuer == 1 || $recovery_key_id ]]; then
+    printf 'Сначала активируйте отдельную службу контроллера.\n' >&2
     exit 1
 fi
 

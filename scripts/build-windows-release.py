@@ -110,6 +110,36 @@ def read_root(path):
     return certificate
 
 
+def read_recovery_public_key(path):
+    value = path.read_bytes()
+    if not 0 < len(value) <= 1024:
+        raise ValueError("Укажите публичный ключ RSA в формате DER SubjectPublicKeyInfo")
+    checked = subprocess.run(
+        ["openssl", "pkey", "-pubin", "-inform", "DER", "-in", str(path), "-text", "-noout"],
+        check=True, capture_output=True, text=True,
+    )
+    if not checked.stdout.startswith("Public-Key: (3072 bit)\nModulus:\n"):
+        raise ValueError("Для хранения аварийного пароля требуется публичный ключ RSA-3072")
+    canonical = subprocess.run(
+        ["openssl", "pkey", "-pubin", "-inform", "DER", "-in", str(path), "-pubout", "-outform", "DER"],
+        check=True, capture_output=True,
+    )
+    if value != canonical.stdout:
+        raise ValueError("Укажите один публичный ключ RSA в формате DER SubjectPublicKeyInfo")
+    return value
+
+
+def read_recovery_ssh_key(path):
+    fields = path.read_text(encoding="utf-8").split()
+    if len(fields) < 2 or fields[0] != "ssh-ed25519":
+        raise ValueError("Укажите публичный ключ оператора SSH Ed25519")
+    raw = base64.b64decode(fields[1], validate=True)
+    header = b"\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20"
+    if len(raw) != len(header) + 32 or not raw.startswith(header) or base64.b64encode(raw).decode() != fields[1]:
+        raise ValueError("Публичный ключ оператора SSH Ed25519 повреждён")
+    return f"ssh-ed25519 {fields[1]}\n".encode("ascii")
+
+
 def bootstrap_pem(certificate):
     body = textwrap.wrap(base64.b64encode(certificate).decode("ascii"), width=64)
     commands = [('>', '-----BEGIN CERTIFICATE-----')]
@@ -161,7 +191,18 @@ def main():
     parser.add_argument("--lti-proof-origin", default="", help="Точный HTTPS origin привязки Exam Guest")
     parser.add_argument("--lti-issuer-sha256", default="", help="SHA-256 DER выделенной CA сертификатов Exam Guest")
     parser.add_argument("--lti-issuer-certificate", type=Path, help="Публичный DER сертификат выделенной CA Exam Guest")
+    parser.add_argument("--recovery-encryption-key", type=Path, help="Публичный RSA-3072 DER для аварийных паролей")
+    parser.add_argument("--recovery-ssh-key", type=Path, help="Публичный ключ Ed25519 оператора")
     args = parser.parse_args()
+    if bool(args.recovery_encryption_key) != bool(args.recovery_ssh_key):
+        parser.error("Ключи хранения и SSH передаются вместе")
+    recovery_key = None
+    if args.recovery_encryption_key:
+        try:
+            recovery_key = read_recovery_public_key(args.recovery_encryption_key)
+            recovery_ssh_key = read_recovery_ssh_key(args.recovery_ssh_key)
+        except (ValueError, OSError, subprocess.CalledProcessError) as exc:
+            parser.error(str(exc))
     if len({bool(args.lti_proof_origin), bool(args.lti_issuer_sha256), bool(args.lti_issuer_certificate)}) != 1:
         parser.error("--lti-proof-origin, --lti-issuer-sha256 и --lti-issuer-certificate передаются вместе")
     if args.lti_proof_origin:
@@ -213,6 +254,8 @@ def main():
         parser.error(str(exc))
     base = args.base_url.rstrip("/")
     url = urlsplit(base)
+    if recovery_key and url.hostname != PILOT_CONTROLLER_IP:
+        parser.error("Аварийный доступ рассчитан на выделенную VM ExamLab")
     if not re.fullmatch(r"https://[A-Za-z0-9.-]+(?::[0-9]+)?/[A-Za-z0-9/_-]+", base):
         parser.error("--base-url: укажите HTTPS-адрес каталога публикации")
     try:
@@ -249,6 +292,14 @@ def main():
         files[auto_logon_path] = git("show", f"{revision}:{auto_logon_path}")
     if git("ls-tree", revision, winrm_setup_path):
         files[winrm_setup_path] = git("show", f"{revision}:{winrm_setup_path}")
+    if recovery_key:
+        for path in ("setup/ExamLabRecoveryAccount.ps1", "setup/Prepare-ExamLabOpenSSH.ps1"):
+            if not git("ls-tree", revision, path):
+                parser.error(f"Выбранная ревизия не содержит {path}")
+            files[path] = git("show", f"{revision}:{path}")
+        files["setup/recovery-encryption.der"] = recovery_key
+        files["setup/recovery-operator.pub"] = recovery_ssh_key
+        files["setup/recovery-config.json"] = json.dumps({"keyId": sha256(recovery_key)}).encode("ascii")
     local_accounts = ""
     if git("ls-tree", revision, accounts_path):
         files[accounts_path] = git("show", f"{revision}:{accounts_path}")

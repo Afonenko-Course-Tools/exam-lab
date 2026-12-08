@@ -4,7 +4,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
 $localAccountsSource = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'ExamLab.LocalAccounts.ps1')).Replace("`r`n", "`n")
 $localAccountsHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($localAccountsSource)))
-if ($localAccountsHash -cne '878916593CF413CC26E8053D70932476892895E790E4D82B059D06F22B89D7E2') { throw 'ExamLab.LocalAccounts.ps1 failed SHA-256 verification.' }
+if ($localAccountsHash -cne 'BD74DFF813DBED8A293713E89908EDAAEA31DC5FA6A9120FC9FB7888AFAADD2A') { throw 'ExamLab.LocalAccounts.ps1 failed SHA-256 verification.' }
 . ([ScriptBlock]::Create($localAccountsSource))
 $script:CodeRoot=Join-Path $env:ProgramFiles 'ExamLab'
 $script:DataRoot=Join-Path $env:ProgramData 'ExamLab'

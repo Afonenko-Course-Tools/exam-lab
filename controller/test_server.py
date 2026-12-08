@@ -19,6 +19,7 @@ from zipfile import ZipFile
 from server import (
     DIAGNOSTIC_ENROLLMENT_SCHEMA, DIAGNOSTICS_PATH, ENROLLMENT_PATH, MAX_BODY, MAX_DIAGNOSTICS_BODY,
     LTI_BINDING_PATH, LTI_CERTIFICATE_PATH, POLL_PATH, READINESS_TIMEOUT, SCHEMA, TEACHER_PATH, TEACHER_PROXY_HEADER,
+    MAX_RECOVERY_BODY, RECOVERY_CIPHERTEXT_BYTES, RECOVERY_KEY_PATH,
     DiagnosticEnrollment, DiagnosticStore, EnrollmentSlot, GuestCertificateIssuer, PollHandler, WazuhEnrollment, WazuhEnrollmentError,
     assign, bind_lti_certificate, confirm_guest, connect, enrollment_receipt,
     iso_utc, parse_utc, read_teacher_proxy_token, readiness_table, register, revoke_lti_certificate,
@@ -75,6 +76,75 @@ class ControllerTest(unittest.TestCase):
             response = client.getresponse()
             return response.status, dict(response.getheaders()), response.read().decode("utf-8")
 
+    def test_recovery_key_requires_registered_caller_and_exact_configured_key(self):
+        key_id = "a" * 64
+        encoded = base64.b64encode(b"\x9c" * RECOVERY_CIPHERTEXT_BYTES).decode("ascii")
+        receipt = {"deviceId": "pc-01", "keyId": key_id, "encrypted": encoded}
+
+        def send(body=receipt, token=self.token):
+            return self.send(json.dumps(body), token, path=RECOVERY_KEY_PATH)
+
+        self.assertEqual(404, send()[0])
+        self.server.recovery_key_id = key_id
+        self.assertEqual(401, send(token=None)[0])
+        self.assertEqual(401, send(token="x" * 43)[0])
+        with closing(connect(self.path)) as db, db:
+            second_token = register(db, "pc-02")
+        self.assertEqual(401, send(token=second_token)[0])
+        self.assertEqual(403, send({**receipt, "keyId": "b" * 64})[0])
+        for invalid in (
+            {**receipt, "password": "synthetic-password"},
+            {**receipt, "encrypted": "synthetic-password"},
+            {**receipt, "encrypted": encoded + "="},
+            {**receipt, "keyId": key_id.upper()},
+            {**receipt, "encrypted": base64.b64encode(b"\x9c" * (RECOVERY_CIPHERTEXT_BYTES - 1)).decode("ascii")},
+        ):
+            self.assertEqual(400, send(invalid)[0])
+        self.assertEqual(400, self.send(json.dumps(receipt)[:-1] + ', "deviceId":"pc-02"}', self.token,
+                                        path=RECOVERY_KEY_PATH)[0])
+        self.assertEqual(413, self.send("x" * (MAX_RECOVERY_BODY + 1), self.token, path=RECOVERY_KEY_PATH)[0])
+        self.assertEqual(415, self.send(json.dumps(receipt), self.token, path=RECOVERY_KEY_PATH,
+                                        headers={"Content-Type": "text/plain"})[0])
+        for header, value, expected in (
+            ("Content-Length", "0", 400),
+            ("Authorization", f"Bearer {self.token}", 401),
+            ("Transfer-Encoding", "chunked", 400),
+        ):
+            with closing(HTTPConnection(*self.server.server_address, timeout=2)) as conn:
+                conn.putrequest("POST", RECOVERY_KEY_PATH)
+                conn.putheader("Authorization", f"Bearer {self.token}")
+                conn.putheader("Content-Type", "application/json")
+                conn.putheader("Content-Length", "0")
+                conn.putheader(header, value)
+                conn.endheaders()
+                self.assertEqual(expected, conn.getresponse().status)
+        self.assertEqual(404, self.get(RECOVERY_KEY_PATH, headers={"Authorization": f"Bearer {self.token}"})[0])
+        with closing(connect(self.path, read_only=True)) as db:
+            self.assertEqual(0, db.execute("SELECT count(*) FROM device_recovery_keys").fetchone()[0])
+
+    def test_recovery_key_concurrent_retry_preserves_original_ciphertext(self):
+        self.server.recovery_key_id = "a" * 64
+        first = b"\x78" * RECOVERY_CIPHERTEXT_BYTES
+        second = b"\x9a" * RECOVERY_CIPHERTEXT_BYTES
+
+        def send(ciphertext, token=self.token):
+            receipt = {"deviceId": "pc-01", "keyId": self.server.recovery_key_id,
+                       "encrypted": base64.b64encode(ciphertext).decode("ascii")}
+            return self.send(json.dumps(receipt), token, path=RECOVERY_KEY_PATH)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            attempts = dict(zip((first, second), pool.map(send, (first, second))))
+        self.assertEqual([204, 409], sorted(status for status, _ in attempts.values()))
+        original, = (value for value, response in attempts.items() if response == (204, None))
+        conflicting, = (value for value in attempts if value != original)
+        with closing(connect(self.path)) as db, db:
+            rotated = register(db, "pc-01", rotate=True)
+            row, = db.execute("SELECT device_id, key_id, ciphertext FROM device_recovery_keys").fetchall()
+            self.assertEqual(("pc-01", self.server.recovery_key_id, original), tuple(row))
+        self.assertEqual(401, send(original)[0])
+        self.assertEqual((204, None), send(original, rotated))
+        self.assertEqual(409, send(conflicting, rotated)[0])
+
     def enable_teacher_panel(self):
         self.server.teacher_proxy_token = "a" * 64
         return {TEACHER_PROXY_HEADER: self.server.teacher_proxy_token}
@@ -113,7 +183,8 @@ class ControllerTest(unittest.TestCase):
         active = self.assign("exam-a")
         report = {**active, "outcome": "blocked", "reason": "guest-still-present",
                   "fullReady": False, "observedUtc": iso_utc(clock.return_value)}
-        support = {"computerName": "DESKTOP-SUPPORT", "autoLogon": "disabled", "console": "unknown"}
+        support = {"computerName": "DESKTOP-SUPPORT", "autoLogon": "disabled", "console": "unknown",
+                   "sshFingerprint": "SHA256:" + "A" * 43}
         client = {"guestState": None, "installation": None, "alert": None, "support": support}
 
         def owner(action, **fields):
@@ -130,6 +201,7 @@ class ControllerTest(unittest.TestCase):
             self.assertEqual({"deviceId": "pc-01", **active}, json.loads(response.read()))
         self.assertNotIn("support", self.teacher("details", deviceId="pc-01"))
         self.assertEqual("DESKTOP-SUPPORT", owner("details")["support"]["computerName"])
+        self.assertEqual(support["sshFingerprint"], owner("details")["support"]["sshFingerprint"])
         self.assertFalse(owner("details")["canRecoverNormal"])
         with self.assertRaises(PermissionError):
             self.teacher("recover-normal", deviceId="pc-01", revision=active["revision"])

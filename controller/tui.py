@@ -278,6 +278,8 @@ def place_information(row, exam_id, *, compact=False, owner=False, manual=False)
                      "unknown": "не подтверждён"}[support["autoLogon"]]
             ending = "" if support["fresh"] else " · отчёт устарел"
             result.append(f"\nWindows · {support['computerName']} · автовход {state}{ending}")
+            if fingerprint := support.get("sshFingerprint"):
+                result.append(f"\nКлюч узла аварийного SSH · {fingerprint}")
         _, installation_color, installation = INSTALLATION[row["installation"]["status"]]
         result.append("\n")
         result.append(installation, installation_color)

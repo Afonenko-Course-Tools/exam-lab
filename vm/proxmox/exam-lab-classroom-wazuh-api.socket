@@ -1,0 +1,8 @@
+[Unit]
+Description=Local Wazuh API socket for ExamLab classroom enrollment
+
+[Socket]
+ListenStream=127.0.0.1:55000
+
+[Install]
+WantedBy=sockets.target

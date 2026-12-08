@@ -31,6 +31,11 @@ from teacher_access import serve_teacher
 
 POLL_PATH = "/exam/v1/poll"
 ENROLLMENT_PATH = "/install/enroll"
+RECOVERY_KEY_PATH = "/install/recovery-key"
+RECOVERY_KEY_ID = re.compile(r"[0-9a-f]{64}")
+SSH_HOST_FINGERPRINT = re.compile(r"SHA256:[A-Za-z0-9+/]{43}")
+RECOVERY_CIPHERTEXT_BYTES = 384
+MAX_RECOVERY_BODY = 1024
 ENROLLMENT_CLAIM = re.compile(r"[0-9a-f]{64}")
 ENROLLMENT_KEY = re.compile(rb"[0-9]{3,8} [A-Za-z0-9_.-]+ [A-Za-z0-9.:/_-]+ [A-Fa-f0-9]{64}")
 DIAGNOSTIC_DEVICE_ID = re.compile(r"diag-[0-9a-f]{32}")
@@ -80,6 +85,11 @@ CREATE TABLE IF NOT EXISTS device_support (
     device_id TEXT PRIMARY KEY REFERENCES devices(device_id),
     snapshot TEXT NOT NULL,
     received_utc TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS device_recovery_keys (
+    device_id TEXT PRIMARY KEY NOT NULL REFERENCES devices(device_id),
+    key_id TEXT NOT NULL,
+    ciphertext BLOB NOT NULL CHECK (typeof(ciphertext) = 'blob' AND length(ciphertext) = 384)
 );
 CREATE TABLE IF NOT EXISTS exam_places (
     exam_id TEXT NOT NULL,
@@ -358,12 +368,14 @@ def parse_client(obj, readiness):
         parse_alert(obj["alert"])
     if "support" in obj:
         support = obj["support"]
+        status_fields = {"computerName", "autoLogon", "console"}
         if (
-            not isinstance(support, dict) or support.keys() != {"computerName", "autoLogon", "console"}
+            not isinstance(support, dict) or not status_fields <= support.keys() <= status_fields | {"sshFingerprint"}
             or not valid_code(IDENTIFIER, support["computerName"])
             or support["autoLogon"] not in ("enabled", "disabled", "not-configured", "unknown")
             or support["console"] not in ("guest-present", "guest-absent", "unknown")
             or (state in ("present", "absent") and support["console"] != f"guest-{state}")
+            or ("sshFingerprint" in support and not valid_code(SSH_HOST_FINGERPRINT, support["sshFingerprint"]))
         ):
             raise RequestError("invalid-support-report")
     return obj
@@ -1189,6 +1201,42 @@ def parse_guest_certificate_request(body):
     if not valid_session_target(target):
         raise RequestError("invalid-guest-certificate-request")
     return value["deviceId"], value["examId"], target, value["csr"].encode("ascii")
+
+
+def parse_recovery_key_request(body):
+    try:
+        value = json.loads(body.decode("utf-8"), object_pairs_hook=unique_keys)
+    except (ValueError, RecursionError):
+        raise RequestError("invalid-recovery-key-request") from None
+    if (not isinstance(value, dict) or value.keys() != {"deviceId", "keyId", "encrypted"}
+            or not valid_code(IDENTIFIER, value["deviceId"])
+            or not valid_code(RECOVERY_KEY_ID, value["keyId"])
+            or not isinstance(value["encrypted"], str)):
+        raise RequestError("invalid-recovery-key-request")
+    try:
+        ciphertext = base64.b64decode(value["encrypted"], validate=True)
+    except ValueError:
+        raise RequestError("invalid-recovery-ciphertext") from None
+    if (len(ciphertext) != RECOVERY_CIPHERTEXT_BYTES
+            or base64.b64encode(ciphertext).decode("ascii") != value["encrypted"]):
+        raise RequestError("invalid-recovery-ciphertext")
+    return value["deviceId"], value["keyId"], ciphertext
+
+
+def save_recovery_key(db, expected_key_id, token, body):
+    device_id, key_id, ciphertext = parse_recovery_key_request(body)
+    db.execute("BEGIN IMMEDIATE")
+    authenticated_device(db, device_id, token)
+    if key_id != expected_key_id:
+        return HTTPStatus.FORBIDDEN, "recovery-key-id-mismatch"
+    existing = db.execute(
+        "SELECT key_id, ciphertext FROM device_recovery_keys WHERE device_id = ?", (device_id,),
+    ).fetchone()
+    if existing is None:
+        db.execute("INSERT INTO device_recovery_keys VALUES (?, ?, ?)", (device_id, key_id, ciphertext))
+    elif (existing["key_id"], existing["ciphertext"]) != (key_id, ciphertext):
+        return HTTPStatus.CONFLICT, "recovery-key-already-stored"
+    return HTTPStatus.NO_CONTENT, None
 
 
 def issue_guest_certificate(db, issuer, exams, token, body):
@@ -2089,6 +2137,9 @@ class PollHandler(BaseHTTPRequestHandler):
         if self.path == ENROLLMENT_PATH:
             self.receive_enrollment()
             return
+        if self.path == RECOVERY_KEY_PATH:
+            self.receive_recovery_key()
+            return
         if self.path == DIAGNOSTICS_PATH:
             self.receive_diagnostics()
             return
@@ -2129,6 +2180,49 @@ class PollHandler(BaseHTTPRequestHandler):
             self.reply(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "database-unavailable"})
         else:
             self.reply(HTTPStatus.OK, response, support=True)
+
+    def receive_recovery_key(self):
+        expected_key_id = getattr(self.server, "recovery_key_id", None)
+        if expected_key_id is None:
+            self.reply(HTTPStatus.NOT_FOUND, {"error": "not-found"})
+            return
+        auth = self.headers.get_all("Authorization", [])
+        bearer = BEARER.fullmatch(auth[0]) if len(auth) == 1 else None
+        if bearer is None:
+            self.reply(HTTPStatus.UNAUTHORIZED, {"error": "invalid-credentials"})
+            return
+        lengths = self.headers.get_all("Content-Length", [])
+        if len(lengths) != 1 or not re.fullmatch(r"[0-9]{1,12}", lengths[0]) or "Transfer-Encoding" in self.headers:
+            self.reply(HTTPStatus.BAD_REQUEST, {"error": "invalid-content-length"})
+            return
+        length = int(lengths[0])
+        if length > MAX_RECOVERY_BODY:
+            self.reply(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": "body-too-large"})
+            return
+        if len(self.headers.get_all("Content-Type", [])) != 1 or self.headers.get_content_type() != "application/json":
+            self.reply(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, {"error": "invalid-content-type"})
+            return
+        try:
+            body = self.rfile.read(length)
+            if len(body) != length:
+                raise RequestError("incomplete-body")
+            with closing(connect(self.server.db_path)) as db, db:
+                status_code, error = save_recovery_key(db, expected_key_id, bearer[1], body)
+        except RequestError as error:
+            self.reply(HTTPStatus.BAD_REQUEST, {"error": str(error)})
+        except PermissionError:
+            self.reply(HTTPStatus.UNAUTHORIZED, {"error": "invalid-credentials"})
+        except TimeoutError:
+            self.reply(HTTPStatus.REQUEST_TIMEOUT, {"error": "recovery-key-timeout"})
+        except sqlite3.Error:
+            self.reply(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "database-unavailable"})
+        else:
+            if status_code != HTTPStatus.NO_CONTENT:
+                self.reply(status_code, {"error": error})
+                return
+            self.send_response(HTTPStatus.NO_CONTENT)
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
 
     def receive_guest_certificate(self):
         issuer = getattr(self.server, "lti_issuer", None)
@@ -2388,6 +2482,8 @@ def main():
     serve_cmd.add_argument("--automatic-lti-exam", action="append", default=[], metavar="EXAM_ID",
                            help="Требовать подтверждённое имя LTI для указанного экзамена")
     serve_cmd.add_argument("--diagnostic-enrollment-config", type=Path, metavar="PATH")
+    serve_cmd.add_argument("--recovery-key-id", metavar="SHA256",
+                           help="Принимать квитанции только для этого SHA-256 DER открытого ключа восстановления")
     serve_cmd.add_argument("--teacher-socket", type=Path, metavar="PATH")
     serve_cmd.add_argument("--teacher-version", metavar="VERSION")
     serve_cmd.add_argument("--owner-uid", type=int, metavar="UID")
@@ -2426,6 +2522,8 @@ def main():
     command = args.command
     if command == "serve" and not 1 <= args.port <= 65535:
         parser.error("Порт должен быть в диапазоне от 1 до 65535")
+    if command == "serve" and args.recovery_key_id is not None and not valid_code(RECOVERY_KEY_ID, args.recovery_key_id):
+        parser.error("Идентификатор ключа восстановления состоит из 64 строчных шестнадцатеричных цифр")
     if command == "serve" and (
         bool(args.teacher_socket) != (args.owner_uid is not None)
         or (args.teacher_socket and not valid_code(VERSION, args.teacher_version))
@@ -2531,6 +2629,7 @@ def main():
                 server.lti_issuer = lti_issuer
                 server.automatic_lti_exams = frozenset(args.automatic_lti_exam)
                 server.diagnostic_enrollment = pilot
+                server.recovery_key_id = args.recovery_key_id
                 server.diagnostics_store = DiagnosticStore(path.parent / "diagnostics")
                 server.file_trace_store = FileTraceStore(path.parent / "file-traces")
                 server.teacher_proxy_token = teacher_proxy_token

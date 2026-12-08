@@ -1,6 +1,7 @@
 ﻿# Проверки алгоритма. PowerShell на Linux не подменяет испытание Windows.
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2
+. (Join-Path $PSScriptRoot '../windows/ExamLab.LocalAccounts.ps1')
 
 $core = Join-Path $PSScriptRoot '..\setup\ExamLabMaintenance.Core.ps1'
 $errors = $null
@@ -216,6 +217,7 @@ try {
         }
     }
 
+    $examLabStatePath = $temporary
     $ordinary = [pscustomobject]@{ Sid=[pscustomobject]@{ Value='S-1-5-21-1-2-3-1001' }; Name='Обычный пользователь'; Enabled=$false }
     $placeholder = [pscustomobject]@{ Sid=[pscustomobject]@{ Value='S-1-5-21-1-2-3-1002' }; Name='defaultuser0'; Enabled=$false }
     $script:fakeUsers = @($ordinary, $placeholder)
@@ -234,6 +236,24 @@ try {
     $roster = @(Get-ExamLabEnrollmentRoster)
     Assert-Expected ($roster.Count -eq 2 -and $roster[0].Name -ceq $ordinary.Name -and
         $roster[1].Name -ceq $placeholder.Name -and $roster[1].Sid -ceq $placeholder.Sid.Value) $true 'сохранения обеих отключённых учёток'
+
+    $recovery = [pscustomobject]@{ Sid=[pscustomobject]@{ Value='S-1-5-21-1-2-3-1005' }; Name='ExamLab-Recovery'
+        Description='ExamLabRecovery:1234567890abcdef1234567890abcdef'; Enabled=$false }
+    $script:fakeUsers = @($ordinary, $placeholder, $recovery)
+    $identityPath = Join-Path $examLabStatePath 'recovery-identity.json'
+    Assert-Expected (@(Get-ExamLabEnrollmentRoster).Count -eq 3) $true 'обычной одноимённой учётки без записи владения'
+    $record = @{schema=1; id='1234567890abcdef1234567890abcdef'; sid=$null}
+    $record | ConvertTo-Json | Set-Content -LiteralPath $identityPath
+    Assert-Expected (@(Get-ExamLabEnrollmentRoster).Count -eq 2) $true 'возобновления после создания аварийной учётки'
+    $record.sid = $recovery.Sid.Value
+    $record | ConvertTo-Json | Set-Content -LiteralPath $identityPath
+    Assert-Expected (@(Get-ExamLabEnrollmentRoster).Count -eq 2) $true 'исключения именно принадлежащего SID'
+    $record.sid = 'S-1-5-21-1-2-3-1006'
+    $record | ConvertTo-Json | Set-Content -LiteralPath $identityPath
+    $rejected = $false
+    try { $null = Get-ExamLabEnrollmentRoster } catch { $rejected = $true }
+    Assert-Expected $rejected $true 'отказа при подменённом SID аварийной учётки'
+    Remove-Item -LiteralPath $identityPath
 
     $examLabStatePath = $temporary
     $stateDirectory = Join-Path $temporary 'Enrollment'

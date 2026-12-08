@@ -1,0 +1,10 @@
+[Unit]
+Description=Local TLS passthrough to the ExamLab Wazuh API
+After=docker.service
+Requires=docker.service
+
+[Service]
+ExecStart=/opt/exam-lab/classroom-enrollment/wazuh-api-proxy.sh
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=strict

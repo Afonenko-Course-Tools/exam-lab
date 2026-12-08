@@ -644,6 +644,34 @@ public static class ExamLabGuestAuditQuery {
         Add-ExamLabInstallResidual 'Wazuh agent' 'Verify the MSI installation and service state after interruption.'
         Invoke-Setup 'Install-ExamLabWazuh.ps1' @('-Action', 'Install', '-MsiPath', $msi, '-ManagerIPv4', $enrollment.ManagerIPv4,
             '-AgentKeyPath', $enrollment.WazuhKeyPath, '-UsePublishedInstallers')
+        $recoveryConfig = Join-Path $setup 'recovery-config.json'
+        if (Test-Path -LiteralPath $recoveryConfig -PathType Leaf) {
+            $recovery = Read-ExamLabProtectedJson $recoveryConfig
+            if ($recovery -isnot [pscustomobject] -or @($recovery.PSObject.Properties).Count -ne 1 -or
+                -not $recovery.PSObject.Properties['keyId'] -or $recovery.keyId -cnotmatch '\A[a-f0-9]{64}\z') {
+                throw 'The verified recovery configuration is invalid.'
+            }
+            Add-InstallPhase 'configure-administrative-recovery'
+            Assert-ExamLabInactive
+            # Keep the new roster-aware client if an interruption occurs after creating the recovery SID.
+            Complete-ExamLabInstallChanges
+            $systemChanges = $false
+            Import-Module (Join-Path $examLabCodePath 'ExamLab.Controller.psm1') -Force
+            . (Join-Path $setup 'ExamLabRecoveryAccount.ps1')
+            $null = Initialize-ExamLabRecoveryAccount -Configuration (Read-ControllerConfiguration $registrationPath) `
+                -PublicKeyPath (Join-Path $setup 'recovery-encryption.der') -ExpectedKeyId $recovery.keyId
+            $operatorKey = [IO.File]::ReadAllText((Join-Path $setup 'recovery-operator.pub')).Trim()
+            $ssh = & (Join-Path $setup 'Prepare-ExamLabOpenSSH.ps1') -PublicKey $operatorKey
+            if ($ssh.Port -ne 22 -or $ssh.HostKeyFingerprint -cnotmatch '\ASHA256:[A-Za-z0-9+/]{43}\z') {
+                throw 'The recovery SSH endpoint did not confirm its host key.'
+            }
+            Write-ExamLabMaintenanceJson (Join-Path $examLabStatePath 'recovery-ssh.json') ([ordered]@{
+                port=$ssh.Port; fingerprint=$ssh.HostKeyFingerprint
+            })
+            Save-InstallReport 'recovery-access.json' ([ordered]@{ Status = 'Ready'; Port = $ssh.Port })
+            Start-ExamLabInstallChanges
+            $systemChanges = $true
+        }
         Add-InstallPhase 'start-shared-pc-service'
         Start-PilotSharedPCService
         Add-InstallPhase 'system-prepare'

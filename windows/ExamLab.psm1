@@ -3,7 +3,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $localAccountsSource = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'ExamLab.LocalAccounts.ps1')).Replace("`r`n", "`n")
 $localAccountsHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($localAccountsSource)))
-if ($localAccountsHash -cne '878916593CF413CC26E8053D70932476892895E790E4D82B059D06F22B89D7E2') { throw 'ExamLab.LocalAccounts.ps1 failed SHA-256 verification.' }
+if ($localAccountsHash -cne 'BD74DFF813DBED8A293713E89908EDAAEA31DC5FA6A9120FC9FB7888AFAADD2A') { throw 'ExamLab.LocalAccounts.ps1 failed SHA-256 verification.' }
 . ([ScriptBlock]::Create($localAccountsSource))
 $script:CodeRoot = Join-Path $env:ProgramFiles 'ExamLab'
 $script:DataRoot = Join-Path $env:ProgramData 'ExamLab'
@@ -118,7 +118,8 @@ function Test-DeclaredConfig {
 }
 
 function Test-LiveRoster {
-    param($Config, [object[]]$LocalAccounts, [switch]$AllowDrift, [string]$ObservedGuestSid, [string[]]$InactiveGuestSids)
+    param($Config, [object[]]$LocalAccounts, [switch]$AllowDrift, [string]$ObservedGuestSid, [string[]]$InactiveGuestSids,
+        [string]$RecoverySid)
     $missing=@(); $renamed=@()
     foreach ($account in @($Config.OrdinaryAccounts)) {
         $actual=@($LocalAccounts | Where-Object {$_.SID.Value -ceq $account.Sid})
@@ -131,7 +132,8 @@ function Test-LiveRoster {
     # Исключения действуют только для наблюдённого Guest и доказанных неактивных остатков.
     $declared=@($Config.OrdinaryAccounts | ForEach-Object {$_.Sid})
     $unlisted=@($LocalAccounts | Where-Object { [int]($_.SID.Value.Split('-')[-1]) -ge 1000 -and
-        $_.SID.Value -notin $declared -and $_.SID.Value -cne $ObservedGuestSid -and $_.SID.Value -cnotin $InactiveGuestSids } |
+        $_.SID.Value -notin $declared -and $_.SID.Value -cne $ObservedGuestSid -and $_.SID.Value -cnotin $InactiveGuestSids -and
+        $_.SID.Value -cne $RecoverySid } |
         ForEach-Object {[pscustomobject]@{Sid=$_.SID.Value; Name=$_.Name}})
     $unconfirmed=($missing.Count -gt 0 -or $renamed.Count -gt 0 -or $unlisted.Count -gt 0)
     if ($unconfirmed -and -not $AllowDrift) { throw 'Локальный roster изменён: отсутствует SID, изменено имя или есть неописанный SID. Нужна отдельная административная проверка; список не расширяется автоматически.' }
@@ -291,6 +293,12 @@ function Read-Context {
     & $Trace 'reading local account roster and profile evidence'
     # Ошибка чтения SAM остаётся отказом; только успешная enumeration даёт drift.
     $localAccounts=@(Get-LocalUser -ErrorAction Stop)
+    $recoverySid = $null
+    try { $recoverySid = Get-ExamLabOwnedRecoverySid $script:DataRoot $localAccounts { param($Path) Assert-SafePath $Path } }
+    catch {
+        if (-not $AllowRosterDriftOnlyForNormal) { throw }
+        Write-Warning 'Запись аварийной учётной записи требует проверки. Снятие собственных ограничений продолжается.'
+    }
     $observedSid = if ($ObservedGuest) { $ObservedGuest.Sid }
     $inactiveGuestSids = @()
     if (-not $AllowRosterDriftOnlyForNormal) {
@@ -300,7 +308,7 @@ function Read-Context {
             -OrdinaryAccounts $config.OrdinaryAccounts -ObservedGuest $ObservedGuest | Where-Object VerifiedInactive | ForEach-Object Sid)
     }
     $roster=Test-LiveRoster $config $localAccounts -AllowDrift:$AllowRosterDriftOnlyForNormal `
-        -ObservedGuestSid $observedSid -InactiveGuestSids $inactiveGuestSids
+        -ObservedGuestSid $observedSid -InactiveGuestSids $inactiveGuestSids -RecoverySid $recoverySid
     & $Trace 'checking LGPO hash and Authenticode signature'
     $lgpo=Join-Path $script:CodeRoot 'LGPO.exe'
     if ((Get-FileHash -LiteralPath $lgpo -Algorithm SHA256).Hash -ne '0C97F29543418B30340C4FF5D930D31E6196DD59C2CC74B6B890FA7B90C910C7') { throw 'Неизвестный LGPO.exe.' }
@@ -1074,9 +1082,20 @@ function Get-ExamLabControllerClientReport($Observation, [switch]$SupportSnapsho
         $consoleState = if ($report.guestState -ceq 'present') { 'guest-present' }
             elseif ($report.guestState -ceq 'absent') { 'guest-absent' }
             else { Get-ControllerGuestSessionPresence }
-        $report | Add-Member -NotePropertyName support -NotePropertyValue ([pscustomobject]@{
+        $support = [ordered]@{
             computerName=$env:COMPUTERNAME; autoLogon=$autoLogonState; console=$consoleState
-        })
+        }
+        $sshPath = Join-Path $script:DataRoot 'recovery-ssh.json'
+        try {
+            if (Test-ExistingFile $sshPath) {
+                Assert-SafePath $sshPath
+                $endpoint = [IO.File]::ReadAllText($sshPath) | ConvertFrom-Json
+                if ($endpoint.port -eq 22 -and $endpoint.fingerprint -cmatch '\ASHA256:[A-Za-z0-9+/]{43}\z') {
+                    $support.sshFingerprint = $endpoint.fingerprint
+                }
+            }
+        } catch { Write-Warning 'Отпечаток аварийного SSH не подтверждён.' }
+        $report | Add-Member -NotePropertyName support -NotePropertyValue ([pscustomobject]$support)
     }
     try {
         $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SOFTWARE\ExamLabAlertPilot')
