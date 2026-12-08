@@ -76,6 +76,11 @@ CREATE TABLE IF NOT EXISTS device_campaign (
     report_seen TEXT,
     guest_observation TEXT
 );
+CREATE TABLE IF NOT EXISTS device_support (
+    device_id TEXT PRIMARY KEY REFERENCES devices(device_id),
+    snapshot TEXT NOT NULL,
+    received_utc TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS exam_places (
     exam_id TEXT NOT NULL,
     device_id TEXT NOT NULL REFERENCES devices(device_id),
@@ -332,7 +337,8 @@ def parse_alert(obj):
 
 
 def parse_client(obj, readiness):
-    if not isinstance(obj, dict) or obj.keys() != {"installation", "guestState", "alert"}:
+    required = {"installation", "guestState", "alert"}
+    if not isinstance(obj, dict) or not required <= obj.keys() <= required | {"support"}:
         raise RequestError("invalid-client-report")
     install = obj["installation"]
     if install is not None and (
@@ -350,6 +356,16 @@ def parse_client(obj, readiness):
         raise RequestError("invalid-guest-observation")
     if obj["alert"] is not None:
         parse_alert(obj["alert"])
+    if "support" in obj:
+        support = obj["support"]
+        if (
+            not isinstance(support, dict) or support.keys() != {"computerName", "autoLogon", "console"}
+            or not valid_code(IDENTIFIER, support["computerName"])
+            or support["autoLogon"] not in ("enabled", "disabled", "not-configured", "unknown")
+            or support["console"] not in ("guest-present", "guest-absent", "unknown")
+            or (state in ("present", "absent") and support["console"] != f"guest-{state}")
+        ):
+            raise RequestError("invalid-support-report")
     return obj
 
 
@@ -622,6 +638,16 @@ def record_campaign(db, device_id, client, result, readiness, active, now):
                report_seen = excluded.report_seen""",
         (device_id, json.dumps(result) if result else None, now_utc),
     )
+    support = client.get("support") if client else None
+    if support:
+        scoped = {**support, "revision": result["revision"] if result is not None else None}
+        db.execute(
+            """INSERT INTO device_support (device_id, snapshot, received_utc) VALUES (?, ?, ?)
+               ON CONFLICT (device_id) DO UPDATE SET snapshot = excluded.snapshot, received_utc = excluded.received_utc""",
+            (device_id, json.dumps(scoped), now_utc),
+        )
+    else:
+        db.execute("DELETE FROM device_support WHERE device_id = ?", (device_id,))
     if client is None:
         return None
     install = client["installation"]
@@ -980,6 +1006,31 @@ def confirmed_report(db, device_id, active, report, now):
     return None
 
 
+def support_snapshot(db, device_id, now):
+    row = db.execute("SELECT snapshot, received_utc FROM device_support WHERE device_id = ?", (device_id,)).fetchone()
+    if not row:
+        return None
+    return {**json.loads(row["snapshot"]), "receivedUtc": row["received_utc"],
+            "fresh": elapsed_seconds(row["received_utc"], now) < READINESS_TIMEOUT}
+
+
+def can_recover_unstarted_exam(db, device_id, active, exam_id, support, now):
+    if (active["examId"] != exam_id or not support or not support["fresh"]
+            or support["revision"] != active["revision"] or support["console"] == "unknown"):
+        return False
+    device = device_row(db, device_id)
+    report = confirmed_report(db, device_id, active, json.loads(device["latest_report"] or "null"), now)
+    if not report or report["outcome"] not in ("blocked", "error"):
+        return False
+    readiness = read_readiness(db, device_id)
+    last_ready = json.loads(readiness["last_machine_confirmation"]) if readiness and readiness["last_machine_confirmation"] else None
+    if last_ready and last_ready["revision"] == active["revision"]:
+        return False
+    return db.execute(
+        "SELECT 1 FROM lti_guest_bindings WHERE device_id = ? AND exam_id = ?", (device_id, exam_id),
+    ).fetchone() is None
+
+
 def teacher_snapshot(db, device, exam_id, version, now, details=False, *, automatic_lti=False):
     device_id = device["device_id"]
     snapshot = device_status(db, device, now, READINESS_TIMEOUT)
@@ -1331,6 +1382,7 @@ TEACHER_ACTIONS = {
     "list": set(), "details": {"deviceId"}, "bind": {"deviceId", "student"}, "move": {"deviceId", "destination"},
     "exam": {"devices"}, "normal": {"devices"}, "guest": {"deviceId", "target", "checks"},
     "submit": {"deviceId", "target"}, "dismiss": {"deviceId", "target"},
+    "recover-normal": {"deviceId", "revision"},
 }
 
 
@@ -1348,6 +1400,8 @@ def teacher_dispatch(db_path, owner_uid, expected_version, uid, request, *, auto
         raise ValueError("Недопустимая команда TUI")
     if action == "dismiss" and uid != owner_uid:
         raise PermissionError("Снятие тревоги доступно владельцу")
+    if action == "recover-normal" and uid != owner_uid:
+        raise PermissionError("Восстановление обычного режима доступно владельцу")
     exam_id, version = request["examId"], request["version"]
     if exam_id.startswith(FILE_TRACE_EXAM_PREFIX) and uid != owner_uid:
         raise PermissionError("Файловая диагностика доступна владельцу")
@@ -1393,7 +1447,19 @@ def teacher_command(db, uid, owner_uid, exam_id, version, action, request, now, 
     if device is None:
         raise ValueError("ПК не зарегистрирован")
     if action == "details":
-        return teacher_snapshot(db, device, exam_id, version, now, details=True, automatic_lti=automatic_lti)
+        result = teacher_snapshot(db, device, exam_id, version, now, details=True, automatic_lti=automatic_lti)
+        if uid == owner_uid:
+            support = support_snapshot(db, device_id, now)
+            result["support"] = support
+            result["canRecoverNormal"] = can_recover_unstarted_exam(db, device_id, result["device"]["assignment"], exam_id, support, now)
+        return result
+    if action == "recover-normal":
+        active = current_assignment(db, device_id)
+        support = support_snapshot(db, device_id, now)
+        if (type(request["revision"]) is not int or request["revision"] != active["revision"]
+                or not can_recover_unstarted_exam(db, device_id, active, exam_id, support, now)):
+            raise ValueError("Восстановление доступно после свежего отчёта о сбое до начала экзамена")
+        return assign_locked(db, device_id, None)
     place = None if automatic_lti else get_place(db, device_id, exam_id)
     if action == "bind":
         student = request["student"]
@@ -1971,12 +2037,14 @@ class PollHandler(BaseHTTPRequestHandler):
     def log_message(self, _format, *_values):
         pass
 
-    def reply(self, status_code, obj):
+    def reply(self, status_code, obj, *, support=False):
         body = json.dumps(obj, separators=(",", ":")).encode("utf-8")
         self.send_response(status_code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(body)))
+        if support:
+            self.send_header("X-ExamLab-Support", "1")
         self.end_headers()
         self.wfile.write(body)
 
@@ -2060,7 +2128,7 @@ class PollHandler(BaseHTTPRequestHandler):
         except sqlite3.Error:
             self.reply(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "database-unavailable"})
         else:
-            self.reply(HTTPStatus.OK, response)
+            self.reply(HTTPStatus.OK, response, support=True)
 
     def receive_guest_certificate(self):
         issuer = getattr(self.server, "lti_issuer", None)

@@ -108,6 +108,68 @@ class ControllerTest(unittest.TestCase):
         }, client={"guestState": guest_state, "installation": None, "alert": None})
         self.assertEqual(200, response[0])
 
+    def test_owner_support_and_recovery_use_authenticated_fresh_status(self):
+        clock = self.clock("2026-12-08T08:30:00.000Z")
+        active = self.assign("exam-a")
+        report = {**active, "outcome": "blocked", "reason": "guest-still-present",
+                  "fullReady": False, "observedUtc": iso_utc(clock.return_value)}
+        support = {"computerName": "DESKTOP-SUPPORT", "autoLogon": "disabled", "console": "unknown"}
+        client = {"guestState": None, "installation": None, "alert": None, "support": support}
+
+        def owner(action, **fields):
+            return teacher_dispatch(self.path, 10, "test-release", 10, {
+                "action": action, "examId": "exam-a", "version": "test-release", "deviceId": "pc-01", **fields,
+            })
+
+        with closing(HTTPConnection(*self.server.server_address, timeout=2)) as http:
+            http.request("POST", POLL_PATH, json.dumps({"deviceId": "pc-01", "result": report, "client": client}),
+                         {"Content-Type": "application/json", "Authorization": f"Bearer {self.token}"})
+            response = http.getresponse()
+            self.assertEqual(200, response.status)
+            self.assertEqual("1", response.getheader("X-ExamLab-Support"))
+            self.assertEqual({"deviceId": "pc-01", **active}, json.loads(response.read()))
+        self.assertNotIn("support", self.teacher("details", deviceId="pc-01"))
+        self.assertEqual("DESKTOP-SUPPORT", owner("details")["support"]["computerName"])
+        self.assertFalse(owner("details")["canRecoverNormal"])
+        with self.assertRaises(PermissionError):
+            self.teacher("recover-normal", deviceId="pc-01", revision=active["revision"])
+        with self.assertRaises(ValueError):
+            owner("recover-normal", revision=active["revision"])
+
+        support["console"] = "guest-present"
+        self.assertEqual(401, self.poll(report, client=client, token="x" * 43)[0])
+        self.assertEqual(400, self.poll(report, client={**client, "support": {**support, "password": "synthetic"}})[0])
+        self.assertFalse(owner("details")["canRecoverNormal"])
+        self.assertEqual(200, self.poll(report, client=client)[0])
+        self.assertTrue(owner("details")["canRecoverNormal"])
+        self.assertEqual(200, self.poll(report)[0])
+        self.assertIsNone(owner("details")["support"])
+        self.assertEqual(200, self.poll(report, client=client)[0])
+        clock.return_value += timedelta(seconds=READINESS_TIMEOUT)
+        with self.assertRaises(ValueError):
+            owner("recover-normal", revision=active["revision"])
+        self.assertEqual(200, self.poll(report, client=client)[0])
+        with self.assertRaises(ValueError):
+            owner("recover-normal", revision=active["revision"] + 1)
+        self.assertEqual("normal", owner("recover-normal", revision=active["revision"])["mode"])
+        self.assertEqual("normal", self.poll()[1]["mode"])
+
+    def test_recovery_refuses_an_exam_whose_machine_was_ready(self):
+        clock = self.clock("2026-12-08T08:30:00.000Z")
+        active = self.assign("exam-a")
+        report = {**active, "outcome": "source-applied", "reason": "machine-policies-only",
+                  "fullReady": False, "observedUtc": iso_utc(clock.return_value)}
+        readiness = {"revision": active["revision"], "bootUtc": "2026-12-08T08:00:00.000Z",
+                     "observedUtc": iso_utc(clock.return_value), "machineReady": True, "guestSessionId": None}
+        support = {"computerName": "DESKTOP-SUPPORT", "autoLogon": "disabled", "console": "guest-absent"}
+        client = {"guestState": "absent", "installation": None, "alert": None, "support": support}
+        self.assertEqual(200, self.poll(report, readiness=readiness, client=client)[0])
+        with self.assertRaises(ValueError):
+            teacher_dispatch(self.path, 10, "test-release", 10, {
+                "action": "recover-normal", "examId": "exam-a", "version": "test-release",
+                "deviceId": "pc-01", "revision": active["revision"],
+            })
+
     def lti_seats(self, clock):
         with closing(connect(self.path)) as db, db:
             second_token = register(db, "pc-02")

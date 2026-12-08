@@ -13,6 +13,12 @@ $exam='{"deviceId":"lab-01","revision":2,"mode":"exam","examId":"Run-A"}'
 $assignment=ConvertTo-ControllerAssignment $exam 'lab-01'
 $normal=ConvertTo-ControllerAssignment '{"deviceId":"lab-01","revision":3,"mode":"normal","examId":null}' 'lab-01'
 if ($assignment.revision -ne 2 -or $assignment.examId -cne 'Run-A' -or $null -ne $normal.examId) { throw 'FAIL: корректные ответы' }
+if (-not (Test-ControllerNormalPending ([pscustomobject]@{Assignment=$normal; Result=$null})) -or
+    -not (Test-ControllerNormalPending ([pscustomobject]@{Assignment=$normal; Result=[pscustomobject]@{reason='guest-still-present'}})) -or
+    (Test-ControllerNormalPending ([pscustomobject]@{Assignment=$normal; Result=[pscustomobject]@{reason=$null}})) -or
+    (Test-ControllerNormalPending ([pscustomobject]@{Assignment=$assignment; Result=$null}))) {
+    throw 'FAIL: повтор принятого normal при отключении связи'
+}
 Assert-Rejected 'повторяющийся JSON-ключ' { ConvertTo-ControllerAssignment ($exam.Replace('"revision":2','"revision":1,"revision":2')) 'lab-01' }
 Assert-Rejected 'запятая после последнего значения' { ConvertTo-ControllerAssignment ($exam.TrimEnd('}')+',}') 'lab-01' }
 Assert-Rejected 'массив вместо объекта' { ConvertTo-ControllerAssignment "[$exam]" 'lab-01' }

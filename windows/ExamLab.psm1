@@ -1072,8 +1072,8 @@ function Get-ExamLabControllerClientReport($Observation, [switch]$SupportSnapsho
     if ($SupportSnapshot -and $env:COMPUTERNAME -cmatch '\A[A-Za-z0-9][A-Za-z0-9-]{0,62}\z') {
         $autoLogonState = if ($script:AutoLogonLoaded) { Get-ExamLabAutoLogonState } else { 'unknown' }
         $consoleState = if ($report.guestState -ceq 'present') { 'guest-present' }
-            elseif ($report.guestState -ceq 'absent' -or (Test-ControllerNoGuestSession)) { 'guest-absent' }
-            else { 'unknown' }
+            elseif ($report.guestState -ceq 'absent') { 'guest-absent' }
+            else { Get-ControllerGuestSessionPresence }
         $report | Add-Member -NotePropertyName support -NotePropertyValue ([pscustomobject]@{
             computerName=$env:COMPUTERNAME; autoLogon=$autoLogonState; console=$consoleState
         })
@@ -1226,6 +1226,15 @@ function Invoke-ExamLabControllerLoop {
                 $supportSnapshot = $false
                 $health.Status = if ($_.Exception.Message -ceq 'controller-unreachable') { 'Unavailable' } else { 'Rejected' }
                 $health.Reason = $_.Exception.Message
+                if ($health.Status -ceq 'Unavailable' -and (Test-ControllerNormalPending $snapshot) -and
+                    (Test-ControllerNoGuestSession)) {
+                    try {
+                        # The accepted assignment survives a user-scoped Wi-Fi disconnect at Guest sign-out.
+                        $null = Set-ExamLabMode -Mode normal -ControllerAssignment $snapshot.Assignment -LocalGeneration $snapshot.LocalGeneration
+                    } catch {
+                        $health.ActionDetail = $_.Exception.Message
+                    }
+                }
                 Write-ControllerJson $script:ControllerHealthFile $health
             }
             Start-Sleep -Milliseconds (Get-ControllerPollDelayMilliseconds $cycle.ElapsedMilliseconds $health.Status)

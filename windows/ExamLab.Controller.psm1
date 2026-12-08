@@ -274,15 +274,30 @@ public sealed class ExamLabConsoleLogon {
 
     // Учитываем заблокированные и отключенные интерактивные сеансы наряду с активным.
     public static bool HasNoGuestSession() {
-        return HasNoGuestSession(null, null);
+        return InspectGuestSessions(null, null) == GuestSessionState.Absent;
     }
 
     public static bool HasNoGuestSession(ExamLabConsoleLogon allowedGuest, string allowedName) {
+        if (allowedGuest == null) return HasNoGuestSession();
+        return InspectGuestSessions(allowedGuest, allowedName) == GuestSessionState.Allowed;
+    }
+
+    public static string GetGuestSessionPresence() {
+        switch (InspectGuestSessions(null, null)) {
+            case GuestSessionState.Present: return "guest-present";
+            case GuestSessionState.Absent: return "guest-absent";
+            default: return "unknown";
+        }
+    }
+
+    private enum GuestSessionState { Unknown, Present, Absent, Allowed }
+
+    private static GuestSessionState InspectGuestSessions(ExamLabConsoleLogon allowedGuest, string allowedName) {
         IntPtr entries;
         uint count;
         bool ok = WTSEnumerateSessionsW(IntPtr.Zero, 0, 1, out entries, out count);
         try {
-            if (!ok || entries == IntPtr.Zero || count == 0 || count > 4096) return false;
+            if (!ok || entries == IntPtr.Zero || count == 0 || count > 4096) return GuestSessionState.Unknown;
             bool seenAllowedGuest = false;
             int entrySize = Marshal.SizeOf(typeof(SessionEntry));
             for (int i = 0; i < count; i++) {
@@ -292,22 +307,23 @@ public sealed class ExamLabConsoleLogon {
                 uint bytes;
                 ok = WTSQuerySessionInformationW(IntPtr.Zero, entry.SessionId, WTSUserName, out buffer, out bytes);
                 try {
-                    if (!ok || buffer == IntPtr.Zero || bytes < 2 || bytes > 1024 || bytes % 2 != 0) return false;
+                    if (!ok || buffer == IntPtr.Zero || bytes < 2 || bytes > 1024 || bytes % 2 != 0) return GuestSessionState.Unknown;
                     string user = Marshal.PtrToStringUni(buffer, (int)bytes / 2 - 1);
                     if (user.StartsWith("shpctac", StringComparison.OrdinalIgnoreCase)) {
                         if (allowedGuest == null || seenAllowedGuest || entry.SessionId != allowedGuest.SessionId ||
-                            entry.State != WTSActive || !String.Equals(user, allowedName, StringComparison.Ordinal)) return false;
+                            entry.State != WTSActive || !String.Equals(user, allowedName, StringComparison.Ordinal)) return GuestSessionState.Present;
                         ExamLabConsoleLogon current = Read();
                         if (current == null || current.SessionId != allowedGuest.SessionId ||
                             !String.Equals(current.Sid, allowedGuest.Sid, StringComparison.Ordinal) ||
-                            current.AuthenticationId != allowedGuest.AuthenticationId) return false;
+                            current.AuthenticationId != allowedGuest.AuthenticationId) return GuestSessionState.Unknown;
                         seenAllowedGuest = true;
                     }
                 } finally {
                     if (buffer != IntPtr.Zero) WTSFreeMemory(buffer);
                 }
             }
-            return allowedGuest == null || seenAllowedGuest;
+            if (allowedGuest == null) return GuestSessionState.Absent;
+            return seenAllowedGuest ? GuestSessionState.Allowed : GuestSessionState.Unknown;
         } finally {
             if (entries != IntPtr.Zero) WTSFreeMemory(entries);
         }
@@ -328,6 +344,13 @@ function Test-ControllerNoGuestSession($ObservedGuest, [string]$ObservedGuestNam
         if ($ObservedGuest) { return [ExamLabConsoleLogon]::HasNoGuestSession($ObservedGuest, $ObservedGuestName) }
         return [ExamLabConsoleLogon]::HasNoGuestSession()
     } catch { return $false }
+}
+
+function Get-ControllerGuestSessionPresence {
+    try {
+        Initialize-ControllerConsoleApi
+        return [ExamLabConsoleLogon]::GetGuestSessionPresence()
+    } catch { 'unknown' }
 }
 
 function Get-ControllerGuestSessionId([string]$Token, [string]$BootUtc, $Logon) {
@@ -439,6 +462,12 @@ function Test-ControllerActiveExam($State) {
         $result.outcome -ceq 'source-applied' -and $result.reason -ceq 'machine-policies-only')
 }
 
+function Test-ControllerNormalPending($State) {
+    return ($State.Assignment -and $State.Assignment.mode -ceq 'normal' -and (
+        -not $State.Result -or $State.Result.reason -cin @('guest-still-present', 'autologon-restore-pending')
+    ))
+}
+
 function New-ExamLabHttpClient {
     Add-Type -AssemblyName System.Net.Http
     $handler = [Net.Http.HttpClientHandler]::new()
@@ -480,8 +509,14 @@ function Invoke-ControllerRequest {
                 throw 'invalid-assignment'
             }
             $body = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
-            if ($ResponseEnvelope) { ConvertFrom-ControllerResponse $body $Configuration.deviceId }
-            else { ConvertTo-ControllerAssignment $body $Configuration.deviceId }
+            if ($ResponseEnvelope) {
+                $envelope = ConvertFrom-ControllerResponse $body $Configuration.deviceId
+                $support = $response.Headers.Contains('X-ExamLab-Support') -and
+                    (@($response.Headers.GetValues('X-ExamLab-Support')) -join ',') -ceq '1'
+                Add-Member -InputObject $envelope -NotePropertyName SupportSnapshot -NotePropertyValue $support
+                return $envelope
+            }
+            ConvertTo-ControllerAssignment $body $Configuration.deviceId
         } finally { $response.Dispose() }
     } finally { $request.Dispose() }
 }
@@ -528,4 +563,4 @@ function Invoke-ControllerLtiCertificate($Client, $Configuration, $Proof) {
 Export-ModuleMember -Function Read-ControllerConfiguration,ConvertTo-ControllerAssignment,Get-ControllerUtc,
     Read-ControllerState,Write-ControllerJson,Set-ControllerResult,Compare-ControllerAssignment,Test-ControllerActiveExam,
     New-ExamLabHttpClient,Invoke-ControllerRequest,Get-ControllerConsoleLogon,Get-ControllerGuestSessionId,
-    Get-ControllerInstallReport,Test-ControllerNoGuestSession,ConvertFrom-ControllerResponse,Invoke-ControllerLtiCertificate
+    Get-ControllerInstallReport,Test-ControllerNoGuestSession,Get-ControllerGuestSessionPresence,Test-ControllerNormalPending,ConvertFrom-ControllerResponse,Invoke-ControllerLtiCertificate

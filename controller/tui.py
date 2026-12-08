@@ -43,7 +43,8 @@ ALERT = {
 ALERT_REASON = {"control-signal": "контрольный сигнал", "canary-read": "чтение контрольного файла"}
 REPORT_REASON = {
     "full-not-ready": ("Нет допуска", "Полный режим недоступен"),
-    "guest-still-present": ("Guest открыт", "Дождитесь выхода Guest"),
+    "guest-still-present": ("Проверить Guest", "Выход Guest не подтверждён Windows"),
+    "autologon-restore-pending": ("Проверить автовход", "Обычный режим применён. Восстановление автовхода требует проверки"),
     "machine-preflight-failed": ("Проверки ПК", "Проверки ПК завершились отказом"),
     "machine-apply-failed": ("Ошибка политик", "Не удалось применить политики ПК"),
     "local-action-failed": ("Ошибка режима", "Не удалось переключить режим"),
@@ -272,6 +273,11 @@ def place_information(row, exam_id, *, compact=False, owner=False, manual=False)
         if not compact:
             result.append(f" · {last_exit['exitedUtc']}")
     if not compact:
+        if owner and (support := row.get("support")):
+            state = {"enabled": "включён", "disabled": "выключен", "not-configured": "не настроен",
+                     "unknown": "не подтверждён"}[support["autoLogon"]]
+            ending = "" if support["fresh"] else " · отчёт устарел"
+            result.append(f"\nWindows · {support['computerName']} · автовход {state}{ending}")
         _, installation_color, installation = INSTALLATION[row["installation"]["status"]]
         result.append("\n")
         result.append(installation, installation_color)
@@ -382,6 +388,8 @@ class PlaceDialog(Dialog):
                              disabled=not can_submit or visible_submission(row, manual=self.manual))
                 if self.owner:
                     yield Button("Снять тревогу", id="dismiss-alert", variant="error", disabled=not can_dismiss)
+            if self.owner and row.get("canRecoverNormal"):
+                yield Button("Восстановить обычный режим", id="recover-normal")
             with Horizontal(classes="button-row"):
                 yield Button("Отчёт", id="details")
                 yield Button("Закрыть", id="close")
@@ -884,7 +892,14 @@ class ExamTUI(App):
                 lambda answer: self.change(scope, "move", **fields, destination=answer) if answer else None,
             )
             return
-        if action == "dismiss-alert":
+        if action == "recover-normal":
+            if not self.owner or not detail.get("canRecoverNormal"):
+                return
+            fields["revision"] = detail["device"]["assignment"]["revision"]
+            title = "Восстановить обычный режим"
+            question = (f"{detail['support']['computerName']} · отменить участие ПК в этом экзамене?\n"
+                        "ПК вернётся в обычный режим после выхода Guest. Для повторной попытки нужен новый экзамен.")
+        elif action == "dismiss-alert":
             if not self.owner:
                 return
             alert = next((alert for alert in detail["alerts"] if alert["current"] and alert["status"] in ("received", "shown")), None)
@@ -954,6 +969,7 @@ class ExamTUI(App):
                 "bind": "Студент назначен", "move": "Студент пересажен", "guest": "Текущий Guest подтверждён",
                 "submit": "Отметка о сверке в PrairieLearn записана.",
                 "dismiss": "Снятие запрошено. Ожидается подтверждение ПК.",
+                "recover-normal": "Обычный режим назначен. Ожидается подтверждение ПК.",
             }
             self.notice(notes.get(action, "Результаты назначения обновляются по отчётам ПК"), CYAN)
         finally:
