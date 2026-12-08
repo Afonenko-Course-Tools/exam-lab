@@ -861,6 +861,10 @@ function Set-ExamLabMode {
             try { Complete-ExamLabFileTraceNormal $controller }
             catch { Write-Warning 'Не удалось закрыть или экспортировать локальную пробу FileIO.light.' }
         }
+        if ($script:LtiClientLoaded) {
+            try { Clear-ExamLabLtiProofsUnderLock -All }
+            catch { Write-Warning 'Локальный normal выполнен. Очистка сертификата Guest будет повторена.' }
+        }
         return $status
     } finally { $lock.Dispose() }
 }
@@ -1071,15 +1075,19 @@ function Invoke-ExamLabControllerLoop {
     Assert-SafePath $script:CodeRoot -Readable
     Assert-SafePath (Join-Path $script:CodeRoot 'ExamLab.Controller.psm1') -Readable
     Assert-SafePath $script:DataRoot
+    $boot = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToUniversalTime()
+    $bootUtc = $boot.ToString("yyyy-MM-ddTHH:mm:ss.fff'Z'",[Globalization.CultureInfo]::InvariantCulture)
+    if ($script:LtiClientLoaded) {
+        try { Clear-ExamLabLtiIdleProofs $bootUtc }
+        catch { Write-Warning 'Не завершена очистка локального сертификата Guest при запуске.' }
+    }
     Assert-SafePath $script:ControllerConfigurationFile
     $configuration = Read-ControllerConfiguration $script:ControllerConfigurationFile
     if (Test-ExistingFile $script:ControllerStateFile) { Assert-SafePath $script:ControllerStateFile }
-    $boot = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToUniversalTime()
-    $bootUtc = $boot.ToString("yyyy-MM-ddTHH:mm:ss.fff'Z'",[Globalization.CultureInfo]::InvariantCulture)
     $health = [pscustomobject]@{
         BootUtc=$bootUtc; FirstAttemptUtc=$null; LastAttemptUtc=$null
         FirstValidContactUtc=$null; LastValidContactUtc=$null; Status='Starting'; Reason=$null; ActionDetail=$null
-        Readiness=$null; GuestObservation=$null
+        Readiness=$null; GuestObservation=$null; LtiStatus=$null
     }
     if (Test-ExistingFile $script:ControllerHealthFile) {
         Assert-SafePath $script:ControllerHealthFile
@@ -1098,6 +1106,10 @@ function Invoke-ExamLabControllerLoop {
             $health.ActionDetail = $null
             $health.Readiness = $null
             $health.GuestObservation = $null
+            if ($script:LtiClientLoaded) {
+                try { Clear-ExamLabLtiIdleProofs $bootUtc }
+                catch { $health.LtiStatus='lti-local-cleanup-pending' }
+            }
             if (-not $health.FirstAttemptUtc) { $health.FirstAttemptUtc = $health.LastAttemptUtc }
             Write-ControllerJson $script:ControllerHealthFile $health
             try {
@@ -1141,6 +1153,20 @@ function Invoke-ExamLabControllerLoop {
                     $health.ActionDetail=$_.Exception.Message
                     Write-ControllerJson $script:ControllerHealthFile $health
                 }
+                if ($script:LtiClientLoaded -and $health.Status -ceq 'Connected') {
+                    $previousLtiStatus = $health.LtiStatus
+                    try {
+                        $ltiStatus = Invoke-ExamLabLtiClient $client $configuration $assignment $observation $snapshot.LocalGeneration $bootUtc
+                        if ($ltiStatus) { $health.LtiStatus=$ltiStatus }
+                        elseif ($assignment.mode -ceq 'normal') { $health.LtiStatus=$null }
+                    } catch {
+                        $health.LtiStatus = if ($_.Exception.Message -cmatch '\Alti-[a-z0-9-]+\z') { $_.Exception.Message }
+                            else { 'lti-local-proof-error' }
+                    }
+                    if ($health.LtiStatus -cne $previousLtiStatus) {
+                        Write-ControllerJson $script:ControllerHealthFile $health
+                    }
+                }
             } catch {
                 $health.Status = if ($_.Exception.Message -ceq 'controller-unreachable') { 'Unavailable' } else { 'Rejected' }
                 $health.Reason = $_.Exception.Message
@@ -1165,6 +1191,22 @@ if ($PSScriptRoot -eq $script:CodeRoot) {
 } else {
     . (Join-Path $PSScriptRoot 'trace/ExamLab.FileTrace.ps1')
     $script:FileTraceLoaded = $true
+}
+
+$script:LtiClientLoaded = $false
+if ($PSScriptRoot -eq $script:CodeRoot) {
+    $ltiCertificate = Join-Path $script:CodeRoot 'ExamLab.LtiCertificate.ps1'
+    $ltiClient = Join-Path $script:CodeRoot 'ExamLab.LtiClient.ps1'
+    try {
+        if ((Test-ExistingFile $ltiCertificate) -or (Test-ExistingFile $ltiClient)) {
+            Assert-SafePath $script:CodeRoot -Readable
+            Assert-SafePath $ltiCertificate -Readable
+            Assert-SafePath $ltiClient -Readable
+            . $ltiCertificate
+            . $ltiClient
+            $script:LtiClientLoaded = $true
+        }
+    } catch { Write-Warning 'Установленный обработчик сертификата Guest недоступен.' }
 }
 
 Export-ModuleMember -Function Get-ExamLabStatus,Initialize-ExamLab,Set-ExamLabMode,Invoke-ExamLabControllerLoop,Get-ExamLabControllerGuestBinding,Invoke-ExamLabFileTraceProbe,Test-ExamLabFileTraceNormal,Get-ExamLabSetupAccountIssue,Get-ExamLabGuestRosterEvidence

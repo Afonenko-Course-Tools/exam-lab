@@ -1,7 +1,7 @@
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
-$path = Join-Path $PSScriptRoot '../windows/lti/Invoke-ExamLabLtiKeyPilot.ps1'
+$path = Join-Path $PSScriptRoot '../windows/lti/ExamLab.LtiCertificate.ps1'
 $errors = $null
 $source = [Management.Automation.Language.Parser]::ParseFile($path, [ref]$null, [ref]$errors)
 if ($errors.Count) { throw ($errors | Out-String) }

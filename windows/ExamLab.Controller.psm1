@@ -486,7 +486,46 @@ function Invoke-ControllerRequest {
     } finally { $request.Dispose() }
 }
 
+function ConvertFrom-ControllerLtiCertificate([string]$Json) {
+    try {
+        $fields = Read-ControllerFlatFields $Json @('leaf', 'issuer')
+        foreach ($name in 'leaf', 'issuer') {
+            $field = $fields[$name]
+            if ($field.GetAttribute('type') -cne 'string' -or
+                $field.InnerText -cnotmatch '\A[A-Za-z0-9+/]+={0,2}\z') { throw 'invalid-field' }
+        }
+        [pscustomobject]@{
+            Leaf = [Convert]::FromBase64String($fields['leaf'].InnerText)
+            Issuer = [Convert]::FromBase64String($fields['issuer'].InnerText)
+        }
+    } catch { throw 'lti-invalid-certificate-response' }
+}
+
+function Invoke-ControllerLtiCertificate($Client, $Configuration, $Proof) {
+    $uri = [Uri]::new([Uri]$Configuration.url, '/exam/v1/lti-certificate')
+    $request = [Net.Http.HttpRequestMessage]::new([Net.Http.HttpMethod]::Post, $uri)
+    $request.Headers.Authorization = [Net.Http.Headers.AuthenticationHeaderValue]::new('Bearer', $Configuration.token)
+    $request.Headers.ConnectionClose = $true
+    $payload = [ordered]@{
+        deviceId=$Configuration.deviceId; examId=$Proof.ExamId; revision=$Proof.Revision
+        bootUtc=$Proof.BootUtc; guestSessionId=$Proof.GuestSessionId; csr=$Proof.Csr
+    }
+    $request.Content = [Net.Http.StringContent]::new(($payload | ConvertTo-Json -Compress),
+        [Text.Encoding]::UTF8, 'application/json')
+    try {
+        try { $response = $Client.SendAsync($request).GetAwaiter().GetResult() }
+        catch { throw 'lti-controller-unreachable' }
+        try {
+            if ([int]$response.StatusCode -ne 200) { throw ('lti-http-' + [int]$response.StatusCode) }
+            if (-not $response.Content.Headers.ContentType -or $response.Content.Headers.ContentType.MediaType -ine 'application/json') {
+                throw 'lti-invalid-certificate-response'
+            }
+            ConvertFrom-ControllerLtiCertificate ($response.Content.ReadAsStringAsync().GetAwaiter().GetResult())
+        } finally { $response.Dispose() }
+    } finally { $request.Dispose() }
+}
+
 Export-ModuleMember -Function Read-ControllerConfiguration,ConvertTo-ControllerAssignment,Get-ControllerUtc,
     Read-ControllerState,Write-ControllerJson,Set-ControllerResult,Compare-ControllerAssignment,Test-ControllerActiveExam,
     New-ExamLabHttpClient,Invoke-ControllerRequest,Get-ControllerConsoleLogon,Get-ControllerGuestSessionId,
-    Get-ControllerInstallReport,Test-ControllerNoGuestSession,ConvertFrom-ControllerResponse
+    Get-ControllerInstallReport,Test-ControllerNoGuestSession,ConvertFrom-ControllerResponse,Invoke-ControllerLtiCertificate

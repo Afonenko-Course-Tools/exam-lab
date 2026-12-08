@@ -5,6 +5,7 @@ import argparse
 import base64
 import hashlib
 import io
+import json
 from pathlib import Path
 import re
 import subprocess
@@ -51,6 +52,10 @@ TRACE_SOURCES = (
     "windows/trace/ExamLab.FileTrace.ps1",
     "windows/trace/windows-fileio-light.ps1",
     "windows/trace/Export-ExamLabFileTrace.ps1",
+)
+LTI_SOURCES = (
+    "windows/lti/ExamLab.LtiCertificate.ps1",
+    "windows/lti/ExamLab.LtiClient.ps1",
 )
 LEGACY_TRACE_SOURCES = (
     "tests/windows-fileio-light.ps1",
@@ -153,7 +158,17 @@ def main():
     parser.add_argument("--tools-dir", type=Path, required=True, help="Проверенные файлы для HTTPS-публикации пилота")
     parser.add_argument("--moodle-activity-url", default="", help="HTTPS-адрес открываемой ярлыком LTI-активности Moodle")
     parser.add_argument("--file-trace-exam", default="", help="Точный examId для файловой пробы этой поставки")
+    parser.add_argument("--lti-proof-origin", default="", help="Точный HTTPS origin привязки Exam Guest")
+    parser.add_argument("--lti-issuer-sha256", default="", help="SHA-256 DER выделенной CA сертификатов Exam Guest")
     args = parser.parse_args()
+    if bool(args.lti_proof_origin) != bool(args.lti_issuer_sha256):
+        parser.error("--lti-proof-origin и --lti-issuer-sha256 передаются вместе")
+    if args.lti_proof_origin:
+        origin = re.fullmatch(r"https://[a-z0-9][a-z0-9.-]*:([1-9][0-9]{0,4})", args.lti_proof_origin)
+        if not origin or int(origin[1]) == 443 or int(origin[1]) > 65535:
+            parser.error("--lti-proof-origin требует точный HTTPS origin с отдельным портом")
+        if not re.fullmatch(r"[a-fA-F0-9]{64}", args.lti_issuer_sha256):
+            parser.error("--lti-issuer-sha256 требует 64 шестнадцатеричные цифры")
     if args.file_trace_exam and not re.fullmatch(r"file-trace-[A-Za-z0-9._-]{1,53}", args.file_trace_exam):
         parser.error("--file-trace-exam требует допустимый examId с префиксом file-trace-")
     if args.moodle_activity_url and not re.fullmatch(
@@ -206,6 +221,14 @@ def main():
     revision = git("rev-parse", "--verify", "--end-of-options", f"{args.revision}^{{commit}}").decode("ascii").strip()
     trace_sources = TRACE_SOURCES if git("ls-tree", revision, "windows/trace") else LEGACY_TRACE_SOURCES
     files = {path: git("show", f"{revision}:{path}") for path in (*SOURCES, *trace_sources)}
+    if all(git("ls-tree", revision, path) for path in LTI_SOURCES):
+        files.update({path: git("show", f"{revision}:{path}") for path in LTI_SOURCES})
+        lti_configuration = None
+        if args.lti_proof_origin:
+            lti_configuration = {"proofOrigin": args.lti_proof_origin, "issuerSha256": args.lti_issuer_sha256.lower()}
+        files["windows/lti-client.json"] = json.dumps(lti_configuration).encode("utf-8")
+    elif args.lti_proof_origin:
+        parser.error("Настройка LTI требует ревизию с клиентом сертификатов Exam Guest")
     accounts_path = "windows/ExamLab.LocalAccounts.ps1"
     sign_in_policy_path = "setup/ExamLabSignInPolicy.ps1"
     winrm_setup_path = "setup/Prepare-ExamLabWinRM.ps1"

@@ -376,6 +376,14 @@ try {
         $files += Copy-Source (Join-Path $PSScriptRoot ('..\windows\trace\' + $name)) (Join-Path $code $name)
     }
     foreach ($name in $codeFiles) { $files += Copy-Source (Join-Path $SourceDirectory $name) (Join-Path $code $name) }
+    $ltiConfiguration = Join-Path $SourceDirectory 'lti-client.json'
+    $ltiConfigurationTarget = Join-Path $code 'lti-client.json'
+    foreach ($name in 'ExamLab.LtiCertificate.ps1', 'ExamLab.LtiClient.ps1') {
+        $files += Copy-Source (Join-Path $SourceDirectory "lti/$name") (Join-Path $code $name)
+    }
+    if (Test-Path -LiteralPath $ltiConfiguration -PathType Leaf) {
+        $files += Copy-Source $ltiConfiguration $ltiConfigurationTarget
+    } else { $files += Copy-GeneratedSource 'null' $ltiConfigurationTarget }
     $files += Copy-GeneratedSource $fileTraceExam (Join-Path $code 'file-trace-exam.txt')
     $fileTraceLauncher = @'
 @echo off
