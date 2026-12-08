@@ -242,8 +242,11 @@ def main():
     elif args.lti_proof_origin:
         parser.error("Настройка LTI требует ревизию с клиентом сертификатов Exam Guest")
     accounts_path = "windows/ExamLab.LocalAccounts.ps1"
+    auto_logon_path = "windows/ExamLab.AutoLogon.ps1"
     sign_in_policy_path = "setup/ExamLabSignInPolicy.ps1"
     winrm_setup_path = "setup/Prepare-ExamLabWinRM.ps1"
+    if git("ls-tree", revision, auto_logon_path):
+        files[auto_logon_path] = git("show", f"{revision}:{auto_logon_path}")
     if git("ls-tree", revision, winrm_setup_path):
         files[winrm_setup_path] = git("show", f"{revision}:{winrm_setup_path}")
     local_accounts = ""

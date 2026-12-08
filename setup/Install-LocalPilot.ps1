@@ -39,7 +39,7 @@ $state = $null
 . (Join-Path $PSScriptRoot 'ExamLabMaintenance.Core.ps1')
 $sources = [Collections.Generic.List[object]]::new()
 $actions = @($examLabTaskNames | Where-Object { $_ -cne $examLabPollTask } | ForEach-Object { $_.Substring('ExamLab-Local-'.Length) })
-$codeFiles = @('ExamLab.LocalAccounts.ps1','ExamLab.Usb.psm1','ExamNetwork.psm1','ExamLab.Controller.psm1','ExamLab.psm1','exam-lab.ps1')
+$codeFiles = @('ExamLab.LocalAccounts.ps1','ExamLab.AutoLogon.ps1','ExamLab.Usb.psm1','ExamNetwork.psm1','ExamLab.Controller.psm1','ExamLab.psm1','exam-lab.ps1')
 $maintenanceFiles = @('ExamLabMaintenance.ps1', 'ExamLabMaintenance.Core.ps1', 'ExamLabRootTrust.ps1')
 $pollTask = $examLabPollTask
 $roots = @()
@@ -367,7 +367,7 @@ try {
         }
     }
     Register-ExamLabResource $ownership $code (Test-Path -LiteralPath $code)
-    foreach ($path in @((Join-Path $state 'pc.json'), $registrationFile, $probeFile)) {
+    foreach ($path in @((Join-Path $state 'pc.json'), (Join-Path $state 'autologon-owned.json'), $registrationFile, $probeFile)) {
         Register-ExamLabResource $ownership $path (Test-Path -LiteralPath $path)
     }
     Assert-SafeDirectory $code -Readable -TrackCreation

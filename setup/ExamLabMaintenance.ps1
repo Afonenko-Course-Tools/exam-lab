@@ -158,7 +158,13 @@ try {
     $pollWasEnabled = Suspend-ExamLabPolling
     if (-not $ownership.Removing) {
         try {
-            Assert-ExamLabNormalReport (Invoke-ExamLabSystemTask 'normal')
+            $normalReport = Invoke-ExamLabSystemTask 'normal'
+            Assert-ExamLabNormalReport $normalReport
+            if ($Action -ceq 'Uninstall' -and (Test-Path -LiteralPath (Join-Path $examLabStatePath 'autologon-owned.json')) -and
+                (-not $normalReport.Normal.PSObject.Properties['AutoLogon'] -or
+                    $normalReport.Normal.AutoLogon -cnotin 'NotPending','Restored')) {
+                throw 'Сначала восстановите исходный автовход с помощью local normal. Подробности в normal.log.'
+            }
             Assert-ExamLabInactive
         } catch {
             if ($pollWasEnabled -and -not $ownership.Disabled) { Start-ExamLabPolling }

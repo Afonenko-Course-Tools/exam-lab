@@ -509,17 +509,27 @@ function Get-PreparationContext([scriptblock]$Trace) {
 
 function Initialize-ExamLab([scriptblock]$Trace = {}) {
     $preflight=Get-PreparationContext $Trace
-    if ($preflight.AlreadyPrepared) { return $preflight.Status }
     # Первая проверка не считается актуальной после ожидания общего installer lock.
     & $Trace 'acquiring the local operation lock'
     $lockPath=Join-Path $script:DataRoot 'operation.lock'
     if ((Test-ExistingFile $lockPath)) { Assert-SafePath $lockPath }
     $lock=[IO.File]::Open($lockPath,'OpenOrCreate','ReadWrite','None')
+    $autoLogonMayBePaused = $false
     try {
         & $Trace 'rechecking preconditions under the operation lock'
         $preflight=Get-PreparationContext $Trace
-        if ($preflight.AlreadyPrepared) { return $preflight.Status }
         $context=$preflight.Context; $shared=$preflight.Shared
+        if ($preflight.AlreadyPrepared) {
+            if ($script:AutoLogonLoaded -and $preflight.Status.OwnSourceNormal -and (Test-ControllerNoGuestSession)) {
+                Initialize-ExamLabAutoLogonBaseline $context.Config.OrdinaryAccounts
+            }
+            return $preflight.Status
+        }
+        if (-not $script:AutoLogonLoaded) { throw 'Проверка исходного автовхода Windows недоступна.' }
+        & $Trace 'checking existing Windows automatic logon'
+        Initialize-ExamLabAutoLogonBaseline $context.Config.OrdinaryAccounts
+        $autoLogonMayBePaused = $true
+        Suspend-ExamLabAutoLogon 'Prepare'
         & $Trace 'recording preparation and local account exemptions'
         Write-Metadata $context $false $null
         foreach ($account in @($context.Config.OrdinaryAccounts)) {
@@ -541,10 +551,18 @@ function Initialize-ExamLab([scriptblock]$Trace = {}) {
         & $Trace 'verifying effective Shared PC configuration'
         $readback=Get-Status $context
         if (-not $readback.SharedPCTargetMatches -or $readback.Conflicts.Count) { throw 'SharedPC/exemptions readback не подтверждён; partial prepare без rollback.' }
+        $null = Restore-ExamLabAutoLogon -ForPreparation
+        $autoLogonMayBePaused = $false
         Write-Metadata $context $true 'normal'
         & $Trace 'saving prepared state and producing final status'
         return Get-ExamLabStatus
-    } finally { $lock.Dispose() }
+    } finally {
+        if ($autoLogonMayBePaused) {
+            try { $null = Restore-ExamLabAutoLogon -ForPreparation }
+            catch { Write-Warning 'Исходный автовход Windows требует проверки при восстановлении normal.' }
+        }
+        $lock.Dispose()
+    }
 }
 
 function Assert-ExamLabExamReady {
@@ -697,6 +715,9 @@ function Invoke-ExamLabControllerPolicyProbe {
         }
         $probe.MachineApplyStartedUtc = Get-ControllerUtc
         Write-ControllerJson $script:ControllerProbeStatusFile $probe
+        $phase = 'AutoLogon'
+        if (-not $script:AutoLogonLoaded) { throw 'Проверка исходного автовхода Windows недоступна.' }
+        Suspend-ExamLabAutoLogon 'Exam'
         $phase = 'Usb'
         $usb = Invoke-ExamLabUsbModeUnderLock -Mode exam -ConfigRevision $context.Revision -OperationLock $Lock
         if ($usb.State -cne 'Applied' -or $usb.OwnSourceEntries -ne 1 -or $usb.Conflicts.Count) { throw 'USB source readback не подтверждён.' }
@@ -748,9 +769,16 @@ function Set-ExamLabMode {
             $controller = Read-ControllerState $script:ControllerStateFile $ControllerAssignment.deviceId
             if ($controller.LocalGeneration -cne $LocalGeneration) { return }
             $change = Compare-ControllerAssignment $ControllerAssignment $controller.Assignment
-            if ($change -ceq 'repeat' -and $controller.Result -and
+            $autoLogonPending = $false
+            if ($Mode -ceq 'normal' -and $script:AutoLogonLoaded) {
+                try {
+                    $autoLogonRecord = Read-ExamLabAutoLogonRecord
+                    $autoLogonPending = $autoLogonRecord -and [bool]$autoLogonRecord.Pause
+                } catch { $autoLogonPending = $true }
+            }
+            if ($change -ceq 'repeat' -and $controller.Result -and -not $autoLogonPending -and
                 $controller.Result.reason -cnotin @('machine-preflight-failed','local-action-failed','local-normal-incomplete',
-                    'collection-stop-failed','guest-still-present')) {
+                    'collection-stop-failed','guest-still-present','autologon-restore-pending')) {
                 Restore-ExamLabControllerCollection $controller
                 return
             }
@@ -834,9 +862,20 @@ function Set-ExamLabMode {
             throw $normalFailure
         }
         $status.Normal | Add-Member -NotePropertyName Collection -NotePropertyValue $collection
+        $autoLogon = 'NotPending'
+        if ($script:AutoLogonLoaded) {
+            try { $autoLogon = Restore-ExamLabAutoLogon }
+            catch {
+                $autoLogon = 'NeedsReview'
+                Write-Warning 'Ограничения normal сняты. Исходный автовход Windows требует проверки.'
+            }
+        }
+        $status.Normal | Add-Member -NotePropertyName AutoLogon -NotePropertyValue $autoLogon
         if ($remote) {
             if ($collection.Errors.Count) {
                 Set-ControllerResult $controller 'error' 'collection-stop-failed' $false
+            } elseif ($autoLogon -ceq 'NeedsReview') {
+                Set-ControllerResult $controller 'source-applied' 'autologon-restore-pending' $false
             } elseif ($status.EffectiveMode -ceq 'normal') {
                 Set-ControllerResult $controller 'applied' '' $status.FullReady
             } else {
@@ -885,10 +924,11 @@ function Get-ExamLabActiveGuest([DateTime]$Boot) {
     if (-not $created -or $created.TimeCreated.ToUniversalTime() -lt $Boot) {
         return [pscustomobject]@{Logon=$null; Status='GuestCreationUnconfirmed'}
     }
-    return [pscustomobject]@{Logon=$logon; Status='GuestCandidate'}
+    return [pscustomobject]@{Logon=$logon; Status='GuestCandidate'; Name=$account.Name}
 }
 
 function Get-ExamLabControllerPolicyReadback($Guest) {
+    if (-not $script:AutoLogonLoaded -or (Get-ExamLabAutoLogonState) -cnotin 'disabled','not-configured') { return }
     $context = Read-Context -ObservedGuest $Guest
     $status = Get-Status $context
     $usb = $status.Components.Usb
@@ -988,6 +1028,10 @@ function Get-ExamLabControllerObservation($Configuration, $Snapshot, [DateTime]$
                         $current.AuthenticationId -eq $guest.AuthenticationId) {
                         $guestSessionId = Get-ControllerGuestSessionId $Configuration.token $BootUtc $current
                         $observation.GuestObservation = 'GuestObserved'
+                        if ($script:AutoLogonLoaded) {
+                            try { Save-ExamLabAutoLogonObservedGuest $guestCandidate.Name }
+                            catch { Write-Warning 'Параметры автовхода Windows при входе Guest не подтверждены.' }
+                        }
                     } else { $observation.GuestObservation = 'ConsoleLogonChanged' }
                 } catch { $observation.GuestObservation = 'GuestObservationUnavailable' }
             }
@@ -1005,7 +1049,7 @@ function Get-ExamLabControllerObservation($Configuration, $Snapshot, [DateTime]$
     return $observation
 }
 
-function Get-ExamLabControllerClientReport($Observation) {
+function Get-ExamLabControllerClientReport($Observation, [switch]$SupportSnapshot) {
     $installation = $null
     try {
         $reportsRoot = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'ExamLabSetupReports'
@@ -1024,6 +1068,15 @@ function Get-ExamLabControllerClientReport($Observation) {
     if ($readiness -and $readiness.machineReady) {
         $report.guestState = if ($readiness.guestSessionId) { 'present' }
             elseif (Test-ControllerNoGuestSession) { 'absent' } else { 'unknown' }
+    }
+    if ($SupportSnapshot -and $env:COMPUTERNAME -cmatch '\A[A-Za-z0-9][A-Za-z0-9-]{0,62}\z') {
+        $autoLogonState = if ($script:AutoLogonLoaded) { Get-ExamLabAutoLogonState } else { 'unknown' }
+        $consoleState = if ($report.guestState -ceq 'present') { 'guest-present' }
+            elseif ($report.guestState -ceq 'absent' -or (Test-ControllerNoGuestSession)) { 'guest-absent' }
+            else { 'unknown' }
+        $report | Add-Member -NotePropertyName support -NotePropertyValue ([pscustomobject]@{
+            computerName=$env:COMPUTERNAME; autoLogon=$autoLogonState; console=$consoleState
+        })
     }
     try {
         $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SOFTWARE\ExamLabAlertPilot')
@@ -1099,6 +1152,7 @@ function Invoke-ExamLabControllerLoop {
         }
     }
     $client = New-ExamLabHttpClient
+    $supportSnapshot = $false
     try {
         while ($true) {
             $cycle = [Diagnostics.Stopwatch]::StartNew()
@@ -1123,11 +1177,12 @@ function Invoke-ExamLabControllerLoop {
             }
             try {
                 $observation = Get-ExamLabControllerObservation $configuration $snapshot $boot $bootUtc
-                $clientReport = Get-ExamLabControllerClientReport $observation
+                $clientReport = Get-ExamLabControllerClientReport $observation -SupportSnapshot:$supportSnapshot
                 $response = Invoke-ControllerRequest $client $configuration $observation.Result $observation.Readiness `
                     -ClientReport $clientReport -ResponseEnvelope
                 $assignment = $response.Assignment
                 $null = Compare-ControllerAssignment $assignment $snapshot.Assignment
+                $supportSnapshot = $response.PSObject.Properties['SupportSnapshot'] -and $response.SupportSnapshot -eq $true
                 $health.LastValidContactUtc = Get-ControllerUtc
                 if (-not $health.FirstValidContactUtc) { $health.FirstValidContactUtc = $health.LastValidContactUtc }
                 $health.Status='Connected'
@@ -1168,6 +1223,7 @@ function Invoke-ExamLabControllerLoop {
                     }
                 }
             } catch {
+                $supportSnapshot = $false
                 $health.Status = if ($_.Exception.Message -ceq 'controller-unreachable') { 'Unavailable' } else { 'Rejected' }
                 $health.Reason = $_.Exception.Message
                 Write-ControllerJson $script:ControllerHealthFile $health
@@ -1208,5 +1264,16 @@ if ($PSScriptRoot -eq $script:CodeRoot) {
         }
     } catch { Write-Warning 'Установленный обработчик сертификата Guest недоступен.' }
 }
+
+$script:AutoLogonLoaded = $false
+try {
+    $autoLogonHelper = Join-Path $PSScriptRoot 'ExamLab.AutoLogon.ps1'
+    if ($PSScriptRoot -eq $script:CodeRoot) {
+        Assert-SafePath $script:CodeRoot -Readable
+        Assert-SafePath $autoLogonHelper -Readable
+    }
+    . $autoLogonHelper
+    $script:AutoLogonLoaded = $true
+} catch { Write-Warning 'Установленная проверка автовхода Windows недоступна.' }
 
 Export-ModuleMember -Function Get-ExamLabStatus,Initialize-ExamLab,Set-ExamLabMode,Invoke-ExamLabControllerLoop,Get-ExamLabControllerGuestBinding,Invoke-ExamLabFileTraceProbe,Test-ExamLabFileTraceNormal,Get-ExamLabSetupAccountIssue,Get-ExamLabGuestRosterEvidence
