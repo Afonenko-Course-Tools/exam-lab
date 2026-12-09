@@ -1031,8 +1031,10 @@ def support_snapshot(db, device_id, now):
             "fresh": elapsed_seconds(row["received_utc"], now) < READINESS_TIMEOUT}
 
 
-def device_display_name(support):
-    return (support.get("adminName") or support["computerName"]) if support else None
+def device_display_fields(support):
+    support = support or {}
+    computer, admin = support.get("computerName"), support.get("adminName")
+    return {"displayName": admin or computer, "computerName": computer, "adminName": admin}
 
 
 def can_recover_unstarted_exam(db, device_id, active, exam_id, support, now):
@@ -1485,7 +1487,7 @@ def teacher_command(db, uid, owner_uid, exam_id, version, action, request, now, 
             ORDER BY d.device_id""")
         return {"owner": uid == owner_uid, "places": [
             {**teacher_snapshot(db, device, exam_id, version, now, automatic_lti=automatic_lti),
-             "displayName": device_display_name(json.loads(device["support_label"] or "null"))} for device in devices
+             **device_display_fields(json.loads(device["support_label"] or "null"))} for device in devices
         ]}
     if action in ("exam", "normal"):
         selected = request["devices"]
@@ -1512,7 +1514,7 @@ def teacher_command(db, uid, owner_uid, exam_id, version, action, request, now, 
     if action == "details":
         result = teacher_snapshot(db, device, exam_id, version, now, details=True, automatic_lti=automatic_lti)
         support = support_snapshot(db, device_id, now)
-        result["displayName"] = device_display_name(support)
+        result.update(device_display_fields(support))
         if uid == owner_uid:
             result["support"] = support
             result["canRecoverNormal"] = can_recover_unstarted_exam(db, device_id, result["device"]["assignment"], exam_id, support, now)

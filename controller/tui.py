@@ -135,7 +135,11 @@ def visible_submission(row, *, manual=False):
 
 
 def place_label(row):
-    return (row or {}).get("displayName") or "Без имени"
+    row = row or {}
+    computer, admin = row.get("computerName"), row.get("adminName")
+    if computer and admin and computer.casefold() != admin.casefold():
+        return f"{computer} · {admin}"
+    return computer or admin or row.get("displayName") or "Без имени"
 
 
 def place_title(row, *, manual=False):
@@ -239,6 +243,11 @@ def place_guidance(row, exam_id, *, brief=False, owner=False, manual=False):
 
 def place_information(row, exam_id, *, compact=False, owner=False, manual=False):
     result = Text()
+    if not compact:
+        if computer := row.get("computerName"):
+            result.append(f"Компьютер · {computer}\n")
+        if admin := row.get("adminName"):
+            result.append(f"Администратор · {admin}\n")
     connection, connection_color = CONNECTION[row["connection"]]
     report, report_color = machine_report(row)
     result.append("Связь с ПК · ")
@@ -507,6 +516,7 @@ class ExamTUI(App):
         self.rows = {}
         self.shown_ids = ()
         self.columns = ()
+        self.row_heights = ()
         self.owner = False
         self.marked = set()
         self.updated = None
@@ -713,11 +723,13 @@ class ExamTUI(App):
     def table_values(self, row):
         device = row["deviceId"]
         mark = Text("✓", f"bold {GREEN}") if device in self.marked else Text("·", "dim")
-        person = Text(place_label(row), style=f"bold {HEADING}")
+        person = Text(row.get("computerName") or place_label(row), style=f"bold {HEADING}")
         student = place_student(row, manual=self.manual_placement)
         if student and row.get("sessionStudentSource") != "lti":
             person.append(" · вручную", YELLOW)
         person.append(f" · {student}" if student else " · —", style="" if student else "dim")
+        if admin := row.get("adminName"):
+            person.append(f"\nАдмин · {admin}", CYAN)
         installation_symbol, color, _ = INSTALLATION[row["installation"]["status"]]
         installation = Text(installation_symbol, color)
         version = row["installation"].get("version")
@@ -741,8 +753,10 @@ class ExamTUI(App):
         values = self.table_values(self.rows[device])
         for key, _, width in columns:
             value = values[key]
-            value.truncate(width, overflow="ellipsis")
-            yield value
+            lines = value.split("\n")
+            for line in lines:
+                line.truncate(width, overflow="ellipsis")
+            yield Text("\n").join(lines)
 
     def render_table(self):
         table = self.table
@@ -759,17 +773,19 @@ class ExamTUI(App):
         columns[1] = ("place", "ПК · Студент" if place_width >= 12 else "Место", place_width)
         widths = tuple(width for _, _, width in columns)
         ids = tuple(self.rows)
+        heights = tuple(2 if self.rows[device].get("adminName") else 1 for device in ids)
         current = self.cursor_device()
         old_index = table.cursor_row
         old_y = table.scroll_y
-        if ids != self.shown_ids or widths != self.columns:
+        if ids != self.shown_ids or widths != self.columns or heights != self.row_heights:
             table.clear(columns=True)
             for key, label, width in columns:
                 table.add_column(label, width=width, key=key)
-            for device in ids:
-                table.add_row(*self.row_cells(device, columns), key=device)
+            for device, height in zip(ids, heights):
+                table.add_row(*self.row_cells(device, columns), key=device, height=height)
             self.columns = widths
             self.shown_ids = ids
+            self.row_heights = heights
             if ids:
                 new_index = ids.index(current) if current in self.rows else min(old_index, len(ids) - 1)
                 table.move_cursor(row=new_index, scroll=False)

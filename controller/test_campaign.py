@@ -53,7 +53,7 @@ class CampaignTest(TestCase):
     def current(self):
         return self.action("details", deviceId="pc-01")
 
-    def send(self, result=None, *, guest="unknown", session=None, alert=None, install=None, boot=None, legacy=False):
+    def send(self, result=None, *, guest="unknown", session=None, alert=None, install=None, boot=None, legacy=False, support=None):
         readiness = None if result is None else {
             "revision": result["revision"], "bootUtc": boot or self.boot, "observedUtc": iso_utc(self.clock.return_value),
             "machineReady": result["outcome"] == "source-applied" and result["mode"] == "exam",
@@ -64,6 +64,8 @@ class CampaignTest(TestCase):
             body["readiness"] = readiness
         if not legacy:
             body["client"] = {"guestState": guest, "alert": alert, "installation": install}
+            if support is not None:
+                body["client"]["support"] = support
         with closing(connect(self.path)) as db, db:
             device_id, result, readiness, client = parse_poll(json.dumps(body).encode())
             return poll(db, device_id, self.token, result, readiness, client)
@@ -211,6 +213,19 @@ class CampaignTest(TestCase):
             return teacher_dispatch(self.path, owner_uid, self.version, uid, request)
         with serve_teacher(socket_path, (self.owner,), dispatch):
             asyncio.run(scenario(ExamTUI(args)))
+
+    def test_tui_displays_computer_and_administrator_in_the_same_row(self):
+        self.send(support={"computerName": "DESKTOP-13", "adminName": "PC-505-13", "autoLogon": "enabled",
+                           "console": "guest-absent"})
+
+        async def exercise(app):
+            async with app.run_test(size=(80, 24)):
+                await app.workers.wait_for_complete()
+                place = app.table.get_cell("pc-01", "place").plain
+                self.assertEqual("DESKTOP-13 · —\nАдмин · PC-505-13", place)
+                self.assertEqual("pc-01", app.cursor_device())
+
+        self.run_tui(exercise)
 
     def test_tui_mouse_group_live_keyboard_and_resize(self):
         self.action("bind", deviceId="pc-01", student="Учебный Студент")
