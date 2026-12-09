@@ -7,12 +7,15 @@ events { worker_connections 128; }
 
 http {
     access_log off;
+    geo $realip_remote_addr $exam_lab_client_allowed {
+        default 0;
+        10.0.0.0/8 1;
+    }
 
     server {
         listen 10.135.250.231:80;
         server_name 10.135.250.231;
-        WINDOWS_CLIENT_NETWORKS
-        deny all;
+        if ($exam_lab_client_allowed = 0) { return 403; }
 
         location = / {
             rewrite ^ /Start-ExamLab.cmd last;
@@ -37,7 +40,9 @@ http {
             add_header Cache-Control 'no-store';
         }
 
+        # Административная диагностика не получает клиентский допуск 10/8.
         location = /a {
+            deny all;
             limit_except GET { deny all; }
             alias /srv/exam-lab-bootstrap/Open-ExamLabDiagnostics.cmd;
             types {}

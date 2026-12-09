@@ -42,6 +42,9 @@ class CampaignTest(TestCase):
             self.token = register(db, "pc-01")
         with closing(connect(self.path)) as db, db:
             self.second_token = register(db, "pc-02")
+            db.executemany("INSERT INTO device_boots VALUES (?, ?, ?, ?)",
+                           [(device, self.boot, iso_utc(self.clock.return_value), iso_utc(self.clock.return_value))
+                            for device in ("pc-01", "pc-02")])
 
     def advance(self, seconds):
         self.clock.return_value += timedelta(seconds=seconds)
@@ -156,9 +159,9 @@ class CampaignTest(TestCase):
         self.send(install=self.installation)
         self.action("bind", deviceId="pc-01", student="Учебный Студент")
         self.action("bind", deviceId="pc-02", student="Второй Студент")
-        group = self.action("exam", devices="*")
+        group = self.action("exam", devices=["pc-01", "pc-02"])
         self.assertEqual(["pending", "pending"], [row["status"] for row in group])
-        repeat = self.action("exam", devices="*")
+        repeat = self.action("exam", devices=["pc-01", "pc-02"])
         self.assertEqual(["unchanged", "unchanged"], [row["status"] for row in repeat])
         active = self.current()["device"]["assignment"]
         self.advance(1)
@@ -195,8 +198,8 @@ class CampaignTest(TestCase):
             assign(db, "old-finished", self.exam)
         with closing(connect(self.path)) as db, db:
             assign(db, "old-finished", None)
-        for action in ("exam", "normal"):
-            self.assertEqual(["pc-01", "pc-02"], [row["deviceId"] for row in self.action(action, devices="*")])
+        self.assertEqual([], self.action("exam", devices="*"))
+        self.assertEqual(["pc-01", "pc-02"], [row["deviceId"] for row in self.action("normal", devices="*")])
         self.assertEqual("pending", self.action("exam", devices=["old-free"])[0]["status"])
 
     def run_tui(self, scenario, owner_uid=None, *, file_trace_exam=None, manual_pilot=False, observe=None):
@@ -659,9 +662,10 @@ class CampaignTest(TestCase):
         self.advance(46)
         self.send(stopped)
         self.assertEqual("overridden", self.current()["reportStatus"])
-        self.assertEqual("unchanged", self.action("exam", devices=["pc-01"])[0]["status"])
-        self.assertEqual("pending", self.action("exam", exam="java-next", devices=["pc-01"])[0]["status"])
-        self.assertEqual("java-next", self.send(stopped)["examId"])
+        self.assertEqual("pending", self.action("exam", devices=["pc-01"])[0]["status"])
+        restarted = self.send(stopped)
+        self.assertEqual(self.exam, restarted["examId"])
+        self.assertGreater(restarted["revision"], stopped["revision"])
 
     def test_installation_freshness_and_server_pinned_version(self):
         self.send(install=self.installation)

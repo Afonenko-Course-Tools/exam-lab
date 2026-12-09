@@ -83,18 +83,21 @@ if ($errors.Count) { throw ($errors | Out-String) }
         $service.Status='Running'
     }
     function Save-InstallReport($Name,$Value) { $reports.Add($Value) }
+    $failed=$false
+    try { Start-PilotSharedPCService } catch { $failed=$_.Exception.Message -like '*disabled*' }
+    Assert-Expected ($failed -and $service.StartType -eq 'Disabled' -and $service.Status -eq 'Stopped') $true 'сохранения disabled MDM prerequisite'
+    $service.StartType='Manual'
     Start-PilotSharedPCService
-    Assert-Expected ($reports[-1].PreviousStartType -eq 'Disabled' -and
-        $reports[-1].StartType -eq 'Manual' -and $reports[-1].Status -eq 'Running') $true 'восстановления MDM'
-    $service.StartType='Disabled'
+    Assert-Expected ($reports[-1].PreviousStartType -eq 'Manual' -and
+        $reports[-1].StartType -eq 'Manual' -and $reports[-1].Status -eq 'Running') $true 'штатного запуска demand MDM'
     $service.Status='Stopped'
     $service.Fail=$true
     $failed=$false
     try { Start-PilotSharedPCService } catch { $failed=$_.Exception.Message -ceq 'Simulated service failure.' }
-    $restored = $reports[-1].StartType -eq 'Disabled' -and $reports[-1].Status -eq 'Stopped'
-    Assert-Expected ($failed -and $restored) $true 'возврата исходного типа запуска при отказе службы'
+    Assert-Expected ($failed -and $service.StartType -eq 'Manual' -and $service.Status -eq 'Stopped') $true 'сохранения настройки при отказе службы'
+
 }
-'PASS: восстановление отключённой службы Shared PC и сохранение результата.'
+'PASS: Shared PC service prerequisite retains StartType; demand start and failure reported.'
 
 & {
     foreach ($name in 'Read-PilotGuestAuditSetting', 'Get-PilotGuestAuditState', 'Enable-PilotGuestAudit', 'Test-LocalInstallation') {
@@ -121,6 +124,11 @@ if ($errors.Count) { throw ($errors | Out-String) }
             if ($audit.FailureCode) { $script:LASTEXITCODE = $audit.FailureCode; return }
             $audit.Setting = if ($null -ne $audit.ForceSetting) { $audit.ForceSetting } else { ($audit.Setting -band 2) -bor 1 }
         } else { throw "Неожиданный вызов auditpol: $args" }
+    }
+    $captures = [Collections.Generic.List[object]]::new()
+    function Save-ExamLabSettingChange($Id,$Before,$Applied) {
+        if ($Id -cne 'Audit.UserAccountManagement' -or $Before.Value -ne $audit.Setting -or $Applied.Value -ne (($audit.Setting -band 2) -bor 1)) { throw 'Unexpected audit capture.' }
+        $captures.Add($Id)
     }
     function Add-ExamLabInstallResidual { $audit.Residuals++ }
     function Save-InstallReport($Name,$Value) { $audit.Report = $Value }
@@ -166,6 +174,7 @@ if ($errors.Count) { throw ($errors | Out-String) }
         Assert-Expected ($failed -and $audit.Writes -eq 3) $true 'отказа от чтения незащищённой политики'
         [IO.File]::Delete($auditPolicyPath)
 
+        if (-not $captures.Count) { throw 'Audit mutation lacks ownership capture.' }
         $audit.Setting = 2
         $audit.FailureCode = 5
         $failed = $false

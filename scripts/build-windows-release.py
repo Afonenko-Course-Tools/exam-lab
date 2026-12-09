@@ -9,6 +9,7 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import sys
 import textwrap
 from urllib.parse import urlsplit
 import zipfile
@@ -184,7 +185,7 @@ def main():
     parser.add_argument("--check-launcher", type=Path, help="Путь к Check-ExamLab.cmd для запуска только Check")
     parser.add_argument("--check-script-base-url", default="", help="Адрес каталога сценариев Check по HTTP или HTTPS")
     parser.add_argument("--controller-ca", type=Path, required=True, help="Публичный CA контроллера в DER")
-    parser.add_argument("--squid-ca", type=Path, required=True, help="Публичный CA Squid в DER")
+    parser.add_argument("--squid-ca", type=Path, help="Устаревший аргумент; не используется, CA Squid не импортируется")
     parser.add_argument("--tools-dir", type=Path, required=True, help="Проверенные файлы для HTTPS-публикации пилота")
     parser.add_argument("--moodle-activity-url", default="", help="HTTPS-адрес открываемой ярлыком LTI-активности Moodle")
     parser.add_argument("--file-trace-exam", default="", help="Точный examId для файловой пробы этой поставки")
@@ -192,15 +193,18 @@ def main():
     parser.add_argument("--lti-issuer-sha256", default="", help="SHA-256 DER выделенной CA сертификатов Exam Guest")
     parser.add_argument("--lti-issuer-certificate", type=Path, help="Публичный DER сертификат выделенной CA Exam Guest")
     parser.add_argument("--recovery-encryption-key", type=Path, help="Публичный RSA-3072 DER для аварийных паролей")
-    parser.add_argument("--recovery-ssh-key", type=Path, help="Публичный ключ Ed25519 оператора")
+    parser.add_argument("--recovery-ssh-key", type=Path, required=True, help="Публичный ключ Ed25519 оператора")
     args = parser.parse_args()
-    if bool(args.recovery_encryption_key) != bool(args.recovery_ssh_key):
-        parser.error("Ключи хранения и SSH передаются вместе")
+    if args.squid_ca is not None:
+        print("--squid-ca устарел и игнорируется: CA Squid не читается и не импортируется.", file=sys.stderr)
+    try:
+        recovery_ssh_key = read_recovery_ssh_key(args.recovery_ssh_key)
+    except (ValueError, OSError) as exc:
+        parser.error(str(exc))
     recovery_key = None
     if args.recovery_encryption_key:
         try:
             recovery_key = read_recovery_public_key(args.recovery_encryption_key)
-            recovery_ssh_key = read_recovery_ssh_key(args.recovery_ssh_key)
         except (ValueError, OSError, subprocess.CalledProcessError) as exc:
             parser.error(str(exc))
     if len({bool(args.lti_proof_origin), bool(args.lti_issuer_sha256), bool(args.lti_issuer_certificate)}) != 1:
@@ -249,7 +253,6 @@ def main():
             parser.error("--check-script-base-url: неверный номер порта")
     try:
         certificate = read_root(args.controller_ca)
-        squid_certificate = read_root(args.squid_ca)
     except (ValueError, OSError, subprocess.CalledProcessError) as exc:
         parser.error(str(exc))
     base = args.base_url.rstrip("/")
@@ -292,8 +295,13 @@ def main():
         files[auto_logon_path] = git("show", f"{revision}:{auto_logon_path}")
     if git("ls-tree", revision, winrm_setup_path):
         files[winrm_setup_path] = git("show", f"{revision}:{winrm_setup_path}")
+    for path in ("setup/Prepare-ExamLabOpenSSH.ps1",):
+        if not git("ls-tree", revision, path):
+            parser.error(f"Выбранная ревизия не содержит {path}")
+        files[path] = git("show", f"{revision}:{path}")
+    files["setup/recovery-operator.pub"] = recovery_ssh_key
     if recovery_key:
-        for path in ("setup/ExamLabRecoveryAccount.ps1", "setup/Prepare-ExamLabOpenSSH.ps1"):
+        for path in ("setup/ExamLabRecoveryAccount.ps1",):
             if not git("ls-tree", revision, path):
                 parser.error(f"Выбранная ревизия не содержит {path}")
             files[path] = git("show", f"{revision}:{path}")
@@ -375,7 +383,7 @@ def main():
     load_roots = "\n    ".join(
         "$examLabStartCertificates.Add((ConvertFrom-PinnedRoot "
         f"([Convert]::FromBase64String('{base64.b64encode(cert).decode('ascii')}')) '{sha256(cert)}'))"
-        for cert in (certificate, squid_certificate)
+        for cert in (certificate,)
     )
     entrypoint = git("show", f"{revision}:setup/Start-ExamLab.ps1.in").decode("utf-8-sig")
     entrypoint = fill_template(entrypoint, {

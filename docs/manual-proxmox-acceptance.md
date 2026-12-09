@@ -60,7 +60,8 @@
      --launcher "$launcher_dir/Start-ExamLab.cmd" --tools-dir "$tools_dir" \
      --check-launcher "$launcher_dir/Check-ExamLab.cmd" \
      --check-script-base-url 'http://10.135.250.231/c-release' \
-     --controller-ca "$controller_ca_der" --squid-ca "$squid_ca_der" \
+     --controller-ca "$controller_ca_der" \
+     --recovery-ssh-key "$windows_ssh_operator_public_key" \
      --moodle-activity-url 'https://moodle.exam-server-20261119.test:21643/mod/lti/view.php?id=2'
    ```
 

@@ -290,9 +290,13 @@ public sealed class ExamLabConsoleLogon {
         }
     }
 
+    public static bool HasNoInteractiveSessions() {
+        return InspectGuestSessions(null, null, true) == GuestSessionState.Absent;
+    }
+
     private enum GuestSessionState { Unknown, Present, Absent, Allowed }
 
-    private static GuestSessionState InspectGuestSessions(ExamLabConsoleLogon allowedGuest, string allowedName) {
+    private static GuestSessionState InspectGuestSessions(ExamLabConsoleLogon allowedGuest, string allowedName, bool allUsers = false) {
         IntPtr entries;
         uint count;
         bool ok = WTSEnumerateSessionsW(IntPtr.Zero, 0, 1, out entries, out count);
@@ -302,13 +306,14 @@ public sealed class ExamLabConsoleLogon {
             int entrySize = Marshal.SizeOf(typeof(SessionEntry));
             for (int i = 0; i < count; i++) {
                 SessionEntry entry = (SessionEntry)Marshal.PtrToStructure(IntPtr.Add(entries, i * entrySize), typeof(SessionEntry));
-                if (entry.SessionId == 0 || entry.State == WTSListen) continue;
+                if (entry.SessionId == 0 || entry.State == WTSListen || (allUsers && entry.State > WTSListen)) continue;
                 IntPtr buffer;
                 uint bytes;
                 ok = WTSQuerySessionInformationW(IntPtr.Zero, entry.SessionId, WTSUserName, out buffer, out bytes);
                 try {
                     if (!ok || buffer == IntPtr.Zero || bytes < 2 || bytes > 1024 || bytes % 2 != 0) return GuestSessionState.Unknown;
                     string user = Marshal.PtrToStringUni(buffer, (int)bytes / 2 - 1);
+                    if (allUsers && !String.IsNullOrEmpty(user)) return GuestSessionState.Present;
                     if (user.StartsWith("shpctac", StringComparison.OrdinalIgnoreCase)) {
                         if (allowedGuest == null || seenAllowedGuest || entry.SessionId != allowedGuest.SessionId ||
                             entry.State != WTSActive || !String.Equals(user, allowedName, StringComparison.Ordinal)) return GuestSessionState.Present;
@@ -344,6 +349,18 @@ function Test-ControllerNoGuestSession($ObservedGuest, [string]$ObservedGuestNam
         if ($ObservedGuest) { return [ExamLabConsoleLogon]::HasNoGuestSession($ObservedGuest, $ObservedGuestName) }
         return [ExamLabConsoleLogon]::HasNoGuestSession()
     } catch { return $false }
+}
+
+function Test-ControllerNoInteractiveSessions {
+    try {
+        Initialize-ControllerConsoleApi
+        return [ExamLabConsoleLogon]::HasNoInteractiveSessions()
+    } catch { return $false }
+}
+
+function Get-ControllerExamAdmissionBlockReason {
+    if (-not (Test-ControllerNoGuestSession)) { return 'guest-still-present' }
+    if (-not (Test-ControllerNoInteractiveSessions)) { return 'ordinary-session-present' }
 }
 
 function Get-ControllerGuestSessionPresence {
@@ -517,6 +534,15 @@ function Invoke-ControllerRequest {
                 $adminLabel = $response.Headers.Contains('X-ExamLab-Admin-Label') -and
                     (@($response.Headers.GetValues('X-ExamLab-Admin-Label')) -join ',') -ceq '1'
                 Add-Member -InputObject $envelope -NotePropertyName AdminLabel -NotePropertyValue $adminLabel
+                $assignmentBoot = $null
+                if ($response.Headers.Contains('X-ExamLab-Assignment-Boot')) {
+                    $assignmentBoot = @($response.Headers.GetValues('X-ExamLab-Assignment-Boot')) -join ','
+                    $parsedBoot = [DateTime]::MinValue
+                    if (-not [DateTime]::TryParseExact($assignmentBoot, "yyyy-MM-ddTHH:mm:ss.fff'Z'",
+                        [Globalization.CultureInfo]::InvariantCulture,
+                        [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$parsedBoot)) { throw 'invalid-assignment-boot' }
+                }
+                Add-Member -InputObject $envelope -NotePropertyName AssignmentBootUtc -NotePropertyValue $assignmentBoot
                 return $envelope
             }
             ConvertTo-ControllerAssignment $body $Configuration.deviceId
@@ -566,4 +592,4 @@ function Invoke-ControllerLtiCertificate($Client, $Configuration, $Proof) {
 Export-ModuleMember -Function Read-ControllerConfiguration,ConvertTo-ControllerAssignment,Get-ControllerUtc,
     Read-ControllerState,Write-ControllerJson,Set-ControllerResult,Compare-ControllerAssignment,Test-ControllerActiveExam,
     New-ExamLabHttpClient,Invoke-ControllerRequest,Get-ControllerConsoleLogon,Get-ControllerGuestSessionId,
-    Get-ControllerInstallReport,Test-ControllerNoGuestSession,Get-ControllerGuestSessionPresence,Test-ControllerNormalPending,ConvertFrom-ControllerResponse,Invoke-ControllerLtiCertificate
+    Get-ControllerInstallReport,Test-ControllerNoGuestSession,Test-ControllerNoInteractiveSessions,Get-ControllerExamAdmissionBlockReason,Get-ControllerGuestSessionPresence,Test-ControllerNormalPending,ConvertFrom-ControllerResponse,Invoke-ControllerLtiCertificate

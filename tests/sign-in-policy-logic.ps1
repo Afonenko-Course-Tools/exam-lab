@@ -1,4 +1,4 @@
-$ErrorActionPreference = 'Stop'
+﻿$ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2
 . (Join-Path $PSScriptRoot '../setup/ExamLabSignInPolicy.ps1')
 
@@ -36,6 +36,11 @@ function Assert-ExamLabProtectedPath($Path) {
 }
 function Get-AuthenticodeSignature($LiteralPath) {
     [pscustomobject]@{ Status='Valid'; SignerCertificate=[pscustomobject]@{ Subject='O=Microsoft Corporation' } }
+}
+$script:capturedSettings = @()
+function Save-ExamLabSettingChange($Id,$Before,$Applied) {
+    if ($Id -cnotin 'SignIn.LocalPolicy','SignIn.DontDisplayLastUserName' -or $Applied.Value -ne 0 -or -not $Applied.Present) { throw 'Unexpected sign-in capture.' }
+    $script:capturedSettings += [pscustomobject]@{Id=$Id;Before=$Before;Applied=$Applied}
 }
 function Add-ExamLabInstallResidual {}
 function Save-InstallReport($Name, $Value) {
@@ -142,3 +147,5 @@ try {
     [IO.Directory]::Delete($stage, $true)
 }
 'PASS: targeted machine policy, source and effective readback, and idempotent Apply (mock Windows commands).'
+
+if (@($script:capturedSettings | Where-Object Id -ceq 'SignIn.LocalPolicy').Count -eq 0 -or @($script:capturedSettings | Where-Object Id -ceq 'SignIn.DontDisplayLastUserName').Count -eq 0) { throw 'Sign-in writes were not captured.' }

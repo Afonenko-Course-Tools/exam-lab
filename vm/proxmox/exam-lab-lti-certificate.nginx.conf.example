@@ -1,5 +1,7 @@
+# Требуется общий http geo exam-lab-client-network.nginx.conf.example.
 # Подключается в действующий TLS-сервер контроллера после проверки выдачи.
 location = /exam/v1/lti-certificate {
+    if ($exam_lab_client_allowed = 0) { return 403; }
     limit_except POST { deny all; }
     access_log off;
 

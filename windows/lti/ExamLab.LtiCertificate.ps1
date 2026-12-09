@@ -167,13 +167,15 @@ function Install-LtiPilotGuestCertificate($State, $Guest, $Certificate, $Issuer,
             pattern=$Origin; filter=[ordered]@{ ISSUER=@{ CN=$issuerName }; SUBJECT=@{ CN='ExamLab Guest' } }
         } | ConvertTo-Json -Compress -Depth 4
         $hash = Get-LtiPilotCertificateHash $Certificate
+        $previousHash = if ($State.PSObject.Properties['PreviousCertificateSha256']) { $State.PreviousCertificateSha256 }
+        if ($previousHash -and $previousHash -cnotmatch '\A[A-F0-9]{64}\z') { throw 'lti-previous-certificate-invalid' }
         $store = [ExamLabLtiKeyPilot]::OpenGuestPersonalStore($Guest.GuestSid)
         foreach ($candidate in $store.Certificates) {
             try {
                 $nameType = [Security.Cryptography.X509Certificates.X509NameType]::SimpleName
                 if ($candidate.GetNameInfo($nameType, $true) -ieq $issuerName -and
                     $candidate.GetNameInfo($nameType, $false) -ieq 'ExamLab Guest' -and
-                    (-not $State.CertificateSha256 -or (Get-LtiPilotCertificateHash $candidate) -cne $State.CertificateSha256)) {
+                    ((Get-LtiPilotCertificateHash $candidate) -cnotin @($State.CertificateSha256, $previousHash))) {
                     throw 'В профиле Guest есть другой сертификат, подходящий под фильтр пробы Edge.'
                 }
             } finally { $candidate.Dispose() }
@@ -185,8 +187,8 @@ function Install-LtiPilotGuestCertificate($State, $Guest, $Certificate, $Issuer,
                     $policy.GetValue('1') -cne $State.PolicyValue)) { throw 'В профиле Guest есть другая политика Edge.' }
             } finally { $policy.Dispose() }
         }
-        if ($State.CertificateSha256 -and ($State.CertificateSha256 -cne $hash -or $State.PolicyValue -cne $policyValue)) {
-            throw 'В пробе уже записан другой сертификат или адрес Edge.'
+        if ($State.CertificateSha256 -and $State.PolicyValue -cne $policyValue) {
+            throw 'В пробе уже записан другой адрес Edge.'
         }
         $key = [Security.Cryptography.CngKey]::Open($State.KeyName, $Provider, $OpenOptions)
         try {
@@ -195,6 +197,9 @@ function Install-LtiPilotGuestCertificate($State, $Guest, $Certificate, $Issuer,
             try {
                 $associated = [Security.Cryptography.X509Certificates.RSACertificateExtensions]::CopyWithPrivateKey($Certificate, $rsa)
                 try {
+                    if ($State.CertificateSha256 -and $State.CertificateSha256 -cne $hash) {
+                        Add-Member -InputObject $State -NotePropertyName PreviousCertificateSha256 -NotePropertyValue $State.CertificateSha256 -Force
+                    }
                     $State.CertificateSha256 = $hash
                     $State.PolicyValue = $policyValue
                     Write-ControllerJson $StatePath $State
@@ -212,6 +217,14 @@ function Install-LtiPilotGuestCertificate($State, $Guest, $Certificate, $Issuer,
                             }
                         } finally { if ($readback) { $readback.Dispose() } }
                     } finally { foreach ($entry in $stored) { $entry.Dispose() } }
+                    if ($State.PSObject.Properties['PreviousCertificateSha256'] -and $State.PreviousCertificateSha256) {
+                        foreach ($entry in $store.Certificates) {
+                            try { if ((Get-LtiPilotCertificateHash $entry) -ceq $State.PreviousCertificateSha256) { $store.Remove($entry) } }
+                            finally { $entry.Dispose() }
+                        }
+                        $State.PreviousCertificateSha256 = $null
+                        Write-ControllerJson $StatePath $State
+                    }
                     $policy = $hive.CreateSubKey($PolicyPath)
                     try {
                         $policy.SetValue('1', $policyValue, 'String')
@@ -237,9 +250,14 @@ function Remove-LtiPilotGuestCertificate($State, [string]$PolicyPath) {
     $hive.Dispose()
     $store = [ExamLabLtiKeyPilot]::OpenGuestPersonalStore($State.GuestSid)
     try {
+        $ownedHashes = @($State.CertificateSha256)
+        if ($State.PSObject.Properties['PreviousCertificateSha256'] -and $State.PreviousCertificateSha256) {
+            if ($State.PreviousCertificateSha256 -cnotmatch '\A[A-F0-9]{64}\z') { throw 'lti-previous-certificate-invalid' }
+            $ownedHashes += $State.PreviousCertificateSha256
+        }
         foreach ($candidate in $store.Certificates) {
             try {
-                if ((Get-LtiPilotCertificateHash $candidate) -ceq $State.CertificateSha256) { $store.Remove($candidate) }
+                if ((Get-LtiPilotCertificateHash $candidate) -cin $ownedHashes) { $store.Remove($candidate) }
             } finally { $candidate.Dispose() }
         }
     } finally { $store.Dispose() }
@@ -265,6 +283,7 @@ function Remove-LtiPilotProof($State, [string]$PolicyPath, [string]$StatePath, $
     }
     if ($RetainRecord) {
         $State.CertificateSha256 = $null
+        if ($State.PSObject.Properties['PreviousCertificateSha256']) { $State.PreviousCertificateSha256 = $null }
         $State.PolicyValue = $null
         Write-ControllerJson $StatePath $State
     } else { [IO.File]::Delete($StatePath) }

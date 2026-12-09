@@ -22,7 +22,7 @@ from server import (
     MAX_RECOVERY_BODY, RECOVERY_CIPHERTEXT_BYTES, RECOVERY_KEY_PATH,
     DiagnosticEnrollment, DiagnosticStore, EnrollmentSlot, GuestCertificateIssuer, PollHandler, WazuhEnrollment, WazuhEnrollmentError,
     assign, bind_lti_certificate, confirm_guest, connect, enrollment_receipt,
-    iso_utc, parse_utc, read_teacher_proxy_token, readiness_table, register, revoke_lti_certificate,
+    iso_utc, migrate_assignment_history, parse_utc, read_teacher_proxy_token, readiness_table, register, revoke_lti_certificate,
     status, teacher_dispatch, utc_now,
 )
 from teacher_access import MAX_TEACHER_REQUEST, serve_teacher
@@ -36,6 +36,8 @@ class ControllerTest(unittest.TestCase):
         with closing(connect(self.path, create=True)) as db, db:
             db.executescript(SCHEMA)
             self.token = register(db, "pc-01")
+            db.execute("INSERT INTO exam_windows (exam_id, started_utc, ends_utc, ended_utc) VALUES (?, ?, ?, NULL)",
+                       ("exam-a", "2026-01-01T00:00:00.000Z", "2027-01-01T00:00:00.000Z"))
         self.start_server()
         self.addCleanup(self.stop_server)
 
@@ -59,6 +61,7 @@ class ControllerTest(unittest.TestCase):
             client.request("POST", path, payload, headers)
             response = client.getresponse()
             self.assertEqual("no-store", response.getheader("Cache-Control"))
+            self.response_headers = dict(response.getheaders())
             body = response.read()
             return response.status, json.loads(body) if body else None
 
@@ -151,6 +154,10 @@ class ControllerTest(unittest.TestCase):
 
     def assign(self, exam_id):
         with closing(connect(self.path)) as db, db:
+            now = __import__("server").utc_now()
+            db.execute("INSERT OR IGNORE INTO device_boots VALUES (?, ?, ?, ?)",
+                       ("pc-01", iso_utc(now - timedelta(seconds=15)), iso_utc(now), iso_utc(now)))
+            db.commit()
             return assign(db, "pc-01", exam_id)
 
     def status(self, device_id="pc-01"):
@@ -167,6 +174,12 @@ class ControllerTest(unittest.TestCase):
         return clock.start()
 
     def teacher(self, action, *, exam_id="exam-a", automatic_lti_exams=(), **fields):
+        if action == "exam":
+            with closing(connect(self.path)) as db, db:
+                now = __import__("server").utc_now()
+                for row in db.execute("SELECT device_id FROM devices").fetchall():
+                    db.execute("INSERT OR IGNORE INTO device_boots VALUES (?, ?, ?, ?)",
+                               (row["device_id"], iso_utc(now - timedelta(seconds=15)), iso_utc(now), iso_utc(now)))
         return teacher_dispatch(self.path, 10, "test-release", 20, {
             "action": action, "examId": exam_id, "version": "test-release", **fields,
         }, automatic_lti_exams=automatic_lti_exams)
@@ -340,6 +353,14 @@ class ControllerTest(unittest.TestCase):
             issued, retry = list(pool.map(send, [request, request]))
         self.assertEqual(200, issued[0])
         self.assertEqual(issued, retry)
+        # Pending admission cannot keep fetching its old certificate after the deadline.
+        with closing(connect(self.path)) as db, db:
+            end = db.execute("SELECT ends_utc FROM exam_windows WHERE exam_id = 'exam-a'").fetchone()[0]
+            db.execute("UPDATE exam_windows SET ends_utc = ? WHERE exam_id = 'exam-a'", (iso_utc(clock.return_value),))
+        self.assertEqual(409, send(request)[0])
+        # Restore the fixture's open window for the separate identity/renewal checks below.
+        with closing(connect(self.path)) as db, db:
+            db.execute("UPDATE exam_windows SET ends_utc = ? WHERE exam_id = 'exam-a'", (end,))
         leaf = x509.load_der_x509_certificate(base64.b64decode(issued[1]["leaf"]))
         self.assertEqual(ca, x509.load_der_x509_certificate(base64.b64decode(issued[1]["issuer"])))
         leaf.verify_directly_issued_by(ca)
@@ -355,6 +376,33 @@ class ControllerTest(unittest.TestCase):
         cert_id = f"{self.server.lti_issuer.issuer_id}:{serial}"
         self.assertEqual(204, self.post_lti(self.lti_payload(cert_id, "a", "Студент Moodle")))
         self.assertEqual("Студент Moodle", self.teacher("details", deviceId="pc-01")["sessionStudent"])
+        clock.return_value += timedelta(minutes=13)
+        report = {**report, "observedUtc": iso_utc(clock.return_value)}
+        self.observe_guest(clock, report, first, "present")
+        renewed_status, renewed = send(request)
+        self.assertEqual(200, renewed_status)
+        self.assertNotEqual(issued[1]["leaf"], renewed["leaf"])
+        renewed_leaf = x509.load_der_x509_certificate(base64.b64decode(renewed["leaf"]))
+        self.assertEqual(guest_key.public_key(), renewed_leaf.public_key())
+        self.assertEqual("Студент Moodle", self.teacher("details", deviceId="pc-01")["sessionStudent"])
+        self.assertEqual((200, renewed), send(request))
+        # Старый TLS-сертификат остаётся пригодным до его исходного срока.
+        self.assertEqual(204, self.post_lti(self.lti_payload(cert_id, "a", "Студент Moodle")))
+        self.teacher("end-exam")
+        self.assertEqual(409, self.post_lti(self.lti_payload(cert_id, "a", "Студент Moodle")))
+        clock.return_value += timedelta(minutes=13)
+        report = {**report, "observedUtc": iso_utc(clock.return_value)}
+        self.observe_guest(clock, report, first, "present")
+        after_end_status, after_end = send(request)
+        self.assertEqual(200, after_end_status)
+        self.assertNotEqual(renewed["leaf"], after_end["leaf"])
+        self.assertEqual("Студент Moodle", self.teacher("details", deviceId="pc-01")["sessionStudent"])
+        # Новое назначение/сертификат после окончания запрещены, продление verified сохранено.
+        new_guest = {**first, "guestSessionId": "late-guest"}
+        clock.return_value += timedelta(seconds=1)
+        self.observe_guest(clock, report, new_guest, "present")
+        self.assertEqual(409, send({**request, "guestSessionId": "late-guest"})[0])
+        self.observe_guest(clock, report, first, "present")
         clock.return_value += timedelta(seconds=1)
         self.observe_guest(clock, report, first, "absent")
         self.assertEqual(409, send(request)[0])
@@ -678,16 +726,17 @@ class ControllerTest(unittest.TestCase):
         recovered = self.teacher("details", deviceId="pc-01")
         self.assertTrue(recovered["canReturnToNormal"])
         self.assertIsNone(recovered["normalTarget"])
-        self.assertEqual("unchanged", self.teacher("exam", devices=["pc-01"])[0]["status"])
+        self.assertTrue(recovered["canReturnToNormal"])
         clock.return_value += timedelta(seconds=1)
         self.assertEqual(200, self.poll({**applied, "observedUtc": iso_utc(clock.return_value)})[0])
         self.assertEqual("overridden", self.status()["latestReport"]["outcome"])
         self.assertEqual(200, self.poll(override)[0])
         self.assertEqual("pending", self.teacher("normal", devices=["pc-01"])[0]["status"])
         self.assertEqual("normal", self.poll(override)[1]["mode"])
-        self.assertEqual("blocked", self.teacher("exam", devices=["pc-01"])[0]["status"])
-        self.assertEqual("pending", self.teacher("exam", exam_id="exam-b", devices=["pc-01"])[0]["status"])
-        self.assertEqual("exam-b", self.poll(override)[1]["examId"])
+        self.assertEqual("pending", self.teacher("exam", devices=["pc-01"])[0]["status"])
+        reassigned = self.poll(override)[1]
+        self.assertEqual("exam-a", reassigned["examId"])
+        self.assertGreater(reassigned["revision"], active["revision"])
 
     def test_teacher_socket_accepts_full_group_and_rejects_oversized_request(self):
         device_ids = [f"pc-{number:061d}" for number in range(100)]
@@ -728,14 +777,31 @@ class ControllerTest(unittest.TestCase):
         self.assertEqual(2, exam["revision"])
         self.assertEqual(exam, self.assign("exam-a"))
         self.assertEqual((200, {"deviceId": "pc-01", **exam}), self.poll())
+        self.assertIn("X-ExamLab-Assignment-Boot", self.response_headers)
         self.assertEqual(3, self.assign(None)["revision"])
         self.assertEqual(3, self.assign(None)["revision"])
-        with self.assertRaises(ValueError):
-            self.assign("exam-a")
+        self.assertEqual(4, self.assign("exam-a")["revision"])
         self.stop_server()
         self.start_server()
-        self.assertEqual(3, self.poll()[1]["revision"])
-        self.assertEqual(4, self.assign("exam-b")["revision"])
+        self.assertEqual(4, self.poll()[1]["revision"])
+        self.assertEqual(5, self.assign("exam-b")["revision"])
+
+    def test_legacy_assignment_history_migration(self):
+        with closing(connect(self.path)) as db, db:
+            db.execute("DROP TABLE assignments")
+            db.execute("""CREATE TABLE assignments (
+                device_id TEXT NOT NULL REFERENCES devices(device_id),
+                revision INTEGER NOT NULL CHECK (revision BETWEEN 1 AND 2147483647),
+                exam_id TEXT, PRIMARY KEY (device_id, revision), UNIQUE (device_id, exam_id))""")
+            db.executemany("INSERT INTO assignments VALUES (?, ?, ?)",
+                           [("pc-01", 1, None), ("pc-01", 2, "exam-a"), ("pc-01", 3, None)])
+        with closing(connect(self.path)) as db:
+            migrate_assignment_history(db)
+            migrate_assignment_history(db)
+            with db:
+                self.assertEqual(4, assign(db, "pc-01", "exam-a")["revision"])
+            self.assertEqual([(1, None), (2, "exam-a"), (3, None), (4, "exam-a")],
+                             [tuple(row) for row in db.execute("SELECT revision, exam_id FROM assignments ORDER BY revision")])
 
     def test_authentication_and_token_rotation(self):
         with closing(connect(self.path)) as db, db:
@@ -776,6 +842,13 @@ class ControllerTest(unittest.TestCase):
             })
         claim = json.dumps({"claim": "f" * 64})
         proof = self.enable_teacher_panel()
+        self.assertEqual(403, self.send(claim, path=ENROLLMENT_PATH, headers=proof)[0])
+        for outside in ('9.255.255.255', '11.0.0.0', '192.168.1.1', '::1', '::ffff:10.1.2.3', '010.1.2.3'):
+            self.assertEqual(403, self.send(claim, path=ENROLLMENT_PATH, headers={
+                **proof, 'X-ExamLab-Client-Address': outside,
+                'X-Forwarded-For': '10.1.2.3', 'X-Real-IP': '10.1.2.3',
+            })[0])
+        proof['X-ExamLab-Client-Address'] = '10.1.2.3'
         self.assertEqual(404, self.send(claim, path=ENROLLMENT_PATH)[0])
         self.assertEqual((200, receipt), self.send(claim, path=ENROLLMENT_PATH, headers=proof))
         self.assertEqual(200, self.poll()[0])
@@ -797,7 +870,7 @@ class ControllerTest(unittest.TestCase):
         expires = (utc_now() + timedelta(minutes=20)).astimezone(timezone(timedelta(hours=3)))
         slot.arm(receipts, expires)
         self.assertEqual(iso_utc(expires.astimezone(timezone.utc)), json.loads(slot.state.read_text())["expiresUtc"])
-        headers = self.enable_teacher_panel()
+        headers = {**self.enable_teacher_panel(), 'X-ExamLab-Client-Address': '10.255.255.254'}
 
         def enroll(number):
             claim = json.dumps({"claim": f"{number:064x}"})
@@ -868,7 +941,7 @@ class ControllerTest(unittest.TestCase):
         self.server.db_path = path
         pilot = DiagnosticEnrollment(path.parent, url, network, wazuh)
         self.server.diagnostic_enrollment = pilot
-        headers = self.enable_teacher_panel()
+        headers = {**self.enable_teacher_panel(), 'X-ExamLab-Client-Address': '10.0.0.1'}
 
         def enroll(number, *, source_ip=None):
             claim = json.dumps({"claim": f"{number:064x}"})
@@ -884,7 +957,7 @@ class ControllerTest(unittest.TestCase):
         self.server.db_path = path
         pilot = DiagnosticEnrollment(path.parent, url, network, wazuh)
         self.server.diagnostic_enrollment = pilot
-        headers = self.enable_teacher_panel()
+        headers = {**self.enable_teacher_panel(), 'X-ExamLab-Client-Address': '10.0.0.1'}
         first = enroll(1, source_ip="127.0.0.2")
         self.assertEqual(200, first[0])
         self.assertEqual(1, wazuh.get_or_create.call_count)
@@ -1057,8 +1130,9 @@ class ControllerTest(unittest.TestCase):
         reboot["observedUtc"] = "2026-11-19T14:02:30.000Z"
         clock.return_value = parse_utc(reboot["observedUtc"])
         self.assertEqual(200, self.poll(fresh_report, readiness=reboot)[0])
-        self.assertTrue(self.status()["readiness"]["machineReady"])
+        self.assertFalse(self.status()["readiness"]["machineReady"])
         self.assertFalse(self.status()["readiness"]["guestReady"])
+        self.assertEqual("normal", self.status()["assignment"]["mode"])
 
         next_exam = self.assign("exam-b")
         self.assertEqual((200, {"deviceId": "pc-01", **next_exam}), self.poll(report, readiness=guest_b))

@@ -540,11 +540,27 @@ function Initialize-ExamLab([scriptblock]$Trace = {}) {
         Suspend-ExamLabAutoLogon 'Prepare'
         & $Trace 'recording preparation and local account exemptions'
         Write-Metadata $context $false $null
+        $settingsCore = Join-Path $script:CodeRoot 'ExamLabMaintenance.Core.ps1'
+        Assert-SafePath $settingsCore -Readable
+        . $settingsCore
         foreach ($account in @($context.Config.OrdinaryAccounts)) {
-            $key=[Microsoft.Win32.Registry]::LocalMachine.CreateSubKey('SOFTWARE\Microsoft\Windows\CurrentVersion\SharedPC\Exemptions\'+$account.Sid)
+            $exemptionPath = 'SOFTWARE\Microsoft\Windows\CurrentVersion\SharedPC\Exemptions\'+$account.Sid
+            $existingExemption = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($exemptionPath)
+            try { Save-ExamLabSharedPCExemption -Sid $account.Sid -Present ($null -ne $existingExemption) }
+            finally { if ($existingExemption) { $existingExemption.Dispose() } }
+            $key=[Microsoft.Win32.Registry]::LocalMachine.CreateSubKey($exemptionPath)
             $key.Dispose()
         }
         $instance=$shared.Instance
+        $appliedSharedPC = [ordered]@{
+            AccountModel=2; DeletionPolicy=0; EnableAccountManager=$true
+            SetEduPolicies=$false; SetPowerPolicies=$false; RestrictLocalStorage=$false; EnableSharedPCMode=$true
+        }
+        foreach ($name in $appliedSharedPC.Keys) {
+            Save-ExamLabSettingChange -Id ('SharedPC.' + $name) `
+                -Before ([pscustomobject]@{ Present=($null -ne $instance.$name); Value=$instance.$name }) `
+                -Applied ([pscustomobject]@{ Present=$true; Value=$appliedSharedPC[$name] })
+        }
         # Только выбранная подготовка; эти настройки не переключаются normal/exam.
         & $Trace 'applying Shared PC account management'
         $instance | Set-CimInstance -OperationTimeoutSec 60 -Property @{
@@ -715,11 +731,13 @@ function Invoke-ExamLabControllerPolicyProbe {
             $endpoint.Value.IP -cne $url.Host -or $endpoint.Value.Port -ne $url.Port) {
             throw 'Проба требует подтверждённой Shared PC и одинакового сетевого и регистрационного адреса контроллера.'
         }
-        $netBefore = Get-ExamNetworkStatus -Config $network.Value -ConfigRevision $context.Revision -CheckApplyHost
+        $networkConfig = if ($network) { $network.Value } else { $null }
+        $netBefore = Invoke-ExamNetworkUnderLock -Action Normal -Config $networkConfig -ConfigRevision $context.Revision -OperationLock $Lock
+        if (-not $netBefore.SourceNormal) { throw 'Снятие прежних собственных сетевых ограничений не подтверждено.' }
         $usbBefore = $status.Components.Usb
         if ($usbBefore.State -in @('Applying','Removing')) { throw 'Сначала завершите normal после частичного изменения USB.' }
-        if (-not $usbBefore.ExamAllowed -or $netBefore.ApplyBlockers.Count -or (-not $netBefore.ApplyAllowed -and -not $netBefore.EffectiveApplied)) {
-            throw ('Предварительные проверки USB/сети: ' + ((@($usbBefore.ExamBlockers) + @($netBefore.ApplyBlockers) + @($netBefore.EffectiveBlockers)) -join ' | '))
+        if (-not $usbBefore.ExamAllowed -or $netBefore.NormalBlockers.Count -or -not $netBefore.SourceNormal) {
+            throw ('Предварительные проверки USB/сети: ' + ((@($usbBefore.ExamBlockers) + @($netBefore.NormalBlockers)) -join ' | '))
         }
         $probe.MachineApplyStartedUtc = Get-ControllerUtc
         Write-ControllerJson $script:ControllerProbeStatusFile $probe
@@ -731,8 +749,8 @@ function Invoke-ExamLabControllerPolicyProbe {
         if ($usb.State -cne 'Applied' -or $usb.OwnSourceEntries -ne 1 -or $usb.Conflicts.Count) { throw 'USB source readback не подтверждён.' }
         $probe.UsbSourceReadbackUtc = Get-ControllerUtc
         $phase = 'Network'
-        $net = Invoke-ExamNetworkUnderLock -Action Apply -Config $network.Value -ConfigRevision $context.Revision -OperationLock $Lock
-        if (-not $net.EffectiveApplied) { throw 'Network ActiveStore readback не подтверждён.' }
+        $net = Invoke-ExamNetworkUnderLock -Action Normal -Config $networkConfig -ConfigRevision $context.Revision -OperationLock $Lock
+        if (-not $net.SourceNormal) { throw 'Снятие собственных сетевых ограничений не подтверждено.' }
         $probe.NetworkReadbackUtc = Get-ControllerUtc
         $probe.MachinePoliciesReadyUtc = $probe.NetworkReadbackUtc
     } catch {
@@ -786,11 +804,18 @@ function Set-ExamLabMode {
             }
             if ($change -ceq 'repeat' -and $controller.Result -and -not $autoLogonPending -and
                 $controller.Result.reason -cnotin @('machine-preflight-failed','local-action-failed','local-normal-incomplete',
-                    'collection-stop-failed','guest-still-present','autologon-restore-pending')) {
+                    'collection-stop-failed','guest-still-present','ordinary-session-present','autologon-restore-pending')) {
                 Restore-ExamLabControllerCollection $controller
                 return
             }
             if ($change -ceq 'new') {
+                # Только новая ревизия после завершённого локального normal может
+                # снять запрет старого назначения; повтор прежней ревизии не снимает его.
+                if (-not $controller.AwaitingBaseline -and $controller.LocalNormal -and
+                    $controller.LocalNormal.SourceCleanupCompleted -and
+                    $controller.LocalNormal.EffectiveMode -ceq 'normal') {
+                    $controller.StoppedExamId = $null
+                }
                 $controller.Assignment = $ControllerAssignment
                 $controller.Result = $null
                 if ($controller.AwaitingBaseline) {
@@ -808,8 +833,8 @@ function Set-ExamLabMode {
                     } else {
                         Set-ControllerResult $controller 'error' 'local-normal-incomplete' $false
                     }
-                } elseif (-not (Test-ControllerNoGuestSession)) {
-                    Set-ControllerResult $controller 'blocked' 'guest-still-present' $false
+                } elseif (($admissionBlock = Get-ControllerExamAdmissionBlockReason)) {
+                    Set-ControllerResult $controller 'blocked' $admissionBlock $false
                 } elseif (Test-ExistingFile $script:ControllerProbeOptIn) {
                     $probe = Invoke-ExamLabControllerPolicyProbe $ControllerAssignment $lock
                     if ($probe.MachinePoliciesReadyUtc) {
@@ -941,7 +966,7 @@ function Get-ExamLabControllerPolicyReadback($Guest) {
     $status = Get-Status $context
     $usb = $status.Components.Usb
     if ($status.Prepared -and $usb.State -ceq 'Applied' -and $usb.OwnSourceEntries -eq 1 -and
-        $usb.MetadataRevisionMatches -and -not $status.Conflicts.Count -and $status.Components.Network.EffectiveApplied) {
+        $usb.MetadataRevisionMatches -and -not $status.Conflicts.Count -and $status.Components.Network.SourceNormal) {
         return $context
     }
 }
@@ -1100,6 +1125,7 @@ function Get-ExamLabControllerClientReport($Observation, [switch]$SupportSnapsho
             else { Get-ControllerGuestSessionPresence }
         $support = [ordered]@{
             computerName=$env:COMPUTERNAME; autoLogon=$autoLogonState; console=$consoleState
+            usersSignedOut=[bool](Test-ControllerNoInteractiveSessions)
         }
         if ($PrimaryAdministrator) { $support.adminName = $PrimaryAdministrator }
         $sshPath = Join-Path $script:DataRoot 'recovery-ssh.json'
@@ -1158,6 +1184,23 @@ function Get-ControllerPollDelayMilliseconds([long]$ElapsedMilliseconds, [string
     return [int][Math]::Max(1000L, 15000L - $ElapsedMilliseconds)
 }
 
+function Invoke-ExamLabBootNormal([string]$BootUtc) {
+    $path = Join-Path $script:DataRoot 'controller-boot-normal.json'
+    if (Test-ExistingFile $path) {
+        Assert-SafePath $path
+        $previousBoot = [IO.File]::ReadAllText($path) | ConvertFrom-Json -DateKind String
+        if ($previousBoot.BootUtc -ceq $BootUtc -and $previousBoot.Completed -eq $true) { return }
+    }
+    # До первого HTTP новой загрузки: отменить старое назначение и восстановить
+    # собственные ограничения и настройку входа даже без контроллера.
+    $normal = Set-ExamLabMode -Mode normal
+    if ($normal.EffectiveMode -cne 'normal' -or -not $normal.Normal.SourceCleanupCompleted -or
+        $normal.Normal.Collection.Errors.Count -or $normal.Normal.AutoLogon -cnotin @('NotPending','Restored')) {
+        throw 'Восстановление normal при загрузке не подтверждено.'
+    }
+    Write-ControllerJson $path ([ordered]@{ BootUtc=$BootUtc; Completed=$true })
+}
+
 function Invoke-ExamLabControllerLoop {
     Assert-Host
     if ($PSScriptRoot -ne $script:CodeRoot) { throw 'Запустите установленную задачу опроса.' }
@@ -1166,6 +1209,15 @@ function Invoke-ExamLabControllerLoop {
     Assert-SafePath $script:DataRoot
     $boot = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToUniversalTime()
     $bootUtc = $boot.ToString("yyyy-MM-ddTHH:mm:ss.fff'Z'",[Globalization.CultureInfo]::InvariantCulture)
+    # Локальное восстановление не зависит от чтения регистрации и HTTP-init.
+    # Маркер загрузки сохраняет текущий сеанс при рестарте в той же загрузке.
+    while ($true) {
+        try { Invoke-ExamLabBootNormal $bootUtc; break }
+        catch {
+            Write-Warning ('Локальный normal при загрузке будет повторён: ' + $_.Exception.Message)
+            Start-Sleep -Milliseconds 15000
+        }
+    }
     if ($script:LtiClientLoaded) {
         try { Clear-ExamLabLtiIdleProofs $bootUtc }
         catch { Write-Warning 'Не завершена очистка локального сертификата Guest при запуске.' }
@@ -1199,6 +1251,14 @@ function Invoke-ExamLabControllerLoop {
             $health.ActionDetail = $null
             $health.Readiness = $null
             $health.GuestObservation = $null
+            try { Invoke-ExamLabBootNormal $bootUtc }
+            catch {
+                $health.Status='LocalError'; $health.Reason='boot-normal-pending'
+                $health.ActionDetail=$_.Exception.Message
+                Write-ControllerJson $script:ControllerHealthFile $health
+                Start-Sleep -Milliseconds 15000
+                continue
+            }
             if ($script:LtiClientLoaded) {
                 try { Clear-ExamLabLtiIdleProofs $bootUtc }
                 catch { $health.LtiStatus='lti-local-cleanup-pending' }
@@ -1225,9 +1285,11 @@ function Invoke-ExamLabControllerLoop {
                 $supportSnapshot = $response.PSObject.Properties['SupportSnapshot'] -and $response.SupportSnapshot -eq $true
                 $adminLabel = $response.AdminLabel
                 if ($adminLabel -and -not $adminLabelRead) {
-                    try { $primaryAdministrator = Get-ExamLabPrimaryAdministratorName }
+                    try {
+                        $primaryAdministrator = Get-ExamLabPrimaryAdministratorName
+                        if (-not [string]::IsNullOrWhiteSpace($primaryAdministrator)) { $adminLabelRead = $true }
+                    }
                     catch { Write-Warning 'Основная учётная запись администратора не подтверждена.' }
-                    $adminLabelRead = $true
                 }
                 $health.LastValidContactUtc = Get-ControllerUtc
                 if (-not $health.FirstValidContactUtc) { $health.FirstValidContactUtc = $health.LastValidContactUtc }
@@ -1239,6 +1301,9 @@ function Invoke-ExamLabControllerLoop {
                 }
                 Write-ControllerJson $script:ControllerHealthFile $health
                 try {
+                    if ($assignment.mode -ceq 'exam' -and $response.AssignmentBootUtc -cne $bootUtc) {
+                        throw 'Назначение не подтверждено для текущей загрузки Windows.'
+                    }
                     $null = Set-ExamLabMode -Mode $assignment.mode -ControllerAssignment $assignment -LocalGeneration $snapshot.LocalGeneration
                     if ($assignment.mode -ceq 'exam' -and $assignment.examId -clike 'file-trace-*') {
                         if (-not $script:FileTraceLoaded) { throw 'Установленный обработчик FileIO.light недоступен.' }

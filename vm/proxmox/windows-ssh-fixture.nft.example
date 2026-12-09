@@ -1,0 +1,9 @@
+# Только отдельный порт SSH стенда VM105 на PVE201; прочие потоки не меняются.
+# Проверить nft -c -f FILE. Применять до добавления hostfwd, после отдельной ревизии.
+# Существующую таблицу с этим именем нельзя заменять или очищать.
+table inet exam_lab_vm105_ssh_fixture {
+    chain input {
+        type filter hook input priority -100; policy accept;
+        ip daddr 10.135.250.201 tcp dport 16022 ip saddr != 10.135.250.231 drop
+    }
+}

@@ -91,6 +91,19 @@ try {
         throw 'Повтор потерял исходный ключ или CSR.'
     }
     if (Get-ExamLabLtiProofRequest $guest $path $null $null) { throw 'Повтор не ограничен по времени.' }
+    $retry.Installed = $true
+    $retry.RetryUtc = $null
+    $retry.ExpiresUtc = [DateTimeOffset]::UtcNow.AddMinutes(10).ToString('o')
+    Write-ControllerJson $path $retry
+    if (Get-ExamLabLtiProofRequest $guest $path $null $null) { throw 'Слишком раннее обновление сертификата.' }
+    $retry.ExpiresUtc = [DateTimeOffset]::UtcNow.AddMinutes(2).ToString('o')
+    Write-ControllerJson $path $retry
+    $renewal = Get-ExamLabLtiProofRequest $guest $path $null $null
+    if (-not $renewal -or $renewal.Installed -or $renewal.Retired -or
+        $renewal.KeyName -cne $proof.KeyName -or $renewal.Csr -cne $proof.Csr) {
+        throw 'Обновление должно сохранить ключ, CSR и владельца активного Guest.'
+    }
+    if (Get-ExamLabLtiProofRequest $guest $path $null $null) { throw 'Обновление обошло ограничение повторов.' }
     $retry.RetryUtc = $null
     $retry.Retired = $true
     Write-ControllerJson $path $retry

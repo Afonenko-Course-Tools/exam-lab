@@ -1,4 +1,4 @@
-$ErrorActionPreference = 'Stop'
+﻿$ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2
 
 function Read-EmbeddedPowerShell([string]$Tag) {
@@ -562,9 +562,58 @@ function Test-ReleaseSpace($ReleasePlan, [bool]$RuntimeReady, [string]$Phase) {
     return (-not @($rows | Where-Object Status -eq 'InsufficientSpace').Count)
 }
 
+# Ранний bootstrap работает до загрузки полного Maintenance Core.
+function Write-ExamLabBootstrapPrivateJson([string]$Path, $Value) {
+    Assert-ExamLabProtectedPath (Split-Path -Parent $Path)
+    if (Test-Path -LiteralPath $Path) { Assert-ExamLabProtectedPath $Path }
+    $temporary=$Path+'.'+[Guid]::NewGuid().ToString('N')+'.tmp'
+    try {
+        $bytes=[Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject $Value -Depth 8 -Compress))
+        $stream=[IO.File]::Open($temporary,'CreateNew','Write','None')
+        try {$stream.Write($bytes,0,$bytes.Length);$stream.Flush($true)} finally {$stream.Dispose()}
+        Assert-ExamLabProtectedPath $temporary
+        if ([IO.File]::Exists($Path)) {[IO.File]::Replace($temporary,$Path,[NullString]::Value)}
+        else {[IO.File]::Move($temporary,$Path)}
+    } finally {[IO.File]::Delete($temporary)}
+}
+
+function Save-ExamLabCachedDownloads($Artifacts) {
+    if (-not $admin -or $action -notin 'Apply','Prefetch') { return }
+    Assert-ExamLabProtectedPath $reports
+    $path=Join-Path $reports 'downloads-owned.json'
+    $known=@()
+    if (Test-Path -LiteralPath $path) {
+        Assert-ExamLabProtectedPath $path
+        if ((Get-Item -LiteralPath $path).Length -gt 4MB) {throw 'Unexpected download ownership size.'}
+        # Windows PowerShell 5.1 возвращает JSON-массив одним pipeline object.
+        # Присваивание + foreach перечисляет его элементы также для [], null и singleton.
+        $decoded=[IO.File]::ReadAllText($path) | ConvertFrom-Json
+        foreach ($record in $decoded) {
+            if ($null -eq $record) { continue }
+            if (-not $record.PSObject.Properties['Name'] -or
+                -not $record.PSObject.Properties['SHA256'] -or -not $record.PSObject.Properties['Bytes'] -or
+                $record.Name -cnotmatch '\A[A-Za-z0-9][A-Za-z0-9._-]+\z' -or
+                $record.SHA256 -notmatch '\A[0-9a-fA-F]{64}\z' -or [long]$record.Bytes -le 0) {
+                throw 'Invalid cached download ownership record.'
+            }
+            $known+=$record
+        }
+    }
+    foreach ($artifact in $Artifacts) {
+        if ($artifact.Name -cnotmatch '\A[A-Za-z0-9][A-Za-z0-9._-]+\z' -or
+            $artifact.SHA256 -notmatch '\A[0-9a-fA-F]{64}\z' -or [long]$artifact.Bytes -le 0) {
+            throw 'Invalid pinned download.'
+        }
+        $known=@($known | Where-Object {$_.Name -cne $artifact.Name -or $_.SHA256 -cne $artifact.SHA256})
+        $known+=[pscustomobject]@{Name=$artifact.Name;SHA256=$artifact.SHA256;Bytes=[long]$artifact.Bytes}
+    }
+    Write-ExamLabBootstrapPrivateJson $path @($known)
+}
+
 function Remove-CachedReleaseInstallers([switch]$Abandoned, [switch]$IncludePartials, [switch]$KeepCachePackages,
     [switch]$IncludeMsiAndGradle,
     [string]$ReportName = 'installer-cleanup.json') {
+    Save-ExamLabCachedDownloads $tools
     $directories = @($cache)
     if ($Abandoned) {
         $directories += @(Get-ChildItem -LiteralPath $programFiles -Directory -Force |
@@ -1067,8 +1116,9 @@ function Invoke-Bootstrap {
         Write-Host "Check report: $report"
         return 2
     }
+    if ($admin -and $action -in 'Apply','Prefetch') { Save-ExamLabCachedDownloads $tools }
     if ($clean -and $action -eq 'Check') {
-        Remove-CachedReleaseInstallers -Abandoned -IncludePartials
+        Remove-CachedReleaseInstallers -Abandoned -IncludePartials -IncludeMsiAndGradle
         if (-not (Test-PowerShellRuntime)) { throw 'PowerShell 7 x64 is needed to clean previously installed ExamLab tasks.' }
         Save-Artifact $installer
         $cleanupExit = Invoke-VerifiedInstallerEntry 'Cleanup'

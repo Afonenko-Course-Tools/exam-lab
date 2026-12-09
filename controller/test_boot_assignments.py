@@ -1,0 +1,202 @@
+"""Проверки готовой группы и отмены назначений прошлой загрузки."""
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import TestCase
+from unittest.mock import patch
+from server import SCHEMA, connect, register, poll, group_assign, assignment_boot, parse_utc, iso_utc, assign
+
+class BootAssignmentsTest(TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.db = connect(Path(temp.name) / 'test.db', create=True)
+        self.addCleanup(self.db.close)
+        self.db.executescript(SCHEMA)
+        self.token = register(self.db, 'pc-01')
+        self.db.execute('INSERT INTO exam_windows (exam_id, started_utc, ends_utc, ended_utc) VALUES (?, ?, ?, NULL)', ('exam-a','2026-12-09T12:00:00.000Z','2026-12-09T15:20:00.000Z'))
+        self.db.commit()
+        self.now = parse_utc('2026-12-09T12:00:15.000Z')
+        self.boot = '2026-12-09T12:00:00.000Z'
+        patch('server.utc_now', return_value=self.now).start()
+        self.addCleanup(patch.stopall)
+
+    def report(self, revision=1, mode='normal', boot=None, guest='absent', version='test', cleanup=False, signed_out=True, install_completed=None):
+        result = dict(revision=revision, mode=mode, examId=None if mode=='normal' else 'exam-a',
+                      outcome='overridden' if cleanup else 'applied',
+                      reason='local-normal-source-confirmed' if cleanup else '', fullReady=False,
+                      observedUtc=iso_utc(self.now))
+        readiness = dict(revision=revision, bootUtc=boot or self.boot, observedUtc=iso_utc(self.now),
+                         machineReady=False, guestSessionId=None if guest=='absent' else 'guest-a')
+        client = dict(installation=dict(version=version, completedUtc=install_completed or self.boot), guestState=guest, alert=None,
+                      support=dict(computerName='PC-01', autoLogon='disabled', console='guest-'+guest))
+        if signed_out is not None:
+            client['support']['usersSignedOut'] = signed_out
+        with self.db:
+            return poll(self.db, 'pc-01', self.token, result, readiness, client)
+
+    def group(self, selection='*'):
+        with self.db:
+            self.db.execute('BEGIN IMMEDIATE')
+            return group_assign(self.db, 'exam-a', 'exam', selection, {}, self.now, automatic_lti=True, version='test')
+
+    def test_group_requires_current_ready_normal(self):
+        self.assertEqual([], self.group())
+        self.report(guest='present')
+        self.assertEqual([], self.group())
+        self.report(version='other')
+        self.assertEqual([], self.group())
+        self.report()
+        self.assertEqual([dict(deviceId='pc-01', status='pending')], self.group())
+        self.assertEqual(self.boot, assignment_boot(self.db, 'pc-01', 2))
+        self.assertEqual([], self.group())
+
+    def test_unprepared_explicit_automatic_assignment_is_blocked(self):
+        self.assertEqual('blocked', self.group(['pc-01'])[0]['status'])
+
+    def test_reboot_closes_unreceived_assignment_and_preserves_history(self):
+        self.report()
+        self.group()
+        new_boot='2026-12-09T12:00:10.000Z'
+        # Клиент ещё не видел exam revision 2 и отчитывается за normal revision 1.
+        response=self.report(boot=new_boot)
+        self.assertEqual('normal', response['mode'])
+        self.assertEqual(3, response['revision'])
+        self.assertEqual(self.boot, assignment_boot(self.db, 'pc-01', 2))
+        self.assertEqual([], self.group())
+        self.report(revision=3, boot=new_boot)
+        self.assertEqual('pending', self.group()[0]['status'])
+        self.assertEqual(new_boot, assignment_boot(self.db, 'pc-01', 4))
+        self.assertEqual([(2,'exam-a'),(4,'exam-a')], [tuple(r) for r in self.db.execute('SELECT revision,exam_id FROM assignments WHERE exam_id IS NOT NULL')])
+
+    def test_direct_assignment_without_boot_remains_unbound(self):
+        with self.db:
+            assign(self.db, 'pc-01', 'exam-a')
+        self.assertIsNone(assignment_boot(self.db, 'pc-01', 2))
+        response = self.report(revision=2, mode='exam', cleanup=True)
+        self.assertEqual('normal', response['mode'])
+        self.assertEqual(3, response['revision'])
+
+    def test_explicit_start_is_200_minutes_and_repeat_does_not_extend(self):
+        from server import teacher_command, exam_window
+        from datetime import timedelta
+        with self.db:
+            self.db.execute('DELETE FROM exam_windows')
+            self.assertEqual('not-started', exam_window(self.db, 'exam-a', self.now)['state'])
+            started = teacher_command(self.db, 1, 1, 'exam-a', 'test', 'start-exam', {}, self.now)
+            self.assertEqual(200*60, started['remainingSeconds'])
+            repeated = teacher_command(self.db, 1, 1, 'exam-a', 'test', 'start-exam', {}, self.now+timedelta(minutes=20))
+            self.assertEqual(started['endsUtc'], repeated['endsUtc'])
+            self.assertEqual(180*60, repeated['remainingSeconds'])
+            ended = teacher_command(self.db, 1, 1, 'exam-a', 'test', 'end-exam', {}, self.now+timedelta(minutes=25))
+            self.assertEqual('ended', ended['state'])
+            self.assertEqual(0, ended['remainingSeconds'])
+            self.assertEqual(started['endsUtc'], ended['endsUtc'])
+
+    def test_deadline_and_manual_end_close_new_admissions(self):
+        from datetime import timedelta
+        from server import teacher_command
+        self.report()
+        original=self.now
+        self.now=self.now+timedelta(minutes=201)
+        self.assertEqual('blocked', self.group(['pc-01'])[0]['status'])
+        self.now=original
+        with self.db:
+            teacher_command(self.db, 1, 1, 'exam-a', 'test', 'end-exam', {}, self.now)
+        self.assertEqual('blocked', self.group(['pc-01'])[0]['status'])
+
+    def test_group_requires_proven_exit_of_all_interactive_users(self):
+        self.report(signed_out=None)
+        self.assertEqual([], self.group())
+        self.report(signed_out=False)
+        self.assertEqual([], self.group())
+        self.assertEqual('blocked', self.group(['pc-01'])[0]['status'])
+        self.report(signed_out=True)
+        self.assertEqual('pending', self.group()[0]['status'])
+
+    def test_signed_out_support_field_is_optional_but_strict_boolean(self):
+        import json
+        from server import parse_poll, RequestError
+        support = {'computerName':'PC-01','autoLogon':'disabled','console':'guest-absent'}
+        body = {'deviceId':'pc-01','result':None,'client':{'installation':None,'guestState':None,'alert':None,'support':support}}
+        parse_poll(json.dumps(body).encode())
+        for value in (True, False):
+            support['usersSignedOut'] = value
+            parse_poll(json.dumps(body).encode())
+        for value in (None, 'true', 1):
+            support['usersSignedOut'] = value
+            with self.assertRaises(RequestError):
+                parse_poll(json.dumps(body).encode())
+
+    def start_auto(self, exam='exam-a'):
+        from server import teacher_command
+        with self.db:
+            return teacher_command(self.db, 1, 1, exam, 'test', 'start-exam', {}, self.now, automatic_lti=True)
+
+    def test_explicit_start_assigns_ready_and_late_poll_joins_same_window(self):
+        from datetime import timedelta
+        from server import exam_window
+        self.report()
+        started = self.start_auto()
+        self.assertEqual('exam-a', self.db.execute('SELECT exam_id FROM assignments ORDER BY revision DESC LIMIT 1').fetchone()[0])
+        with self.db:
+            second_token = register(self.db, 'pc-02')
+        # Late arrival uses the same expiry, not a fresh 200-minute period.
+        self.now += timedelta(minutes=20)
+        result = dict(revision=1, mode='normal', examId=None, outcome='applied', reason='', fullReady=False,
+                      observedUtc=iso_utc(self.now))
+        readiness = dict(revision=1, bootUtc=self.boot, observedUtc=iso_utc(self.now), machineReady=False, guestSessionId=None)
+        client = dict(installation=dict(version='test',completedUtc=self.boot), guestState='absent',alert=None,
+                      support=dict(computerName='PC-02',autoLogon='disabled',console='guest-absent',usersSignedOut=True))
+        with patch('server.utc_now', return_value=self.now), self.db:
+            response = poll(self.db, 'pc-02', second_token, result, readiness, client)
+        self.assertEqual('exam-a', response['examId'])
+        remaining = exam_window(self.db, 'exam-a', self.now)
+        self.assertEqual(started['endsUtc'], remaining['endsUtc'])
+        self.assertEqual(started['remainingSeconds']-20*60, remaining['remainingSeconds'])
+
+    def test_automatic_poll_never_reopens_exam_after_reboot(self):
+        self.start_auto()
+        self.assertEqual('exam', self.report()['mode'])
+        new_boot='2026-12-09T12:00:10.000Z'
+        self.assertEqual('normal', self.report(boot=new_boot)['mode'])
+        self.assertEqual('normal', self.report(revision=3, boot=new_boot)['mode'])
+        self.assertEqual('pending', self.group(['pc-01'])[0]['status'])
+        self.assertEqual(new_boot, assignment_boot(self.db, 'pc-01', 4))
+
+    def test_late_poll_requires_users_out_and_deadline_open(self):
+        from server import teacher_command
+        self.start_auto()
+        self.assertEqual('normal', self.report(signed_out=None)['mode'])
+        self.assertEqual('normal', self.report(signed_out=False)['mode'])
+        with self.db:
+            teacher_command(self.db, 1, 1, 'exam-a', 'test', 'end-exam', {}, self.now, automatic_lti=True)
+        self.assertEqual('normal', self.report(signed_out=True)['mode'])
+
+    def test_multiple_active_windows_do_not_guess_assignment(self):
+        self.start_auto()
+        self.start_auto('exam-b')
+        self.assertEqual('normal', self.report()['mode'])
+
+    def test_legacy_window_migration_waits_for_explicit_start(self):
+        from server import migrate_exam_windows
+        with self.db:
+            self.db.execute('DROP TABLE exam_windows')
+            self.db.execute('CREATE TABLE exam_windows (exam_id TEXT PRIMARY KEY,started_utc TEXT,ends_utc TEXT,ended_utc TEXT)')
+            self.db.execute('INSERT INTO exam_windows VALUES (?,?,?,NULL)', ('exam-a',self.boot,'2026-12-09T15:20:00.000Z'))
+        migrate_exam_windows(self.db)
+        migrate_exam_windows(self.db)
+        self.assertIsNone(self.db.execute('SELECT auto_version FROM exam_windows').fetchone()[0])
+        self.assertEqual('normal', self.report()['mode'])
+        self.start_auto()
+        self.assertEqual('exam-a', self.db.execute('SELECT exam_id FROM assignments ORDER BY revision DESC LIMIT 1').fetchone()[0])
+
+    def test_roster_reset_excludes_hidden_old_installation_from_all_ready_paths(self):
+        self.report()
+        with self.db:
+            self.db.execute("INSERT OR REPLACE INTO teacher_roster (id, reset_utc) VALUES (1, ?)",
+                            ('2026-12-09T12:00:05.000Z',))
+        self.start_auto()
+        self.assertEqual('normal', self.report()['mode'])
+        self.assertEqual([], self.group())
+        self.assertEqual('blocked', self.group(['pc-01'])[0]['status'])
+        self.assertEqual('exam', self.report(install_completed='2026-12-09T12:00:10.000Z')['mode'])

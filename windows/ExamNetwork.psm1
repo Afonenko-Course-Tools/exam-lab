@@ -1,5 +1,5 @@
 ﻿#requires -Version 7.6
-# Экспериментальный компонент localhost GPO. HTTPS policy принадлежит серверному proxy.
+# Адресное снятие прежних собственных GPO-ограничений. Новый Apply запрещён; допуск на сервере.
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
 $localAccountsSource = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'ExamLab.LocalAccounts.ps1')).Replace("`r`n", "`n")
@@ -32,13 +32,17 @@ function Test-ExamNetworkConfig {
  [CmdletBinding()]param([AllowNull()]$Config)
  if($null -eq $Config){return}
  $names=@($Config.PSObject.Properties.Name)
- $required=@('ProxyEndpointIP','ProxyEndpointPort','TechnicalAccess')
+ $required=@()
  $services=@('ControllerEndpoint','WazuhEndpoint')
- $allowed=$required+@('DhcpServerIP')+$services
- if($Config -isnot [pscustomobject] -or @($required|Where-Object{$_ -notin $names}).Count -or @($names|Where-Object{$_ -notin $allowed}).Count){throw 'Network: нужны ProxyEndpointIP, ProxyEndpointPort, TechnicalAccess. Допустимы DhcpServerIP, ControllerEndpoint и WazuhEndpoint.'}
+ $allowed=@('ProxyEndpointIP','ProxyEndpointPort','TechnicalAccess','DhcpServerIP')+$services
+ if($Config -isnot [pscustomobject] -or @($required|Where-Object{$_ -notin $names}).Count -or @($names|Where-Object{$_ -notin $allowed}).Count){throw 'Network: допустимы ControllerEndpoint/WazuhEndpoint и параметры прежней конфигурации для адресной очистки.'}
  if('DhcpServerIP' -in $names){Assert-NetEndpointIP $Config.DhcpServerIP}
- Assert-NetEndpoint $Config.ProxyEndpointIP $Config.ProxyEndpointPort
- $outbound=@(('{0}:{1}' -f $Config.ProxyEndpointIP,$Config.ProxyEndpointPort))
+ $outbound=@()
+ if(('ProxyEndpointIP' -in $names) -ne ('ProxyEndpointPort' -in $names)){throw 'Прежние ProxyEndpointIP/ProxyEndpointPort задаются вместе.'}
+ if('ProxyEndpointIP' -in $names){
+  Assert-NetEndpoint $Config.ProxyEndpointIP $Config.ProxyEndpointPort
+  $outbound+=('{0}:{1}' -f $Config.ProxyEndpointIP,$Config.ProxyEndpointPort)
+ }
  foreach($name in $services){
   if($name -notin $names){continue}
   $endpoint=$Config.$name
@@ -48,6 +52,7 @@ function Test-ExamNetworkConfig {
   if($pair -in $outbound){throw 'Все исходящие TCP endpoints Network должны различаться.'}
   $outbound+=$pair
  }
+ if('TechnicalAccess' -notin $names){return}
  if($Config.TechnicalAccess -isnot [array]){throw 'TechnicalAccess должен быть массивом, включая пустой.'}
  $seen=@{}
  foreach($a in $Config.TechnicalAccess){
@@ -338,14 +343,6 @@ function Get-NetStatusFromView($View,$Config,[string]$ConfigRevision,[switch]$Ch
  $state=if($View.Issues.Count){'Conflict'}elseif(-not $View.Intent){'NotConfigured'}elseif($View.Complete){'Applied'}else{'Applying'}
  $policyBlockers=@(($View.ApplyIssues + $View.Issues) | Select-Object -Unique)
  $applyBlockers=$policyBlockers
- if($CheckApplyHost -and $null -ne $Config -and $state -eq 'NotConfigured' -and -not $applyBlockers.Count){
-  try{Assert-NetApplyHost $Config}catch{$applyBlockers+=$_.Exception.Message}
- }elseif($CheckApplyHost -and $state -eq 'Applied' -and -not $applyBlockers.Count){
-  try{
-   if('DhcpServerIP' -in $Config.PSObject.Properties.Name){Assert-NetApplyAddress $Config}
-   Assert-NetApplyPrograms $Config
-  }catch{$applyBlockers+=$_.Exception.Message}
- }
  $effectiveApplied=$false;$effectiveBlockers=@()
  if($state -eq 'Applied'){
   $effectiveBlockers=$policyBlockers
@@ -356,7 +353,7 @@ function Get-NetStatusFromView($View,$Config,[string]$ConfigRevision,[switch]$Ch
  [pscustomobject]@{
   State=$state;SourceNormal=($state -eq 'NotConfigured');NormalAllowed=($View.Issues.Count -eq 0)
   Blockers=@($View.Issues);NormalBlockers=@($View.Issues)
-  ApplyAllowed=($null -ne $Config -and $state -eq 'NotConfigured' -and -not $applyBlockers.Count);ApplyBlockers=$applyBlockers
+  ApplyAllowed=$false;ApplyBlockers=@('Новые сетевые ограничения Windows выведены из штатного сценария; допуск 10/8 проверяет сервер.')
   EffectiveApplied=$effectiveApplied;EffectiveBlockers=$effectiveBlockers
   RunId=if($View.Intent){$View.Intent.RunId}else{$null};OwnRules=@($View.Present);ConfigRevision=$ConfigRevision;FullReady=$false;PersistentStoreWritten=$false
  }
@@ -376,44 +373,11 @@ function Assert-NetApplyHost($Config){
 }
 function Invoke-ExamNetworkUnderLock {
  [CmdletBinding()]param([Parameter(Mandatory=$true)][ValidateSet('Apply','Normal')][string]$Action,[AllowNull()]$Config,[Parameter(Mandatory=$true)][string]$ConfigRevision,[Parameter(Mandatory=$true)][IO.FileStream]$OperationLock)
+ if($Action -eq 'Apply'){throw 'Новые сетевые ограничения Windows запрещены; используйте постоянный серверный допуск 10.0.0.0/8.'}
  if(-not $OperationLock.CanRead -or -not $OperationLock.CanWrite -or [IO.Path]::GetFullPath($OperationLock.Name) -ine (Join-Path $script:DataRoot 'operation.lock')){throw 'Нужен живой общий operation.lock; caller удерживает FileShare.None.'}
  $view=Read-NetView $Config $ConfigRevision
  if($view.Issues.Count){throw ($view.Issues -join '; ')}
- if($Action -eq 'Apply'){
-  if($null -eq $Config){throw 'Network не описан в pc.json.'}
-  if($view.ApplyIssues.Count){throw ($view.ApplyIssues -join '; ')}
-  if($view.Intent){
-   if(-not $view.Complete){throw 'После частичного Apply требуется Normal.'}
-   $status=Get-NetStatusFromView $view $Config $ConfigRevision -CheckApplyHost
-   if($status.ApplyBlockers.Count){throw ($status.ApplyBlockers -join '; ')}
-   if(-not $status.EffectiveApplied){throw ($status.EffectiveBlockers -join '; ')}
-   return $status
-  }
-  Assert-NetApplyHost $Config
-  $specs=@(Get-NetSpecs $Config)
-  $state=[ordered]@{Schema=1;RunId=[Guid]::NewGuid().ToString('D');ComputerIdentity=$view.Identity;ConfigRevision=$ConfigRevision}
-  $file=[IO.File]::Open($script:MetaPath,'CreateNew','Write','None')
-  try{$bytes=[Text.Encoding]::UTF8.GetBytes(($state|ConvertTo-Json -Compress));$file.Write($bytes,0,$bytes.Length);$file.Flush($true)}finally{$file.Dispose()}
-  $acl=New-Object Security.AccessControl.FileSecurity;$acl.SetSecurityDescriptorSddlForm('O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)');Set-Acl -LiteralPath $script:MetaPath -AclObject $acl
-  foreach($spec in $specs){
-   $filters=@{Direction=$spec.Direction;Protocol=$spec.Protocol;LocalAddress='Any';RemoteAddress=$spec.RemoteAddress;LocalPort=$spec.LocalPort;RemotePort=$spec.RemotePort}
-   if($spec.Program -ne 'Any'){$filters.Program=[Environment]::ExpandEnvironmentVariables($spec.Program)}
-   if($spec.Service -ne 'Any'){$filters.Service=$spec.Service}
-   if($spec.LocalUser -ne 'Any'){$filters.LocalUser=$spec.LocalUser}
-   New-NetFirewallRule -PolicyStore localhost -Name $spec.Name -DisplayName $spec.Name -Description ('ExamLab Network '+$state.RunId) -Group $script:Group -Enabled True -Profile Any -Action Allow @filters|Out-Null
-  }
-  Update-NetPolicy 'публикация разрешающих правил'
-  $view=Read-NetView $Config $ConfigRevision
-  if($view.Issues.Count -or $view.ApplyIssues.Count -or $view.Present.Count -ne $specs.Count){throw 'Собственные GPO rules не подтверждены до no-merge.'}
-  Assert-NetActive $view -RulesOnly
-  foreach($profileName in $script:Profiles){Set-NetFirewallProfile -PolicyStore localhost -Name $profileName -ThrottleLimit 1 -Enabled True -DefaultInboundAction Block -DefaultOutboundAction Block -AllowInboundRules True -AllowLocalFirewallRules False -AllowLocalIPsecRules False}
-  Update-NetPolicy 'применение ограничений профилей'
-  $view=Read-NetView $Config $ConfigRevision
-  if($view.Issues.Count -or -not $view.Complete){throw 'GPO Apply не подтверждён; Normal отдельно.'}
-  $status=Get-NetStatusFromView $view $Config $ConfigRevision
-  if(-not $status.EffectiveApplied){throw ($status.EffectiveBlockers -join '; ')}
-  return $status
- }elseif($view.Intent){
+ if($view.Intent){
   foreach($profileName in $script:Profiles){Set-NetFirewallProfile -PolicyStore localhost -Name $profileName -ThrottleLimit 1 -Enabled NotConfigured -DefaultInboundAction NotConfigured -DefaultOutboundAction NotConfigured -AllowInboundRules NotConfigured -AllowLocalFirewallRules NotConfigured -AllowLocalIPsecRules NotConfigured}
   Update-NetPolicy 'возврат настроек профилей'
   foreach($name in $view.Present){Remove-NetFirewallRule -PolicyStore localhost -Name $name}

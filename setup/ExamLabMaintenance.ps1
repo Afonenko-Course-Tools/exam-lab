@@ -97,7 +97,7 @@ function Remove-ExamLabRegistrationState($Ownership) {
             if ($registration.deviceId -isnot [string] -or $registration.deviceId -cnotmatch '\A[A-Za-z0-9._-]{1,64}\z') {
                 throw 'registration'
             }
-            $files = @(foreach ($name in 'controller-state.json','controller-health.json','controller-policy-probe.json','file-trace-attempt.json') {
+            $files = @(foreach ($name in 'controller-boot-normal.json','controller-state.json','controller-health.json','controller-policy-probe.json','file-trace-attempt.json') {
                 $path = Join-Path $examLabStatePath $name
                 try { $item = Get-Item -LiteralPath $path -Force }
                 catch [Management.Automation.ItemNotFoundException] { continue }
@@ -151,15 +151,23 @@ $maintenance = Open-ExamLabMaintenanceLock
 try {
     $null = Invoke-ExamLabInstallRecovery
     $ownership = Read-ExamLabOwnership
-    if (-not $ownership.Version) { throw 'ExamLab has no verified local installation.' }
-    Assert-ExamLabArp $ownership
+    $partial = -not $ownership.Version
+    if ($partial -and $Action -cne 'Uninstall') { throw 'Only Uninstall is available for an interrupted or removed installation.' }
+    if ($Action -cne 'Uninstall' -and (Test-Path -LiteralPath $examLabArpKey)) { Assert-ExamLabArp $ownership }
+    if ($partial) {
+        Write-ExamLabMaintenanceJson (Join-Path $examLabReportsPath 'uninstall-partial.json') ([pscustomobject]@{
+            Status='Started'; PolicyCleanup='RequiresConfirmedNormal'; Resources='OnlyRecordedOwnership'
+        })
+    }
     if ($ownership.Removing -and $Action -ne 'Uninstall') { throw 'Finish the previous local uninstall first.' }
-    foreach ($name in $examLabTaskNames) { $null = Get-ExamLabTask $name }
+    foreach ($name in $examLabTaskNames) {
+        $check=Get-ExamLabTaskCheck $name
+        if ($check.Exists) { Assert-ExamLabTaskCheck $check }
+    }
     $pollWasEnabled = Suspend-ExamLabPolling
     if (-not $ownership.Removing) {
         try {
-            $normalReport = Invoke-ExamLabSystemTask 'normal'
-            Assert-ExamLabNormalReport $normalReport
+            $normalReport=Assert-ExamLabUninstallNormal -Partial:$partial
             if ($Action -ceq 'Uninstall' -and (Test-Path -LiteralPath (Join-Path $examLabStatePath 'autologon-owned.json')) -and
                 (-not $normalReport.Normal.PSObject.Properties['AutoLogon'] -or
                     $normalReport.Normal.AutoLogon -cnotin 'NotPending','Restored')) {
@@ -193,6 +201,13 @@ try {
         return
     }
 
+    # Сначала восстанавливаем отдельные параметры; при конфликте сохраняем код и журнал для повтора.
+    Save-ExamLabUnownedLegacyWinRmReport
+    Remove-ExamLabCachedDownloads
+    if (Test-Path -LiteralPath (Join-Path $examLabStatePath 'settings-owned.json')) { Invoke-ExamLabPreparationRestoreAsSystem | Out-Null }
+    Remove-ExamLabOwnedSharedPCExemptions
+    $sshResult=Invoke-ExamLabOwnedSshRemoval
+    Remove-ExamLabOwnedRecoveryAccount
     Remove-ExamLabWazuhInstallation | Out-Null
     Remove-ExamLabOwnedAlertRegistration $ownership
 
@@ -208,12 +223,11 @@ try {
         Remove-ExamLabOwnedTree $ownership (Join-Path $examLabProgramFiles $name)
     }
 
-    . (Join-Path $examLabCodePath 'ExamLabRootTrust.ps1')
     $store = [Security.Cryptography.X509Certificates.X509Store]::new('Root', 'LocalMachine')
     try {
         $store.Open([Security.Cryptography.X509Certificates.OpenFlags]::ReadWrite -bor [Security.Cryptography.X509Certificates.OpenFlags]::OpenExistingOnly)
         foreach ($certificate in $store.Certificates) {
-            $record = $ownership.Roots.PSObject.Properties[(Get-CertificateSha256 $certificate.RawData)]
+            $record = $ownership.Roots.PSObject.Properties[([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($certificate.RawData)))]
             if ($record -and $record.Value -ceq 'Created') { $store.Remove($certificate) }
         }
     } finally { $store.Dispose() }
@@ -232,10 +246,8 @@ try {
     # Остальные компоненты уже сняты. До удаления точки входа оставляем возможность безопасного повтора.
     Remove-ExamLabRegistrationState $ownership
     Remove-ExamLabEnrollmentSecrets
-    $ownedArp = Test-ExamLabOwnedResource $ownership $examLabArpKey
-    if ($ownedArp) {
-        if (Test-Path -LiteralPath $examLabArpKey) { Remove-Item -LiteralPath $examLabArpKey }
-    } else { Write-Warning 'Retaining the reused ExamLab app entry.' }
+    Remove-ExamLabInactiveLocalData $ownership -ManagedSshRemoved:($sshResult -and $sshResult.Status -ceq 'Removed')
+    $ownedArp = Remove-ExamLabOwnedArp $ownership
     if (-not $reusedTask -and $ownedArp) {
         Remove-ExamLabOwnedTree $ownership $examLabCodePath -RetainMaintenance
     }
@@ -248,5 +260,6 @@ try {
     if (-not $reusedTask -and $ownedArp) {
         Remove-ExamLabOwnedTree $ownership $examLabCodePath
     } else { Write-Warning 'Retaining the code needed by existing tasks or the app entry.' }
-    Write-Host 'ExamLab removal completed. Shared PC preparation and local records are retained.'
+    if ($partial) { Write-ExamLabMaintenanceJson (Join-Path $examLabReportsPath 'uninstall-partial.json') ([pscustomobject]@{Status='Completed'; Resources='OnlyRecordedOwnership'; SettingsReport='uninstall-settings.json'}) }
+    Write-Host 'ExamLab removal completed. See uninstall-settings.json for individual setting restoration.'
 } finally { $maintenance.Dispose() }

@@ -48,12 +48,7 @@ function Clear-ExamLabLtiProofsUnderLock([string]$BootUtc, $Guest, [switch]$Gues
             if ($All -or $GuestAbsent -or $proof.BootUtc -cne $BootUtc -or
                 ($Guest -and -not (Test-ExamLabLtiProofOwner $proof $Guest))) {
                 Remove-LtiPilotProof $proof $script:LtiUserPolicy $file.FullName $provider $openOptions
-            } elseif (($proof.Retired -and $proof.CertificateSha256) -or (-not $proof.Retired -and
-                $proof.ExpiresUtc -and [DateTimeOffset]::Parse($proof.ExpiresUtc) -le [DateTimeOffset]::UtcNow)) {
-                if (-not $proof.Retired) {
-                    $proof.Retired = $true
-                    Write-ControllerJson $file.FullName $proof
-                }
+            } elseif ($proof.Retired -and $proof.CertificateSha256) {
                 Remove-LtiPilotProof $proof $script:LtiUserPolicy $file.FullName $provider $openOptions -RetainRecord
             }
         } catch { Write-Warning 'Не завершена очистка локального сертификата Guest. Защищённая запись сохранена.' }
@@ -77,6 +72,12 @@ function Get-ExamLabLtiProofRequest($Guest, [string]$StatePath, $Provider, $Open
     $proof = if (Test-ExistingFile $StatePath) { Read-ExamLabLtiProof $StatePath }
     if ($proof) {
         if (-not (Test-ExamLabLtiProofOwner $proof $Guest)) { throw 'lti-local-proof-conflict' }
+        if ($proof.Installed -and $proof.ExpiresUtc -and
+            [DateTimeOffset]::Parse($proof.ExpiresUtc) -le [DateTimeOffset]::UtcNow.AddMinutes(3)) {
+            # Сохраняем ключ и старый сертификат до подтверждённой замены.
+            $proof.Installed = $false
+            Write-ControllerJson $StatePath $proof
+        }
         if ($proof.Installed -or $proof.Retired -or
             ($proof.RetryUtc -and [DateTimeOffset]::Parse($proof.RetryUtc) -gt [DateTimeOffset]::UtcNow)) { return }
     } else {

@@ -1,4 +1,4 @@
-& {
+﻿& {
     $ErrorActionPreference = 'Stop'
     Set-StrictMode -Version 2
     $ProgressPreference = 'SilentlyContinue'
@@ -10,7 +10,7 @@
         throw 'Open elevated 64-bit PowerShell 7.'
     }
     $startCertificates = Get-Variable -Name examLabStartCertificates -ErrorAction SilentlyContinue
-    if (-not $startCertificates -or $startCertificates.Value.Count -ne 2) {
+    if (-not $startCertificates -or $startCertificates.Value.Count -ne 1) {
         throw 'Start ExamLab through the verified Start-ExamLab.cmd.'
     }
 
@@ -37,22 +37,14 @@
         $service = Get-Service -Name $name
         $previousStartType = [string]$service.StartType
         $previousStatus = [string]$service.Status
-        $changed = $false
         try {
             if ($previousStartType -eq 'Disabled') {
-                Write-Warning "Re-enabling Windows device management service $name for Shared PC."
-                Set-Service -Name $name -StartupType Manual
-                $changed = $true
+                throw 'Windows device management service is disabled; preserve the existing configuration and resolve the prerequisite.'
             }
             if ($previousStatus -ne 'Running') {
                 Start-Service -Name $name
                 (Get-Service -Name $name).WaitForStatus('Running', [TimeSpan]::FromSeconds(15))
             }
-        } catch {
-            if ($changed -and (Get-Service -Name $name).Status -eq 'Stopped') {
-                Set-Service -Name $name -StartupType Disabled
-            }
-            throw
         } finally {
             $current = Get-Service -Name $name
             Save-InstallReport 'shared-pc-service.json' ([ordered]@{
@@ -142,6 +134,9 @@ public static class ExamLabGuestAuditQuery {
                 $report.Status = 'Unchanged'
                 return
             }
+            Save-ExamLabSettingChange 'Audit.UserAccountManagement' `
+                ([pscustomobject]@{Present=$true; Value=[int]$report.Before.Setting}) `
+                ([pscustomobject]@{Present=$true; Value=(([int]$report.Before.Setting -band 2) -bor 1)})
             Add-ExamLabInstallResidual 'User Account Management audit' 'Verify success auditing after interruption.'
             $report.After = $null
             & $AuditpolPath /set "/subcategory:$guestAuditSubcategory" /success:enable 2>&1 |
@@ -196,6 +191,11 @@ public static class ExamLabGuestAuditQuery {
             $policy.LocalSourceBefore = Get-PilotSignInPolicySource $LgpoPath $PolicyPath $key $before.Name
             $policy.LocalSourceAfter = $policy.LocalSourceBefore
             if ($policy.LocalSourceBefore -eq 'Hidden') {
+                Save-ExamLabSettingChange 'SignIn.LocalPolicy' `
+                    ([pscustomobject]@{Present=$true; Value=1}) ([pscustomobject]@{Present=$true; Value=0})
+                Save-ExamLabSettingChange 'SignIn.DontDisplayLastUserName' `
+                    ([pscustomobject]@{Present=($before.Status -ne 'NotConfigured'); Value=$before.Value}) `
+                    ([pscustomobject]@{Present=$true; Value=0})
                 $template = Join-Path $stage 'sign-in-visibility.txt'
                 [IO.File]::WriteAllLines($template, [string[]]@('Computer', $key, $before.Name, 'DWORD:0'), [Text.Encoding]::Unicode)
                 Add-ExamLabInstallResidual 'Local sign-in visibility' 'Verify the Windows sign-in setting after interruption.'
@@ -344,7 +344,6 @@ public static class ExamLabGuestAuditQuery {
         $edge = Join-Path $software.After.Edge.Selected.Path 'msedge.exe'
         Assert-ExamLabProtectedPath $edge -Readable
         if (-not (Test-Path -LiteralPath $edge -PathType Leaf)) { throw 'Microsoft Edge is missing.' }
-        $proxy = 'http://{0}:{1}' -f $pc.Network.ProxyEndpointIP, $pc.Network.ProxyEndpointPort
         $launcher = Join-Path $programFiles 'ExamLabBrowser\Open-ExamLabMoodle.cmd'
         $content = "@echo off`r`nsetlocal DisableDelayedExpansion`r`n"
         $ltiConfiguration = Join-Path $package 'windows\lti-client.json'
@@ -355,7 +354,7 @@ public static class ExamLabGuestAuditQuery {
             $content += ('"{0}" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{1}"' -f $pwsh, $wait) +
                 "`r`nif errorlevel 1 exit /b 1`r`n"
         }
-        $content += ('start "" "{0}" --user-data-dir="%LOCALAPPDATA%\ExamLab\Edge" --proxy-server="{1}" "{2}"' -f $edge, $proxy, $activity) + "`r`n"
+        $content += ('start "" "{0}" --user-data-dir="%LOCALAPPDATA%\ExamLab\Edge" "{1}"' -f $edge, $activity) + "`r`n"
         Install-PilotMoodleLauncher $launcher $content $Ownership
 
         $desktop = [Environment]::GetFolderPath('CommonDesktopDirectory')
@@ -506,11 +505,20 @@ public static class ExamLabGuestAuditQuery {
     $systemChanges = $false
     try {
         if ($Action -in 'Apply', 'Cleanup') {
-            $maintenance = Open-ExamLabMaintenanceLock
+            $maintenance = Open-ExamLabMaintenanceLock -AllowLocalNormal:($Action -eq 'Apply')
+            if ($Action -eq 'Apply') {
+                $pendingChanges=Read-ExamLabInstallChanges
+                if (-not $pendingChanges -or $pendingChanges.Committed) {
+                    Add-InstallPhase 'normal-before-configuration-upgrade'
+                    Invoke-ExamLabUpgradeNormal
+                }
+            }
             Add-InstallPhase 'recover-interrupted-installation'
             $recovery = [Collections.Generic.List[object]]::new()
             try { Invoke-ExamLabInstallRecovery | ForEach-Object { $recovery.Add($_) } }
             finally { Save-InstallReport 'previous-attempt-recovery.json' ($recovery.ToArray()) }
+            # Старый recovery мог восстановить Enabled из прежнего interrupted journal.
+            if ($Action -eq 'Apply') { $null=Suspend-ExamLabPolling -ForLocalNormal }
             if ($Clean -or $Action -eq 'Cleanup') {
                 Add-InstallPhase 'confirmed-cleanup'
                 $cleanup = [Collections.Generic.List[object]]::new()
@@ -539,11 +547,7 @@ public static class ExamLabGuestAuditQuery {
         Assert-ExamLabArp $ownership
         $boot = $os.LastBootUpTime.ToUniversalTime().ToString('o')
         if ($ownership.RebootBootUtc -ceq $boot) { exit 3010 }
-        if (([uri]'@CONTROLLER_URL@').Host -eq '10.135.250.231') {
-            try {
-                Invoke-Setup 'Prepare-ExamLabWinRM.ps1' @('-ReportPath', (Join-Path $diagnosticReport 'winrm.json')) -WindowsPowerShell
-            } catch { Write-Warning "WinRM check could not complete: $($_.Exception.Message)" }
-        }
+
 
         $lgpoZip = Get-PublishedTool 'LGPO.zip'
         $pfeZip = Get-PublishedTool 'PolicyFileEditor-3.0.1.zip'
@@ -644,34 +648,30 @@ public static class ExamLabGuestAuditQuery {
         Add-ExamLabInstallResidual 'Wazuh agent' 'Verify the MSI installation and service state after interruption.'
         Invoke-Setup 'Install-ExamLabWazuh.ps1' @('-Action', 'Install', '-MsiPath', $msi, '-ManagerIPv4', $enrollment.ManagerIPv4,
             '-AgentKeyPath', $enrollment.WazuhKeyPath, '-UsePublishedInstallers')
-        $recoveryConfig = Join-Path $setup 'recovery-config.json'
-        if (Test-Path -LiteralPath $recoveryConfig -PathType Leaf) {
-            $recovery = Read-ExamLabProtectedJson $recoveryConfig
-            if ($recovery -isnot [pscustomobject] -or @($recovery.PSObject.Properties).Count -ne 1 -or
-                -not $recovery.PSObject.Properties['keyId'] -or $recovery.keyId -cnotmatch '\A[a-f0-9]{64}\z') {
-                throw 'The verified recovery configuration is invalid.'
-            }
-            Add-InstallPhase 'configure-administrative-recovery'
-            Assert-ExamLabInactive
-            # Keep the new roster-aware client if an interruption occurs after creating the recovery SID.
-            Complete-ExamLabInstallChanges
-            $systemChanges = $false
-            Import-Module (Join-Path $examLabCodePath 'ExamLab.Controller.psm1') -Force
-            . (Join-Path $setup 'ExamLabRecoveryAccount.ps1')
-            $null = Initialize-ExamLabRecoveryAccount -Configuration (Read-ControllerConfiguration $registrationPath) `
-                -PublicKeyPath (Join-Path $setup 'recovery-encryption.der') -ExpectedKeyId $recovery.keyId
-            $operatorKey = [IO.File]::ReadAllText((Join-Path $setup 'recovery-operator.pub')).Trim()
-            $ssh = & (Join-Path $setup 'Prepare-ExamLabOpenSSH.ps1') -PublicKey $operatorKey
-            if ($ssh.Port -ne 22 -or $ssh.HostKeyFingerprint -cnotmatch '\ASHA256:[A-Za-z0-9+/]{43}\z') {
-                throw 'The recovery SSH endpoint did not confirm its host key.'
-            }
-            Write-ExamLabMaintenanceJson (Join-Path $examLabStatePath 'recovery-ssh.json') ([ordered]@{
-                port=$ssh.Port; fingerprint=$ssh.HostKeyFingerprint
-            })
-            Save-InstallReport 'recovery-access.json' ([ordered]@{ Status = 'Ready'; Port = $ssh.Port })
-            Start-ExamLabInstallChanges
-            $systemChanges = $true
+        $operatorKeyPath = Join-Path $setup 'recovery-operator.pub'
+        if (-not (Test-Path -LiteralPath $operatorKeyPath -PathType Leaf)) {
+            throw 'В комплекте отсутствует закреплённый открытый SSH-ключ оператора.'
         }
+        Add-InstallPhase 'configure-managed-ssh'
+        Assert-ExamLabInactive
+        $administrator = & (Get-Module ExamLab) { Get-ExamLabPrimaryAdministratorName }
+        if (-not $administrator) {
+            throw 'Не удалось однозначно определить существующего основного локального администратора для SSH.'
+        }
+        Add-ExamLabInstallResidual 'Managed SSH' 'Проверьте управляемые службу, правила и ключи OpenSSH после прерывания.'
+        $operatorKey = [IO.File]::ReadAllText($operatorKeyPath).Trim()
+        $ssh = & (Join-Path $setup 'Prepare-ExamLabOpenSSH.ps1') -PublicKey $operatorKey -AdministratorName $administrator
+        if ($ssh.Port -ne 22 -or $ssh.HostKeyFingerprint -cnotmatch '\ASHA256:[A-Za-z0-9+/]{43}\z') {
+            throw 'Управляемый SSH не подтвердил ключ узла.'
+        }
+        Write-ExamLabMaintenanceJson (Join-Path $examLabStatePath 'recovery-ssh.json') ([ordered]@{
+            port=$ssh.Port; fingerprint=$ssh.HostKeyFingerprint; administratorName=$administrator
+            verification='PendingVmVerification'
+        })
+        Save-InstallReport 'recovery-access.json' ([ordered]@{
+            Status='PendingVmVerification'; Port=$ssh.Port; AdministratorName=$administrator
+            HostKeyFingerprint=$ssh.HostKeyFingerprint
+        })
         Add-InstallPhase 'start-shared-pc-service'
         Start-PilotSharedPCService
         Add-InstallPhase 'system-prepare'
@@ -703,6 +703,9 @@ public static class ExamLabGuestAuditQuery {
         Add-InstallPhase 'configure-guest-audit'
         Enable-PilotGuestAudit $auditpolPath $auditPolicyPath
         Add-InstallPhase 'publish-local-installation'
+        # SYSTEM prepare сохраняет новые Created exemptions в ownership.json.
+        # Публикация должна продолжить свежую запись, сохранив эти доказательства.
+        $ownership = Read-ExamLabOwnership
         Install-PilotMoodleShortcut $ownership
         Save-ExamLabOwnedTree $ownership $examLabCodePath $verifiedCode
         Save-ExamLabOwnedTree $ownership (Join-Path $programFiles 'ExamLabAlert')
@@ -712,6 +715,19 @@ public static class ExamLabGuestAuditQuery {
         Complete-ExamLabInstallation $ownership '@REVISION@'
         Complete-ExamLabInstallChanges
         $systemChanges = $false
+        Add-InstallPhase 'retire-owned-obsolete-roots'
+        try {
+            $activeRootPins=@($examLabStartCertificates | ForEach-Object {Get-CertificateSha256 $_.RawData})
+            $ltiConfiguration=Join-Path $package 'windows\lti-client.json'
+            if (Test-Path -LiteralPath $ltiConfiguration) {
+                $lti=Read-ExamLabProtectedJson $ltiConfiguration
+                if ($lti -and $lti.PSObject.Properties['issuerSha256']) {$activeRootPins+= $lti.issuerSha256}
+            }
+            Remove-ExamLabRetiredOwnedRoots $ownership $activeRootPins
+        } catch {
+            Write-Warning "Owned certificate retirement needs review: $($_.Exception.Message)"
+            Save-InstallReport 'retired-owned-roots.json' ([pscustomobject]@{Status='NeedsReview';Error=$_.Exception.Message})
+        }
         Add-InstallPhase 'complete'
         Write-Host 'ExamLab installation and Shared PC preparation completed.'
     } catch {
@@ -723,7 +739,9 @@ public static class ExamLabGuestAuditQuery {
         if ($systemChanges) {
             Add-InstallPhase 'rollback'
             $changes = [Collections.Generic.List[object]]::new()
-            try { Undo-ExamLabInstallChanges | ForEach-Object { $changes.Add($_) } }
+            try {
+                Invoke-ExamLabInstallRecovery | ForEach-Object { $changes.Add($_) }
+            }
             catch { $changes.Add([pscustomobject]@{ Status='Conflict'; Error=$_.Exception.ToString() }) }
             try { Save-InstallReport 'rollback.json' ($changes.ToArray()) }
             catch { Write-Warning "Could not write the rollback report: $_" }

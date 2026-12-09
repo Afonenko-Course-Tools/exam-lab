@@ -11,6 +11,8 @@ from http.client import HTTPException, HTTPSConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 import json
+import math
+from ipaddress import IPv4Address
 import os
 from pathlib import Path
 import pwd
@@ -31,6 +33,19 @@ from teacher_access import serve_teacher
 
 POLL_PATH = "/exam/v1/poll"
 ENROLLMENT_PATH = "/install/enroll"
+
+
+def enrollment_client_allowed(addresses):
+    # Only the authenticated loopback proxy may supply this canonical TCP peer.
+    if len(addresses) != 1:
+        return False
+    try:
+        address = IPv4Address(addresses[0])
+    except (ValueError, TypeError):
+        return False
+    return str(address) == addresses[0] and address.packed[0] == 10
+
+
 RECOVERY_KEY_PATH = "/install/recovery-key"
 RECOVERY_KEY_ID = re.compile(r"[0-9a-f]{64}")
 SSH_HOST_FINGERPRINT = re.compile(r"SHA256:[A-Za-z0-9+/]{43}")
@@ -135,6 +150,21 @@ CREATE TABLE IF NOT EXISTS lti_issued_certificates (
 );
 """
 READINESS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS lti_certificate_aliases (
+    cert_id TEXT PRIMARY KEY, canonical_cert_id TEXT NOT NULL, expires_utc TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS exam_windows (
+    exam_id TEXT PRIMARY KEY, started_utc TEXT NOT NULL, ends_utc TEXT NOT NULL, ended_utc TEXT,
+    auto_version TEXT
+);
+CREATE TABLE IF NOT EXISTS device_boots (
+    device_id TEXT PRIMARY KEY REFERENCES devices(device_id),
+    boot_utc TEXT NOT NULL, observed_utc TEXT NOT NULL, received_utc TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS assignment_boots (
+    device_id TEXT NOT NULL REFERENCES devices(device_id), revision INTEGER NOT NULL,
+    boot_utc TEXT NOT NULL, PRIMARY KEY (device_id, revision)
+);
 CREATE TABLE IF NOT EXISTS device_readiness (
     device_id TEXT PRIMARY KEY REFERENCES devices(device_id),
     observation TEXT NOT NULL,
@@ -155,8 +185,7 @@ CREATE TABLE IF NOT EXISTS assignments (
     device_id TEXT NOT NULL REFERENCES devices(device_id),
     revision INTEGER NOT NULL CHECK (revision BETWEEN 1 AND 2147483647),
     exam_id TEXT,
-    PRIMARY KEY (device_id, revision),
-    UNIQUE (device_id, exam_id)
+    PRIMARY KEY (device_id, revision)
 );
 """ + READINESS_SCHEMA + CAMPAIGN_SCHEMA
 DIAGNOSTIC_ENROLLMENT_SCHEMA = """
@@ -374,13 +403,14 @@ def parse_client(obj, readiness):
         support = obj["support"]
         status_fields = {"computerName", "autoLogon", "console"}
         if (
-            not isinstance(support, dict) or not status_fields <= support.keys() <= status_fields | {"sshFingerprint", "adminName"}
+            not isinstance(support, dict) or not status_fields <= support.keys() <= status_fields | {"sshFingerprint", "adminName", "usersSignedOut"}
             or not valid_code(IDENTIFIER, support["computerName"])
             or support["autoLogon"] not in ("enabled", "disabled", "not-configured", "unknown")
             or support["console"] not in ("guest-present", "guest-absent", "unknown")
             or (state in ("present", "absent") and support["console"] != f"guest-{state}")
             or ("sshFingerprint" in support and not valid_code(SSH_HOST_FINGERPRINT, support["sshFingerprint"]))
             or ("adminName" in support and not valid_text(support["adminName"], 64))
+            or ("usersSignedOut" in support and type(support["usersSignedOut"]) is not bool)
         ):
             raise RequestError("invalid-support-report")
     return obj
@@ -437,6 +467,34 @@ def connect(path, create=False, *, read_only=False):
     return db
 
 
+def migrate_exam_windows(db):
+    if "auto_version" not in {row["name"] for row in db.execute("PRAGMA table_info(exam_windows)")}:
+        db.execute("ALTER TABLE exam_windows ADD COLUMN auto_version TEXT")
+        db.commit()
+
+
+def migrate_assignment_history(db):
+    """Remove the legacy uniqueness constraint without discarding history."""
+    indexes = db.execute("PRAGMA index_list(assignments)").fetchall()
+    legacy = any(row["unique"] and [column["name"] for column in db.execute(
+        f"PRAGMA index_info({row['name']!r})")] == ["device_id", "exam_id"] for row in indexes)
+    if not legacy:
+        return
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        db.execute("""CREATE TABLE assignments_new (
+            device_id TEXT NOT NULL REFERENCES devices(device_id),
+            revision INTEGER NOT NULL CHECK (revision BETWEEN 1 AND 2147483647),
+            exam_id TEXT, PRIMARY KEY (device_id, revision))""")
+        db.execute("INSERT INTO assignments_new SELECT device_id, revision, exam_id FROM assignments")
+        db.execute("DROP TABLE assignments")
+        db.execute("ALTER TABLE assignments_new RENAME TO assignments")
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+
+
 def device_row(db, device_id):
     return db.execute("SELECT * FROM devices WHERE device_id = ?", (device_id,)).fetchone()
 
@@ -485,19 +543,27 @@ def assign(db, device_id, exam_id):
     return assign_locked(db, device_id, exam_id)
 
 
-def assign_locked(db, device_id, exam_id):
+def assign_locked(db, device_id, exam_id, *, force=False):
     if device_row(db, device_id) is None:
         raise ValueError("Устройство не зарегистрировано")
     current = current_assignment(db, device_id)
-    if current["examId"] == exam_id:
+    if current["examId"] == exam_id and not force:
         return current
     if current["revision"] == MAX_REVISION:
         raise ValueError("Исчерпаны номера назначений")
-    try:
-        db.execute("INSERT INTO assignments VALUES (?, ?, ?)", (device_id, current["revision"] + 1, exam_id))
-    except sqlite3.IntegrityError as error:
-        raise ValueError("Этот экзамен уже назначали устройству") from error
+    db.execute("INSERT INTO assignments VALUES (?, ?, ?)", (device_id, current["revision"] + 1, exam_id))
+    if exam_id is not None:
+        boot = db.execute("SELECT boot_utc FROM device_boots WHERE device_id = ?", (device_id,)).fetchone()
+        if boot:
+            db.execute("INSERT INTO assignment_boots VALUES (?, ?, ?)",
+                       (device_id, current["revision"] + 1, boot["boot_utc"]))
     return current_assignment(db, device_id)
+
+
+def assignment_boot(db, device_id, revision):
+    row = db.execute("SELECT boot_utc FROM assignment_boots WHERE device_id = ? AND revision = ?",
+                     (device_id, revision)).fetchone()
+    return row["boot_utc"] if row else None
 
 
 def observation_age(observed_utc, now):
@@ -752,6 +818,19 @@ def poll(db, device_id, token, result, readiness=None, client=None):
     device = authenticated_device(db, device_id, token)
     now = utc_now()
     active = current_assignment(db, device_id)
+    if readiness is not None and readiness["observedUtc"] <= iso_utc(now):
+        db.execute("""INSERT INTO device_boots VALUES (?, ?, ?, ?)
+            ON CONFLICT(device_id) DO UPDATE SET boot_utc=excluded.boot_utc,
+                observed_utc=excluded.observed_utc, received_utc=excluded.received_utc
+            WHERE (excluded.boot_utc, excluded.observed_utc) > (device_boots.boot_utc, device_boots.observed_utc)""",
+            (device_id, readiness["bootUtc"], readiness["observedUtc"], iso_utc(now)))
+    # Подтверждение новой загрузки закрывает и неполученное старое назначение.
+    if readiness is not None and readiness["observedUtc"] <= iso_utc(now) and active["mode"] == "exam":
+        bound = assignment_boot(db, device_id, active["revision"])
+        current_boot = db.execute("SELECT boot_utc FROM device_boots WHERE device_id = ?", (device_id,)).fetchone()
+        if current_boot and bound != current_boot["boot_utc"]:
+            db.execute("UPDATE lti_guest_bindings SET closed = 1 WHERE device_id = ? AND closed = 0", (device_id,))
+            active = assign_locked(db, device_id, None)
     latest_report = device["latest_report"]
     last_applied = device["last_applied"]
     if result is not None:
@@ -776,8 +855,10 @@ def poll(db, device_id, token, result, readiness=None, client=None):
         (iso_utc(now), latest_report, last_applied, device_id),
     )
     record_readiness(db, device_id, active, json.loads(latest_report) if latest_report else None, result, readiness, now)
-    response = {"deviceId": device_id, **active}
     command = record_campaign(db, device_id, client, result, readiness, active, now)
+    auto_assign_ready_places(db, now, device_id=device_id)
+    active = current_assignment(db, device_id)
+    response = {"deviceId": device_id, **active}
     if command:
         response["alertAcknowledgement"] = command
     return response
@@ -1102,6 +1183,8 @@ def teacher_snapshot(db, device, exam_id, version, now, details=False, *, automa
         and observation and observation["state"] == "present"
         and snapshot["readiness"]["guestReady"]
     )
+    current_boot = db.execute("SELECT boot_utc FROM device_boots WHERE device_id = ?", (device_id,)).fetchone()
+    current_submission = bool(submission and (not current_boot or submission.get("bootUtc") == current_boot["boot_utc"]))
     summary = {
         "deviceId": device_id, "student": place["student"] if place else None, "sessionStudent": session_student,
         "sessionStudentSource": ("lti" if binding else "manual") if session_student else None,
@@ -1111,12 +1194,12 @@ def teacher_snapshot(db, device, exam_id, version, now, details=False, *, automa
         "examId": active["examId"], "assignedMode": active["mode"], "reportStatus": report_status,
         "reportReason": report["reason"] if report else None,
         "machineReady": intended_exam and snapshot["readiness"]["machineReady"], "guestReady": guest_ready,
-        "guestState": observation["state"] if observation else None, "submitted": submission is not None,
+        "admissionsOpen": exam_window(db, exam_id, now)["state"] == "active" if automatic_lti or db.execute(
+            "SELECT 1 FROM exam_windows WHERE exam_id = ?", (exam_id,)).fetchone() else True,
+        "guestState": observation["state"] if observation else None, "submitted": current_submission,
         "submissionSource": ("lti" if binding else "manual") if submission else None,
         "lastGuestExit": last_exit, "canSubmitAfterExit": eligible_exit and submission is None,
-        "normalTarget": normal_target, "canReturnToNormal": bool(
-            active["mode"] == "normal" or (intended_exam and (is_local_cleanup(report) or normal_target))
-        ),
+        "normalTarget": normal_target, "canReturnToNormal": bool(intended_exam and (is_local_cleanup(report) or normal_target)),
         "alert": {key: alerts[0][key] for key in ("current", "status", "reason")} if alerts else None,
     }
     if details:
@@ -1179,6 +1262,8 @@ def bind_lti_certificate(db, cert_id, exam_id, device_id, target, now=None, minu
         ):
             return
         raise ValueError("Сертификат уже использован для привязки Guest")
+    if db.execute("SELECT 1 FROM exam_windows WHERE exam_id = ?", (exam_id,)).fetchone():
+        require_exam_window(db, exam_id, now)
     save_lti_certificate(db, cert_id, exam_id, device_id, target, observation, now + timedelta(minutes=minutes))
 
 
@@ -1268,11 +1353,30 @@ def issue_guest_certificate(db, issuer, exams, token, body):
                           (exam_id, device_id, *(target[key] for key in SESSION_FIELDS))).fetchone()
     if existing is not None:
         if (existing["closed"] or existing["state"] not in ("pending", "verified")
-                or existing["expires_utc"] <= iso_utc(now) or existing["csr_digest"] != digest
+                or (existing["expires_utc"] <= iso_utc(now) and existing["state"] != "verified") or existing["csr_digest"] != digest
                 or existing["issuer_der"] != issuer.issuer_der or observation.get("ltiCertId") != existing["cert_id"]):
             raise ValueError("Сертификат не соответствует текущему сеансу Guest")
+        if existing["state"] != "verified":
+            require_exam_window(db, exam_id, now)
         leaf, issuer_der = existing["leaf_der"], existing["issuer_der"]
+        if existing["expires_utc"] <= iso_utc(now + timedelta(minutes=3)):
+            if existing["state"] != "verified":
+                require_exam_window(db, exam_id, now)
+            cert_id, leaf, expires = issuer.issue(csr, now)
+            db.execute("INSERT INTO lti_certificate_aliases VALUES (?, ?, ?)",
+                       (existing["cert_id"], cert_id, existing["expires_utc"]))
+            db.execute("UPDATE lti_certificate_aliases SET canonical_cert_id = ? WHERE canonical_cert_id = ?",
+                       (cert_id, existing["cert_id"]))
+            db.execute("DELETE FROM lti_issued_certificates WHERE cert_id = ?", (existing["cert_id"],))
+            db.execute("UPDATE lti_guest_bindings SET cert_id = ?, expires_utc = ? WHERE cert_id = ?",
+                       (cert_id, iso_utc(expires), existing["cert_id"]))
+            db.execute("INSERT INTO lti_issued_certificates VALUES (?, ?, ?, ?)",
+                       (cert_id, digest, leaf, issuer_der))
+            observation["ltiCertId"] = cert_id
+            db.execute("UPDATE device_campaign SET guest_observation = ? WHERE device_id = ?",
+                       (json.dumps(observation), device_id))
     else:
+        require_exam_window(db, exam_id, now)
         cert_id, leaf, expires = issuer.issue(csr, now)
         observation = selected_lti_guest(db, device_id, exam_id, target, utc_now())
         save_lti_certificate(db, cert_id, exam_id, device_id, target, observation, expires)
@@ -1304,6 +1408,10 @@ def record_lti_binding(db, payload, now=None, *, automatic_issuance_exams=()):
     cert_id, exam_id, uid = payload["certId"], payload["examId"], payload["uid"]
     db.execute("BEGIN IMMEDIATE")
     now = now or utc_now()
+    alias = db.execute("SELECT canonical_cert_id FROM lti_certificate_aliases WHERE cert_id = ? AND expires_utc > ?",
+                       (cert_id, iso_utc(now))).fetchone()
+    if alias:
+        cert_id = alias["canonical_cert_id"]
     binding = db.execute("SELECT * FROM lti_guest_bindings WHERE cert_id = ?", (cert_id,)).fetchone()
     if (
         binding is None or binding["exam_id"] != exam_id or binding["closed"]
@@ -1321,6 +1429,9 @@ def record_lti_binding(db, payload, now=None, *, automatic_issuance_exams=()):
         return HTTPStatus.CONFLICT
     if observation.get("ltiCertId") != cert_id:
         return HTTPStatus.CONFLICT
+    if exam_id in automatic_issuance_exams or db.execute("SELECT 1 FROM exam_windows WHERE exam_id = ?", (exam_id,)).fetchone():
+        if exam_window(db, exam_id, now)["state"] != "active":
+            return HTTPStatus.CONFLICT
     if binding["uid"] == uid:
         return HTTPStatus.NO_CONTENT
     other_bindings = db.execute(
@@ -1393,13 +1504,68 @@ def reset_place_confirmation(db, device_id, exam_id):
                        (json.dumps(observation), device_id))
 
 
-def group_assign(db, exam_id, mode, selection, targets, now, *, automatic_lti=False):
+def exam_window(db, exam_id, now):
+    row = db.execute("SELECT * FROM exam_windows WHERE exam_id = ?", (exam_id,)).fetchone()
+    if row is None:
+        return {"state": "not-started", "startedUtc": None, "endsUtc": None, "endedUtc": None, "remainingSeconds": 0}
+    seconds = (parse_utc(row["ends_utc"]) - now).total_seconds()
+    remaining = max(0, math.ceil(seconds))
+    return {"state": "ended" if row["ended_utc"] or seconds <= 0 else "active",
+            "startedUtc": row["started_utc"], "endsUtc": row["ends_utc"], "endedUtc": row["ended_utc"],
+            "remainingSeconds": 0 if row["ended_utc"] else remaining}
+
+
+def require_exam_window(db, exam_id, now):
+    if exam_window(db, exam_id, now)["state"] != "active":
+        raise ValueError("Приём новых участников закрыт: экзамен не начат или завершён")
+
+
+def ready_for_assignment(db, device_id, version, now):
+    device = device_row(db, device_id)
+    active = current_assignment(db, device_id)
+    report = confirmed_report(db, device_id, active,
+                              json.loads(device["latest_report"]) if device["latest_report"] else None, now)
+    normal = report and ((active["mode"] == "normal" and report["outcome"] == "applied") or is_local_cleanup(report))
+    boot = db.execute("SELECT * FROM device_boots WHERE device_id = ?", (device_id,)).fetchone()
+    support = support_snapshot(db, device_id, now)
+    installation = installation_status(db, device_id, version, now)
+    roster = db.execute("SELECT reset_utc FROM teacher_roster WHERE id = 1").fetchone()
+    visible = not roster or roster["reset_utc"] is None or installation.get("completedUtc", "") > roster["reset_utc"]
+    return bool(visible and normal and boot and elapsed_seconds(boot["received_utc"], now) < READINESS_TIMEOUT
+                and report["observedUtc"] >= boot["boot_utc"]
+                and fresh_observation({"observedUtc":boot["observed_utc"]}, now)
+                and support and support["fresh"] and support["revision"] == active["revision"]
+                and support["console"] == "guest-absent" and support.get("usersSignedOut") is True
+                and installation["status"] == "installed")
+
+
+def auto_assign_ready_places(db, now, *, device_id=None):
+    windows = [row for row in db.execute("SELECT exam_id, auto_version FROM exam_windows WHERE auto_version IS NOT NULL")
+               if exam_window(db, row["exam_id"], now)["state"] == "active"]
+    # Without a classroom/group selector, concurrent windows cannot choose a PC safely.
+    if len(windows) != 1:
+        return
+    window = windows[0]
+    devices = [device_id] if device_id is not None else [row["device_id"] for row in db.execute("SELECT device_id FROM devices")]
+    for selected in devices:
+        if current_assignment(db, selected)["mode"] != "normal":
+            continue
+        # Any prior assignment to this exam requires an explicit new teacher command.
+        # In particular a reboot or local normal must never re-open the old exam.
+        if db.execute("SELECT 1 FROM assignments WHERE device_id = ? AND exam_id = ?", (selected, window["exam_id"])).fetchone():
+            continue
+        if ready_for_assignment(db, selected, window["auto_version"], now):
+            assign_locked(db, selected, window["exam_id"])
+
+
+def group_assign(db, exam_id, mode, selection, targets, now, *, automatic_lti=False, version=None):
     devices = [row["device_id"] for row in db.execute("SELECT device_id FROM devices ORDER BY device_id")]
     if selection == "*":
         selection = [
             device_id for device_id in devices
-            if current_assignment(db, device_id)["examId"] == exam_id
-            or (not automatic_lti and get_place(db, device_id, exam_id) is not None)
+            if (ready_for_assignment(db, device_id, version, now) if mode == "exam" else
+                current_assignment(db, device_id)["examId"] == exam_id
+                or (not automatic_lti and get_place(db, device_id, exam_id) is not None))
         ]
     results = []
     for device_id in selection:
@@ -1430,7 +1596,14 @@ def group_assign(db, exam_id, mode, selection, targets, now, *, automatic_lti=Fa
                     raise ValueError("Выберите подтверждённый сеанс Guest в обновлённой панели")
                 if not same_fields(target, submission, SESSION_FIELDS):
                     raise ValueError("Сеанс Guest изменился или связь устарела. Обновите список")
-            assigned = assign_locked(db, device_id, exam_id if mode == "exam" else None)
+            force = mode == "exam" and bool(local_cleanup)
+            if mode == "exam" and (active["examId"] != exam_id or force) and (
+                automatic_lti or db.execute("SELECT 1 FROM exam_windows WHERE exam_id = ?", (exam_id,)).fetchone()
+            ):
+                require_exam_window(db, exam_id, now)
+            if mode == "exam" and automatic_lti and (active["examId"] != exam_id or force) and not ready_for_assignment(db, device_id, version, now):
+                raise ValueError("Нужны свежий подтверждённый normal, выход всех пользователей и готовая установка текущего выпуска")
+            assigned = assign_locked(db, device_id, exam_id if mode == "exam" else None, force=force)
             results.append({"deviceId": device_id, "status": "pending" if assigned != active else "unchanged"})
         except ValueError as error:
             results.append({"deviceId": device_id, "status": "blocked", "reason": str(error)})
@@ -1438,6 +1611,7 @@ def group_assign(db, exam_id, mode, selection, targets, now, *, automatic_lti=Fa
 
 
 TEACHER_ACTIONS = {
+    "start-exam": set(), "end-exam": set(),
     "list": set(), "details": {"deviceId"}, "bind": {"deviceId", "student"}, "move": {"deviceId", "destination"},
     "exam": {"devices"}, "normal": {"devices"}, "guest": {"deviceId", "target", "checks"},
     "submit": {"deviceId", "target"}, "dismiss": {"deviceId", "target"},
@@ -1478,6 +1652,18 @@ def teacher_dispatch(db_path, owner_uid, expected_version, uid, request, *, auto
 
 
 def teacher_command(db, uid, owner_uid, exam_id, version, action, request, now, *, automatic_lti=False):
+    if action in ("start-exam", "end-exam"):
+        if action == "start-exam":
+            db.execute("INSERT OR IGNORE INTO exam_windows (exam_id, started_utc, ends_utc, ended_utc, auto_version) VALUES (?, ?, ?, NULL, ?)",
+                       (exam_id, iso_utc(now), iso_utc(now + timedelta(minutes=200)), version if automatic_lti else None))
+            if automatic_lti:
+                db.execute("UPDATE exam_windows SET auto_version = COALESCE(auto_version, ?) WHERE exam_id = ?", (version, exam_id))
+                auto_assign_ready_places(db, now)
+        else:
+            if exam_window(db, exam_id, now)["state"] == "not-started":
+                raise ValueError("Экзамен ещё не начат")
+            db.execute("UPDATE exam_windows SET ended_utc = COALESCE(ended_utc, ?) WHERE exam_id = ?", (iso_utc(now), exam_id))
+        return exam_window(db, exam_id, now)
     if action == "list":
         devices = db.execute("""SELECT d.*, s.snapshot AS support_label FROM devices d
             LEFT JOIN device_support s USING (device_id)
@@ -1485,7 +1671,7 @@ def teacher_command(db, uid, owner_uid, exam_id, version, action, request, now, 
             LEFT JOIN teacher_roster r ON r.id = 1
             WHERE r.reset_utc IS NULL OR json_extract(c.installation, '$.completedUtc') > r.reset_utc
             ORDER BY d.device_id""")
-        return {"owner": uid == owner_uid, "places": [
+        return {"owner": uid == owner_uid, "examWindow": exam_window(db, exam_id, now), "places": [
             {**teacher_snapshot(db, device, exam_id, version, now, automatic_lti=automatic_lti),
              **device_display_fields(json.loads(device["support_label"] or "null"))} for device in devices
         ]}
@@ -1506,7 +1692,7 @@ def teacher_command(db, uid, owner_uid, exam_id, version, action, request, now, 
             )
         ):
             raise ValueError("Недопустимая привязка текущего сеанса")
-        return group_assign(db, exam_id, action, selected, targets, now, automatic_lti=automatic_lti)
+        return group_assign(db, exam_id, action, selected, targets, now, automatic_lti=automatic_lti, version=version)
     device_id = request["deviceId"]
     device = device_row(db, device_id) if valid_code(IDENTIFIER, device_id) else None
     if device is None:
@@ -2103,12 +2289,14 @@ class PollHandler(BaseHTTPRequestHandler):
     def log_message(self, _format, *_values):
         pass
 
-    def reply(self, status_code, obj, *, support=False):
+    def reply(self, status_code, obj, *, support=False, assignment_boot_utc=None):
         body = json.dumps(obj, separators=(",", ":")).encode("utf-8")
         self.send_response(status_code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(body)))
+        if assignment_boot_utc:
+            self.send_header("X-ExamLab-Assignment-Boot", assignment_boot_utc)
         if support:
             self.send_header("X-ExamLab-Support", "1")
             self.send_header("X-ExamLab-Admin-Label", "1")
@@ -2191,6 +2379,7 @@ class PollHandler(BaseHTTPRequestHandler):
             device_id, result, readiness, client = parse_poll(body)
             with closing(connect(self.server.db_path)) as db, db:
                 response = poll(db, device_id, bearer[1], result, readiness, client)
+                bound_boot = assignment_boot(db, device_id, response["revision"]) if response["mode"] == "exam" else None
         except RequestError as error:
             self.reply(HTTPStatus.BAD_REQUEST, {"error": str(error)})
         except PermissionError:
@@ -2198,7 +2387,7 @@ class PollHandler(BaseHTTPRequestHandler):
         except sqlite3.Error:
             self.reply(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "database-unavailable"})
         else:
-            self.reply(HTTPStatus.OK, response, support=True)
+            self.reply(HTTPStatus.OK, response, support=True, assignment_boot_utc=bound_boot)
 
     def receive_recovery_key(self):
         expected_key_id = getattr(self.server, "recovery_key_id", None)
@@ -2336,6 +2525,9 @@ class PollHandler(BaseHTTPRequestHandler):
     def receive_enrollment(self):
         if not self.trusted_proxy():
             self.reply(HTTPStatus.NOT_FOUND, {"error": "not-found"})
+            return
+        if not enrollment_client_allowed(self.headers.get_all("X-ExamLab-Client-Address", [])):
+            self.reply(HTTPStatus.FORBIDDEN, {"error": "client-network-denied"})
             return
         lengths = self.headers.get_all("Content-Length", [])
         if len(lengths) != 1 or not re.fullmatch(r"[0-9]{1,3}", lengths[0]) or "Transfer-Encoding" in self.headers:
@@ -2584,6 +2776,8 @@ def main():
         with closing(connect(path, create=create)) as db, db:
             schema = SCHEMA if create else READINESS_SCHEMA + CAMPAIGN_SCHEMA
             db.executescript(schema + (DIAGNOSTIC_ENROLLMENT_SCHEMA if pilot is not None else ""))
+            migrate_assignment_history(db)
+            migrate_exam_windows(db)
             if command == "serve":
                 db.execute("SELECT 1 FROM devices LIMIT 1")
             elif command in ("register", "rotate-token"):

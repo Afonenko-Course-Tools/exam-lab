@@ -1,6 +1,8 @@
-# Переносимый тест. Подменены чтение томов Win32, проверка Windows ACL и размеры компонентов.
+﻿# Переносимый тест. Подменены чтение томов Win32, проверка Windows ACL и размеры компонентов.
 # Проверяются расчёт порогов, очистка файлов и квитанция диагностики с подменённым HTTP.
 $ErrorActionPreference = 'Stop'
+$script:cachedDownloadCaptures = @()
+function Save-ExamLabCachedDownloads($Artifacts) { $script:cachedDownloadCaptures += @($Artifacts) }
 Set-StrictMode -Version 2
 
 $launcher = Join-Path $PSScriptRoot '../setup/Start-ExamLab.Native.ps1.in'
@@ -375,3 +377,5 @@ public static class ExamLabCacheCommitFixture
         'PASS: случайный номер из ответа 201, SHA-256 отправленного ZIP и проверка повтора для обеих форм квитанции.'
     } finally { Remove-Item -LiteralPath $directory -Recurse -Force }
 }
+
+if (-not $script:cachedDownloadCaptures.Count) { throw 'Pinned download ownership was not captured.' }

@@ -34,11 +34,31 @@ foreach ($line in @(
     Assert-Throws { Get-ExamLabSshOperatorKey $line } 'чужой формат ключа'
 }
 
-$config = (Get-ExamLabSshConfiguration) -split '\r?\n'
+# The exact observed stock root ACE is safe for the directory only; no write/delete grants.
+function New-AclFixture([string]$Sid, $Rights) {
+    [pscustomobject]@{IdentityReference=[pscustomobject]@{Value=$Sid};AccessControlType='Allow';FileSystemRights=$Rights;
+        IsInherited=$false;InheritanceFlags=3;PropagationFlags=0}
+}
+$full = [Security.AccessControl.FileSystemRights]::FullControl
+$read = [Security.AccessControl.FileSystemRights]::ReadAndExecute -bor [Security.AccessControl.FileSystemRights]::Synchronize
+$privateAcl = @((New-AclFixture 'S-1-5-18' $full), (New-AclFixture 'S-1-5-32-544' $full))
+$stockAcl = $privateAcl + @((New-AclFixture 'S-1-5-11' $read))
+Assert-ExamLabSshAclRules 'S-1-5-32-544' $true $privateAcl
+Assert-ExamLabSshAclRules 'S-1-5-32-544' $true $stockAcl -RootDirectory
+Assert-Throws { Assert-ExamLabSshAclRules 'S-1-5-32-544' $true $stockAcl } 'read ACE на private файле'
+foreach ($badRights in @([Security.AccessControl.FileSystemRights]::Write,
+    ($read -bor [Security.AccessControl.FileSystemRights]::Delete),
+    ($read -bor [Security.AccessControl.FileSystemRights]::CreateFiles))) {
+    Assert-Throws { Assert-ExamLabSshAclRules 'S-1-5-32-544' $true ($privateAcl + @((New-AclFixture 'S-1-5-11' $badRights))) -RootDirectory } 'чужая запись/удаление в root'
+}
+Assert-Throws { Assert-ExamLabSshAclRules 'S-1-5-32-544' $false $stockAcl -RootDirectory } 'неprotected root'
+Assert-Throws { Assert-ExamLabSshAclRules 'S-1-5-11' $true $stockAcl -RootDirectory } 'чужой owner root'
+
+$config = (Get-ExamLabSshConfiguration 'Teacher') -split '\r?\n'
 foreach ($expected in @('AddressFamily inet','Port 22','HostKey __PROGRAMDATA__/ssh/ssh_host_ed25519_key',
     'AuthenticationMethods publickey','PasswordAuthentication no','KbdInteractiveAuthentication no',
     'AuthorizedKeysFile __PROGRAMDATA__/ssh/administrators_authorized_keys',
-    'AllowUsers examlab-recovery@10.135.250.231','DisableForwarding yes')) {
+    'AllowUsers teacher@10.135.250.231','DisableForwarding yes')) {
     if (@($config | Where-Object { $_ -ceq $expected }).Count -ne 1) {
         throw "Отсутствует точное ограничение OpenSSH: $expected."
     }
@@ -125,3 +145,147 @@ $stores.ActiveStore[$allow.Name] = New-RuleFixture $allow
 Assert-Throws { Enable-ExamLabSshFirewallRule $allow } 'правило с этим именем уже принадлежит другой политике'
 
 'PASS: Ed25519 input, fail-closed sshd config and effective firewall readback (mock Windows cmdlets).'
+
+foreach ($badAccount in @('', 'admin user', 'admin@host', "admin`nPasswordAuthentication yes", '*')) {
+    Assert-Throws { Get-ExamLabSshConfiguration $badAccount } 'небезопасное имя администратора'
+}
+
+# Real ssh-keygen checks key derivation; these portable filesystem substitutes do not test Windows ACLs.
+$keygen = (Get-Command ssh-keygen -ErrorAction Stop).Source
+$keyDirectory = Join-Path ([IO.Path]::GetTempPath()) ('examlab-key-test-' + [Guid]::NewGuid().ToString('N'))
+$null = New-Item -ItemType Directory -Path $keyDirectory
+function Assert-ExamLabSshPrivatePath([string]$Path) { }
+function Protect-ExamLabSshPublicKey([string]$Path) { }
+function Write-ExamLabSshPrivateFile([string]$Path, [string]$Content) {
+    [IO.File]::WriteAllText($Path, $Content, [Text.UTF8Encoding]::new($false))
+}
+try {
+    $private = Join-Path $keyDirectory 'ssh_host_ed25519_key'
+    & $keygen -q -t ed25519 -N '' -f $private
+    if ($LASTEXITCODE -ne 0) { throw 'Не удалось создать временный ключ для проверки.' }
+    if (Test-ExamLabSshPrivateStructureDamaged ([IO.File]::ReadAllBytes($private))) { throw 'Исправный OpenSSH ключ назван повреждённым.' }
+    $encrypted = Join-Path $keyDirectory 'encrypted'
+    & $keygen -q -t ed25519 -N 'fixture-passphrase' -f $encrypted
+    if ($LASTEXITCODE -ne 0) { throw 'Не удалось создать encrypted fixture.' }
+    if (Test-ExamLabSshPrivateStructureDamaged ([IO.File]::ReadAllBytes($encrypted))) { throw 'Зашифрованный ключ назван повреждённым.' }
+    $hashBefore = (Get-FileHash $private).Hash
+    $fingerprintBefore = Get-ExamLabSshHostFingerprint $keygen $keyDirectory
+    Remove-Item -LiteralPath ($private + '.pub')
+    Repair-ExamLabSshHostPublicKey $keygen $keyDirectory
+    if (-not (Test-Path -LiteralPath ($private + '.pub')) -or
+        (Get-ExamLabSshHostFingerprint $keygen $keyDirectory) -cne $fingerprintBefore -or
+        (Get-FileHash $private).Hash -cne $hashBefore) { throw 'Восстановление публичной части изменило закрытый ключ.' }
+    $publicBefore = [IO.File]::ReadAllText($private + '.pub')
+    Repair-ExamLabSshHostPublicKey $keygen $keyDirectory
+    if ([IO.File]::ReadAllText($private + '.pub') -cne $publicBefore) { throw 'Повторное восстановление изменило публичный ключ.' }
+    [IO.File]::WriteAllText($private + '.pub', 'damaged public part')
+    Repair-ExamLabSshHostPublicKey $keygen $keyDirectory
+    if ([IO.File]::ReadAllText($private + '.pub') -cne $publicBefore) { throw 'Повреждённая публичная часть не восстановлена.' }
+    [IO.File]::WriteAllText($private, 'invalid private key')
+    Assert-Throws { Repair-ExamLabSshHostPublicKey $keygen $keyDirectory } 'непригодный закрытый ключ'
+    if ([IO.File]::ReadAllText($private) -cne 'invalid private key') { throw 'Непригодный закрытый ключ был молча заменён.' }
+    if (Test-ExamLabSshOwnedPrivateDamaged $keyDirectory) { throw 'Нет journal — нет доказательства владения повреждёнными байтами.' }
+    $owned = @{Schema=1;FileHashes=@{ssh_host_ed25519_key=(Get-FileHash $private).Hash}}
+    $owned | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $keyDirectory 'examlab-recovery.resources.json')
+    if (-not (Test-ExamLabSshOwnedPrivateDamaged $keyDirectory)) { throw 'Структурно непригодные собственные байты не распознаны.' }
+    [IO.File]::WriteAllText($private, 'external change')
+    if (Test-ExamLabSshOwnedPrivateDamaged $keyDirectory) { throw 'Чужое изменение не должно разрешать ротацию.' }
+} finally { Remove-Item -LiteralPath $keyDirectory -Recurse -Force }
+'PASS: реальная пара Ed25519 переиспользуется; публичная часть восстанавливается без смены закрытого ключа.'
+
+# Portable uninstall scenarios run only in a temporary directory, with Windows cmdlets substituted.
+$removeDefinition = $ast.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Remove-ExamLabManagedSsh'}, $true).Extent.Text
+$removeDefinition = $removeDefinition.Replace("[Environment]::GetFolderPath('CommonApplicationData')", '$script:sshTestBase').Replace("[Environment]::GetFolderPath('Windows')", '$script:sshTestBase')
+. ([scriptblock]::Create($removeDefinition))
+$script:sshTestBase = Join-Path ([IO.Path]::GetTempPath()) ('examlab-remove-test-' + [Guid]::NewGuid().ToString('N'))
+$testRoot = Join-Path $script:sshTestBase 'ssh'
+$null = New-Item -ItemType Directory -Path $testRoot
+$stores.PersistentStore.Clear()
+$stores.ActiveStore.Clear()
+function Get-Service { [CmdletBinding()]param($Name) }
+$script:capabilityRemoved = 0
+$script:capabilityState='Installed'
+$script:capabilityRestart=$false
+$script:capabilityHoldState=$false
+function Get-WindowsCapability { param([switch]$Online,$Name) [pscustomobject]@{State=$script:capabilityState} }
+function Remove-WindowsCapability {
+    param([switch]$Online,$Name)
+    $script:capabilityRemoved++
+    if (-not $script:capabilityRestart -and -not $script:capabilityHoldState) { $script:capabilityState='NotPresent' }
+    [pscustomobject]@{RestartNeeded=$script:capabilityRestart}
+}
+try {
+    $marker = Join-Path $testRoot 'examlab-recovery.owner'
+    $journal = Join-Path $testRoot 'examlab-recovery.resources.json'
+    $file = Join-Path $testRoot 'sshd_config'
+    [IO.File]::WriteAllText($marker, ('ExamLab-RecoverySSH:1:pending:' + ('a' * 43) + '='))
+    $missing = Remove-ExamLabManagedSsh
+    if ($missing.Status -cne 'NeedsReview' -or $script:capabilityRemoved) { throw 'Legacy SSH without hashes was removed.' }
+    [IO.File]::WriteAllText($file, 'applied')
+    $record = @{Schema=1;RootCreated=$true;FileHashes=@{sshd_config=(Get-FileHash $file).Hash}}
+    $record | ConvertTo-Json | Set-Content -LiteralPath $journal
+    [IO.File]::WriteAllText($file, 'external change')
+    $conflict = Remove-ExamLabManagedSsh
+    if ($conflict.Status -cne 'NeedsReview' -or $script:capabilityRemoved -or
+        [IO.File]::ReadAllText($file) -cne 'external change') { throw 'SSH uninstall did not preserve external file change.' }
+    [IO.File]::WriteAllText($file, 'applied')
+    $script:capabilityHoldState=$true
+    $unconfirmed = Remove-ExamLabManagedSsh
+    if ($unconfirmed.Status -cne 'NeedsReview' -or -not (Test-Path -LiteralPath $marker) -or
+        -not (Test-Path -LiteralPath $journal) -or -not (Test-Path -LiteralPath $file)) {
+        throw 'Unconfirmed capability readback lost SSH ownership proof or files.'
+    }
+    $script:capabilityHoldState=$false
+    $script:capabilityRestart=$true
+    $pendingRestart = Remove-ExamLabManagedSsh
+    if ($pendingRestart.Status -cne 'NeedsRestart' -or -not $pendingRestart.Residuals.Count -or
+        -not (Test-Path -LiteralPath $marker) -or -not (Test-Path -LiteralPath $journal) -or
+        [IO.File]::ReadAllText($file) -cne 'applied') { throw 'Pending reboot lost SSH ownership proof or files.' }
+    # Windows finishes servicing during the simulated reboot; the repeat only cleans retained files.
+    $script:capabilityRestart=$false
+    $script:capabilityState='NotPresent'
+    $removed = Remove-ExamLabManagedSsh
+    if ($removed.Status -cne 'Removed' -or $removed.Residuals.Count -or $script:capabilityRemoved -ne 2 -or
+        (Test-Path -LiteralPath $testRoot)) { throw 'Owned pending SSH installation not cleaned.' }
+    if ((Remove-ExamLabManagedSsh).Status -cne 'NotOwned') { throw 'Repeated SSH uninstall is not idempotent.' }
+    # A stock preexisting root is kept even after all our files are removed.
+    $null = New-Item -ItemType Directory -Path $testRoot
+    [IO.File]::WriteAllText($marker, ('ExamLab-RecoverySSH:1:pending:' + ('a' * 43) + '='))
+    [IO.File]::WriteAllText($file, 'applied')
+    @{Schema=1;RootCreated=$false;FileHashes=@{sshd_config=(Get-FileHash $file).Hash}} | ConvertTo-Json | Set-Content -LiteralPath $journal
+    $preserved = Remove-ExamLabManagedSsh
+    if ($preserved.Status -cne 'Removed' -or -not $preserved.PreservedRoot -or $preserved.Residuals.Count -or
+        -not (Test-Path -LiteralPath $testRoot) -or @(Get-ChildItem -LiteralPath $testRoot -Force).Count) {
+        throw 'Preexisting stock SSH directory was not preserved empty.'
+    }
+
+} finally { if (Test-Path -LiteralPath $script:sshTestBase) { Remove-Item -LiteralPath $script:sshTestBase -Recurse -Force } }
+'PASS: удаление SSH сохраняет чужие изменения, выявляет legacy без хешей, очищает pending и допускает повтор (подменены Windows cmdlets).'
+
+# Execute the actual existing-empty-root adoption block, using the portable filesystem.
+$preparation = $ast.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Invoke-ExamLabOpenSshPreparation'}, $true)
+$adoption = $preparation.Find({param($n) $n -is [Management.Automation.Language.IfStatementAst] -and
+    $n.Extent.Text.StartsWith('if (-not (Test-Path -LiteralPath $marker))')}, $true)
+if (-not $adoption) { throw 'Existing-root adoption branch not found.' }
+$adopt = [scriptblock]::Create('param($root,$marker,$pending,$capability,$service,$defaultRuleName,$rules); ' + $adoption.Extent.Text)
+$adoptionRoot = Join-Path ([IO.Path]::GetTempPath()) ('examlab-adopt-test-' + [Guid]::NewGuid().ToString('N'))
+$null = New-Item -ItemType Directory -Path $adoptionRoot
+$stores.PersistentStore.Clear()
+$stores.ActiveStore.Clear()
+$listeners=@()
+try {
+    $marker = Join-Path $adoptionRoot 'examlab-recovery.owner'
+    $pending = 'ExamLab-RecoverySSH:1:pending:' + ('a' * 43) + '='
+    $foreign = Join-Path $adoptionRoot 'foreign-file'
+    [IO.File]::WriteAllText($foreign, 'keep')
+    Assert-Throws { & $adopt $adoptionRoot $marker $pending $absent $null 'OpenSSH-Server-In-TCP' $rules } 'непустой чужой root'
+    if (Test-Path -LiteralPath $marker) { throw 'Непустой root принят во владение.' }
+    if ([IO.File]::ReadAllText($foreign) -cne 'keep') { throw 'Чужой файл изменён.' }
+    Remove-Item -LiteralPath $foreign
+    & $adopt $adoptionRoot $marker $pending $absent $null 'OpenSSH-Server-In-TCP' $rules
+    $ownership = [IO.File]::ReadAllText((Join-Path $adoptionRoot 'examlab-recovery.resources.json')) | ConvertFrom-Json
+    if ($ownership.RootCreated -cne $false -or [IO.File]::ReadAllText($marker) -cne $pending) {
+        throw 'Пустой предсуществующий root не записан как сохраняемый.'
+    }
+} finally { Remove-Item -LiteralPath $adoptionRoot -Recurse -Force }
+'PASS: штатный read-only root допускается только пустым при отсутствии SSH; его ACL не переписывается, чужой непустой root отклоняется (Windows API подменены).'

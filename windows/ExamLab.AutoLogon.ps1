@@ -56,11 +56,61 @@ function Assert-ExamLabAutoLogonPolicy {
     } finally { $policy.Dispose() }
 }
 
+function Add-ExamLabAutoLogonValues($Record) {
+    # Schema 1 stored only these known original strings and the pause intent.
+    # GuestName is Windows-observed provenance, never an ExamLab applied value.
+    $flag = if ($Record.Pause) { '0' } else { '1' }
+    $values = [pscustomobject]@{
+        AutoAdminLogon=[pscustomobject]@{
+            Original=[pscustomobject]@{Present=$true; Kind='String'; Value='1'}
+            Applied=[pscustomobject]@{Present=$true; Kind='String'; Value=$flag}
+        }
+        DefaultUserName=[pscustomobject]@{
+            Original=[pscustomobject]@{Present=$true; Kind='String'; Value=$Record.UserName}
+            Applied=[pscustomobject]@{Present=$true; Kind='String'; Value=$Record.UserName}
+        }
+    }
+    Add-Member -InputObject $Record -NotePropertyName Values -NotePropertyValue $values
+    $Record.Schema=2
+}
+
+function Assert-ExamLabAutoLogonValues($Record) {
+    if ($Record.Values -isnot [pscustomobject] -or @($Record.Values.PSObject.Properties).Count -ne 2 -or
+        @($Record.Values.PSObject.Properties.Name | Where-Object { $_ -cnotin 'AutoAdminLogon','DefaultUserName' }).Count) {
+        throw 'Недостоверный список отдельных параметров автовхода.'
+    }
+    foreach ($name in @('AutoAdminLogon','DefaultUserName')) {
+        $entry=$Record.Values.$name
+        if ($entry -isnot [pscustomobject] -or @($entry.PSObject.Properties).Count -ne 2 -or
+            @($entry.PSObject.Properties.Name | Where-Object { $_ -cnotin 'Original','Applied' }).Count) { throw 'Недостоверная запись параметра автовхода.' }
+        foreach ($kind in @('Original','Applied')) {
+            $value=$entry.$kind
+            if ($value -isnot [pscustomobject] -or @($value.PSObject.Properties).Count -ne 3 -or
+                @($value.PSObject.Properties.Name | Where-Object { $_ -cnotin 'Present','Kind','Value' }).Count -or
+                $value.Present -isnot [bool] -or -not $value.Present -or $value.Kind -cne 'String' -or $value.Value -isnot [string]) {
+                throw 'Недостоверные наличие, тип или значение параметра автовхода.'
+            }
+        }
+    }
+    if ($Record.Values.AutoAdminLogon.Original.Value -cne '1' -or
+        $Record.Values.AutoAdminLogon.Applied.Value -cnotin '0','1' -or
+        (-not $Record.Pause -and $Record.Values.AutoAdminLogon.Applied.Value -cne '1') -or
+        $Record.Values.DefaultUserName.Original.Value -cne $Record.UserName -or
+        $Record.Values.DefaultUserName.Applied.Value -cne $Record.UserName) {
+        throw 'Значения автовхода не соответствуют подтверждённому исходному входу.'
+    }
+}
+
 function Read-ExamLabAutoLogonRecord {
     if (-not (Test-ExistingFile $script:AutoLogonRecord)) { return }
     Assert-SafePath $script:AutoLogonRecord
     $record = [IO.File]::ReadAllText($script:AutoLogonRecord) | ConvertFrom-Json -DateKind String
-    if (@($record.PSObject.Properties).Count -ne 7 -or $record.Schema -ne 1 -or
+    $legacy = $record.Schema -eq 1
+    $fields = @('Schema','Sid','UserName','DomainName','Force','Pause','GuestName')
+    if (-not $legacy) { $fields += 'Values' }
+    if (($record.Schema -isnot [int] -and $record.Schema -isnot [long]) -or $record.Schema -notin 1,2 -or
+        @($record.PSObject.Properties).Count -ne $fields.Count -or
+        @($record.PSObject.Properties.Name | Where-Object { $_ -cnotin $fields }).Count -or
         $record.Sid -cnotmatch '\AS-1-5-21-[0-9]+-[0-9]+-[0-9]+-[0-9]+\z' -or
         $record.UserName -isnot [string] -or $record.UserName -notmatch '\A[^\\/:*?"<>|\x00-\x1f]{1,64}\z' -or
         ($null -ne $record.DomainName -and $record.DomainName -isnot [string]) -or
@@ -69,6 +119,8 @@ function Read-ExamLabAutoLogonRecord {
         ($null -ne $record.GuestName -and ($record.Pause -cne 'Exam' -or $record.GuestName -cnotmatch $script:SharedPcGuestName))) {
         throw 'Защищённая запись исходного автовхода Windows недостоверна.'
     }
+    if ($legacy) { Add-ExamLabAutoLogonValues $record }
+    Assert-ExamLabAutoLogonValues $record
     $record
 }
 
@@ -122,6 +174,7 @@ function Initialize-ExamLabAutoLogonBaseline($OrdinaryAccounts) {
         Force=$settings.Force; Pause=$null; GuestName=$null
     }
     Assert-ExamLabAutoLogonAccount $record
+    Add-ExamLabAutoLogonValues $record
     Write-ControllerJson $script:AutoLogonRecord $record
 }
 
@@ -146,6 +199,7 @@ function Suspend-ExamLabAutoLogon([ValidateSet('Prepare','Exam')][string]$Reason
             throw 'Исходные параметры автовхода Windows изменились перед приостановкой.'
         }
         $record.Pause = $Reason
+        $record.Values.AutoAdminLogon.Applied.Value = '0'
         Write-ControllerJson $script:AutoLogonRecord $record
         $key.SetValue('AutoAdminLogon', '0', 'String')
         if ((Get-ExamLabAutoLogonValue $key 'AutoAdminLogon') -cne '0') { throw 'Приостановка автовхода Windows не подтверждена.' }
@@ -182,7 +236,13 @@ function Restore-ExamLabAutoLogon([switch]$ForPreparation) {
         }
         if ($flag -ceq '0') {
             if (-not (Test-ControllerNoGuestSession)) { throw 'Во время восстановления обнаружился сеанс Guest.' }
-            if ($settings.UserName -cne $record.UserName) { $key.SetValue('DefaultUserName', $record.UserName, 'String') }
+            if ($settings.UserName -cne $record.UserName) {
+                $record.Values.DefaultUserName.Applied.Value = $record.UserName
+                Write-ControllerJson $script:AutoLogonRecord $record
+                $key.SetValue('DefaultUserName', $record.UserName, 'String')
+            }
+            $record.Values.AutoAdminLogon.Applied.Value = '1'
+            Write-ControllerJson $script:AutoLogonRecord $record
             $key.SetValue('AutoAdminLogon', '1', 'String')
             $readback = Read-ExamLabAutoLogonSettings $key
             if ($readback.Flag -cne '1' -or -not (Test-ExamLabAutoLogonMetadata $record $readback)) {
@@ -190,6 +250,7 @@ function Restore-ExamLabAutoLogon([switch]$ForPreparation) {
             }
         }
     } finally { $key.Dispose() }
+    $record.Values.AutoAdminLogon.Applied.Value = '1'
     $record.Pause = $null
     $record.GuestName = $null
     Write-ControllerJson $script:AutoLogonRecord $record

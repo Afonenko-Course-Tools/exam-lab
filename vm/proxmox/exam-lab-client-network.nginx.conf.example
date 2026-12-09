@@ -1,0 +1,7 @@
+# Подключить один раз в контексте http, до клиентских location ExamLab.
+# Нужен стандартный ngx_http_realip_module. Проверяется исходный TCP peer,
+# даже если в другом месте Nginx включён разбор X-Forwarded-For/X-Real-IP.
+geo $realip_remote_addr $exam_lab_client_allowed {
+    default 0;
+    10.0.0.0/8 1;
+}

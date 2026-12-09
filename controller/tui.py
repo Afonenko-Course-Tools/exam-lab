@@ -1,6 +1,7 @@
 import argparse
 import asyncio
 from dataclasses import dataclass
+from zoneinfo import ZoneInfo
 from datetime import datetime
 import json
 import os
@@ -43,6 +44,7 @@ ALERT = {
 ALERT_REASON = {"control-signal": "контрольный сигнал", "canary-read": "чтение контрольного файла"}
 REPORT_REASON = {
     "full-not-ready": ("Нет допуска", "Полный режим недоступен"),
+    "ordinary-session-present": ("Дождитесь выхода", "Обычный пользователь или администратор ещё не вышел из Windows"),
     "guest-still-present": ("Проверить Guest", "Выход Guest не подтверждён Windows"),
     "autologon-restore-pending": ("Проверить автовход", "Обычный режим применён. Восстановление автовхода требует проверки"),
     "machine-preflight-failed": ("Проверки ПК", "Проверки ПК завершились отказом"),
@@ -73,13 +75,15 @@ FILE_TRACE_PREFIX = "file-trace-"
 FILE_TRACE_ID = re.compile(FILE_TRACE_PREFIX + r"[A-Za-z0-9._-]{1,53}")
 HELP = """↑ ↓  Выбрать место     Enter  Открыть действия на месте
 Пробел  Отметить ПК     A  Отметить места этого экзамена
-E  Включить экзамен     N  Вернуть в обычный режим
+S  Начать 200 минут     X  Закрыть допуск
+E  Назначить выбранным ПК     N  Вернуть в обычный режим
 Tab  Перейти к кнопкам   R  Обновить   F1  Справка   Q  Выйти
 
 Мышь выбирает строку и нажимает кнопки. Повторный щелчок по строке открывает её действия.
 Команды применяются к отмеченным ПК или к выбранной строке.
 Возврат в обычный режим после экзамена требует сверки сдачи преподавателем и выхода Guest.
-Сдачу и оценку смотрите в PrairieLearn. В панели видна отметка ручной сверки.
+Готовые ПК подключаются к начатому экзамену автоматически; после перезагрузки назначьте ПК явно.
+ФИО поступают из подтверждённого входа Moodle LTI. Сдачу и оценку смотрите в PrairieLearn.
 В колонке «Версия» ✓ означает ожидаемый выпуск по итоговому отчёту, ≠ — другой выпуск, ? — нет подтверждения.
 Для снятия тревоги владелец подтверждает конкретное событие в действиях на месте."""
 
@@ -224,6 +228,10 @@ def place_guidance(row, exam_id, *, brief=False, owner=False, manual=False):
             return label("Вернуть режим", "Guest вышел. Доступен обычный режим.", GREEN)
         return label("Дождаться выхода", "Дождитесь подтверждения выхода Guest.", YELLOW)
     student = place_student(row, manual=manual)
+    if row.get("admissionsOpen") is False and row["machineReady"]:
+        if row["guestState"] == "present" and student and row.get("sessionStudentSource") == "lti":
+            return label("Работа продолжается", "Допуск закрыт. Открытая работа и текущий Guest сохраняются.", GREEN)
+        return label("Допуск закрыт", "Время допуска завершено. Новые входы и LTI-запуски запрещены.", YELLOW)
     if row["guestReady"] and student:
         return label("Можно начинать", "Преподаватель сверил Guest. Можно начинать.", GREEN)
     if row.get("canSubmitAfterExit") and visible_guest_exit(row, manual=manual):
@@ -477,7 +485,7 @@ class ExamTUI(App):
     #key-hint { height: 1; padding: 0 1; background: #dce8f1; color: #153c56; }
     .toolbar { height: 1; grid-size: 4 1; grid-gutter: 0 1; margin: 0 1; }
     .toolbar Button { width: 100%; margin: 0; }
-    #mode-actions { grid-size: 2 1; margin-bottom: 1; }
+    #mode-actions { grid-size: 3 1; margin-bottom: 1; }
     .button-row { height: 1; }
     Button { border: none !important; height: 1; min-width: 4; width: auto; margin-right: 1; }
     Button:focus { text-style: bold underline; }
@@ -496,6 +504,8 @@ class ExamTUI(App):
     Screen.compact .dialog { padding: 0 1; }
     """
     BINDINGS = [
+        Binding("s", "exam_window('start-exam')", "Начать 200 мин", show=False),
+        Binding("x", "exam_window('end-exam')", "Завершить допуск", show=False),
         Binding("space", "toggle_mark", "Отметить", show=False),
         Binding("a", "mark_exam", "Места экзамена", show=False),
         Binding("e", "group('exam')", "Экзамен", show=False),
@@ -513,6 +523,7 @@ class ExamTUI(App):
         self.file_trace_exam = getattr(args, "file_trace_exam", None)
         self.manual_pilot = getattr(args, "manual_pilot", False)
         self.scope = ExamScope(args.exam)
+        self.exam_window = None
         self.rows = {}
         self.shown_ids = ()
         self.columns = ()
@@ -549,8 +560,9 @@ class ExamTUI(App):
             yield Button("Справка", id="help")
         with Grid(id="mode-actions", classes="toolbar"):
             yield Button("Включить экзамен", id="exam", variant="primary")
+            yield Button("Все готовые ПК", id="exam-ready", tooltip="Назначить экзамен всем активным готовым ПК после выхода всех пользователей")
             yield Button("Вернуть в обычный режим", id="normal", variant="success")
-        yield Static("↑↓ Место  Enter Действия  Space Отметить  R Обновить  Q Выйти", id="key-hint", markup=False)
+        yield Static("↑↓ Место  Enter Действия  S Старт  X Конец допуска  R Обновить  Q Выйти", id="key-hint", markup=False)
 
     @property
     def table(self):
@@ -581,9 +593,9 @@ class ExamTUI(App):
         compact = self.terminal_width < 72
         self.screen_stack[0].set_class(compact, "compact")
         if compact:
-            hints = "↑↓ Место  Enter Меню  Space Метка  F1 Справка  Q Выход"
+            hints = "↑↓ Место  Enter Меню  S Старт  X Конец  F1 Справка  Q Выйти"
         else:
-            hints = "↑↓ Место  Enter Действия  Space Отметить  R Обновить  Q Выйти"
+            hints = "↑↓ Место  Enter Действия  S Старт  X Конец допуска  R Обновить  Q Выйти"
         self.query_one("#key-hint", Static).update(hints)
         self.render_table()
         self.update_summary()
@@ -616,6 +628,7 @@ class ExamTUI(App):
             if scope != self.scope:
                 return
             self.owner = summary["owner"]
+            self.exam_window = summary.get("examWindow")
             if self.file_trace_active and not self.owner:
                 if isinstance(self.screen, Dialog):
                     self.screen.dismiss(None)
@@ -640,6 +653,7 @@ class ExamTUI(App):
     def select_exam(self, exam_id):
         self.scope = ExamScope(exam_id, self.scope.generation + 1)
         self.rows.clear()
+        self.exam_window = None
         self.marked.clear()
         self.updated = None
         self.connected = False
@@ -668,6 +682,19 @@ class ExamTUI(App):
         banner.append(f"  {self.scope.exam_id} · {self.args.version[:12]}")
         if self.owner:
             banner.append("  ·  Владелец", f"bold {GREEN}")
+        window = self.exam_window
+        if window:
+            if window["state"] == "active":
+                remaining = window["remainingSeconds"]
+                end_time = datetime.fromisoformat(window["endsUtc"].replace("Z", "+00:00")).astimezone(ZoneInfo("Europe/Minsk")).strftime("%H:%M")
+                banner.append(f" · Осталось {remaining // 60}:{remaining % 60:02d} · Конец {end_time} (Минск)", GREEN)
+            elif window["state"] == "ended":
+                banner.append(" · Допуск завершён", YELLOW)
+            else:
+                banner.append(" · S Начать 200 минут", CYAN)
+        ready_button = self.query_one("#exam-ready", Button)
+        ready_button.label = "Старт 200 мин" if not window or window["state"] == "not-started" else "Все готовые ПК"
+        ready_button.disabled = not self.connected or self.mutating or bool(window and window["state"] == "ended")
         self.query_one("#banner", Static).update(banner)
         if self.file_trace_exam:
             self.query_one("#scope-controls", Horizontal).display = self.owner
@@ -1015,9 +1042,28 @@ class ExamTUI(App):
     def close_group(self, _):
         self.active_group = None
 
+    def action_exam_window(self, action):
+        if self.screen is not self.screen_stack[0] or not self.connected or self.mutating:
+            return
+        scope = self.scope
+        title = "Начать экзамен на 200 минут" if action == "start-exam" else "Завершить допуск"
+        text = ("Общий конец отсчитывается сейчас. Готовые ПК подключатся автоматически после выхода всех пользователей, включая поздние. После перезагрузки назначьте ПК повторно явно." if action == "start-exam" else
+                "Новые назначения и входы через LTI будут закрыты. Открытые работы продолжаются.")
+        self.push_screen(ConfirmDialog(title, self.scoped_message(text)),
+                         lambda accepted: self.change(scope, action) if accepted else None)
+
     def on_button_pressed(self, event):
         action = event.button.id
-        if action == "mark":
+        if action == "exam-ready":
+            if not self.exam_window or self.exam_window["state"] == "not-started":
+                self.action_exam_window("start-exam")
+                return
+            scope = self.scope
+            self.push_screen(
+                ConfirmDialog("Назначить экзамен группе", self.scoped_message("Все активные готовые ПК после подтверждённого выхода всех пользователей.")),
+                lambda accepted: self.change(scope, "exam", devices="*") if accepted else None,
+            )
+        elif action == "mark":
             self.action_toggle_mark()
         elif action == "mark-exam":
             self.action_mark_exam()
