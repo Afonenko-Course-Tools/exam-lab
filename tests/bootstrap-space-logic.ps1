@@ -236,6 +236,16 @@ try {
     }
     Remove-CachedReleaseInstallers -Abandoned -IncludePartials
     if (Test-Path -LiteralPath $partial) { throw 'Явная очистка оставила прерванную загрузку.' }
+    $gradle = New-TestPackage 'gradle-9.8.2-bin.zip'
+    $small = New-TestPackage 'gradle-exam-cache.zip'
+    $tools += @($gradle, $small)
+    $gradlePartial = Join-Path $cache "$($gradle.Name).$($gradle.SHA256).partial"
+    [IO.File]::WriteAllText($gradlePartial, 'partial download')
+    Remove-CachedReleaseInstallers -IncludeMsiAndGradle -IncludePartials
+    foreach ($path in (Join-Path $cache 'release.msi'), (Join-Path $cache $gradle.Name), $gradlePartial) {
+        if (Test-Path -LiteralPath $path) { throw "После завершения Apply осталась загрузка $path." }
+    }
+    if (-not (Test-Path -LiteralPath (Join-Path $cache $small.Name))) { throw 'Удалён небольшой архив зависимостей.' }
     'PASS: раздельные тома, отказ при подтверждённой нехватке, оценочный риск и адресная очистка EXE.'
 } finally { Remove-Item -LiteralPath $temporary -Recurse -Force }
 

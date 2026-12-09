@@ -563,14 +563,19 @@ function Test-ReleaseSpace($ReleasePlan, [bool]$RuntimeReady, [string]$Phase) {
 }
 
 function Remove-CachedReleaseInstallers([switch]$Abandoned, [switch]$IncludePartials, [switch]$KeepCachePackages,
+    [switch]$IncludeMsiAndGradle,
     [string]$ReportName = 'installer-cleanup.json') {
     $directories = @($cache)
     if ($Abandoned) {
         $directories += @(Get-ChildItem -LiteralPath $programFiles -Directory -Force |
             Where-Object Name -Match '\AExamLab-?Setup-[0-9a-f]{32}\z' | ForEach-Object FullName)
     }
+    $installers = @($tools | Where-Object {
+        $_.Name -match '\.exe$' -or ($IncludeMsiAndGradle -and $_.Name -match '(?:\.msi$|^gradle-[0-9.]+-bin\.zip$)')
+    })
     $records = foreach ($directory in $directories) {
-        foreach ($artifact in $tools | Where-Object { $_.Name -match '\.exe$' }) {
+        foreach ($artifact in $installers) {
+            if ($directory -ne $cache -and $artifact.Name -notmatch '\.exe$') { continue }
             $paths = @()
             if ($directory -ne $cache -or -not $KeepCachePackages) { $paths += Join-Path $directory $artifact.Name }
             if ($IncludePartials -and $directory -eq $cache) {
@@ -1197,19 +1202,7 @@ function Invoke-Bootstrap {
         if (-not (Test-PowerShellRuntime)) { throw 'The PowerShell 7 MSI ran, but the specified runtime did not pass verification.' }
         if (-not (Test-ReleaseSpace $releasePlan $true 'AfterRuntimeInstall')) { return 2 }
     }
-    $applyExit = Invoke-VerifiedInstallerEntry $action
-    if ($action -eq 'Apply') {
-        try {
-            $softwareReport = Join-Path $report 'software.json'
-            $softwareReady = (Test-Path -LiteralPath $softwareReport -PathType Leaf) -and
-                ((Get-Content -LiteralPath $softwareReport -Raw | ConvertFrom-Json).SoftwareReady -eq $true)
-            if ($applyExit -eq 0 -or $softwareReady) {
-                $cleanupReport = if ($clean) { 'installer-cleanup-after-apply.json' } else { 'installer-cleanup.json' }
-                Remove-CachedReleaseInstallers -Abandoned -ReportName $cleanupReport
-            }
-        } catch { Write-Warning "Cached installer cleanup report unavailable: $_" }
-    }
-    return $applyExit
+    return Invoke-VerifiedInstallerEntry $action
 }
 
 try {
@@ -1256,6 +1249,13 @@ try {
     [Console]::Error.WriteLine($failure.ToString())
 } finally {
     if (Test-Path -LiteralPath $report) {
+        if ($action -eq 'Apply' -and $lock -and -not $memoryBlocked -and $result -ne 3010) {
+            try {
+                $cleanupReport = if ($clean) { 'installer-cleanup-after-apply.json' } else { 'installer-cleanup.json' }
+                Remove-CachedReleaseInstallers -Abandoned -IncludePartials:(-not $offline) -IncludeMsiAndGradle:(-not $offline) `
+                    -KeepCachePackages:$offline -ReportName $cleanupReport
+            } catch { Write-Warning "Cached installer cleanup report unavailable: $_" }
+        }
         if ($action -eq 'Check' -and -not $memoryBlocked) {
             if (-not (Test-Path -LiteralPath (Join-Path $report 'seat-preflight.json'))) {
                 try { Save-ExamLabSeatPreflight (Read-ExamLabSeatAccounts) (Read-ExamLabSeatLocalInstall) }
