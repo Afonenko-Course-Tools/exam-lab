@@ -86,6 +86,10 @@ CREATE TABLE IF NOT EXISTS device_support (
     snapshot TEXT NOT NULL,
     received_utc TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS teacher_roster (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    reset_utc TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS device_recovery_keys (
     device_id TEXT PRIMARY KEY NOT NULL REFERENCES devices(device_id),
     key_id TEXT NOT NULL,
@@ -370,12 +374,13 @@ def parse_client(obj, readiness):
         support = obj["support"]
         status_fields = {"computerName", "autoLogon", "console"}
         if (
-            not isinstance(support, dict) or not status_fields <= support.keys() <= status_fields | {"sshFingerprint"}
+            not isinstance(support, dict) or not status_fields <= support.keys() <= status_fields | {"sshFingerprint", "adminName"}
             or not valid_code(IDENTIFIER, support["computerName"])
             or support["autoLogon"] not in ("enabled", "disabled", "not-configured", "unknown")
             or support["console"] not in ("guest-present", "guest-absent", "unknown")
             or (state in ("present", "absent") and support["console"] != f"guest-{state}")
             or ("sshFingerprint" in support and not valid_code(SSH_HOST_FINGERPRINT, support["sshFingerprint"]))
+            or ("adminName" in support and not valid_text(support["adminName"], 64))
         ):
             raise RequestError("invalid-support-report")
     return obj
@@ -1026,6 +1031,10 @@ def support_snapshot(db, device_id, now):
             "fresh": elapsed_seconds(row["received_utc"], now) < READINESS_TIMEOUT}
 
 
+def device_display_name(support):
+    return (support.get("adminName") or support["computerName"]) if support else None
+
+
 def can_recover_unstarted_exam(db, device_id, active, exam_id, support, now):
     if (active["examId"] != exam_id or not support or not support["fresh"]
             or support["revision"] != active["revision"] or support["console"] == "unknown"):
@@ -1468,9 +1477,15 @@ def teacher_dispatch(db_path, owner_uid, expected_version, uid, request, *, auto
 
 def teacher_command(db, uid, owner_uid, exam_id, version, action, request, now, *, automatic_lti=False):
     if action == "list":
-        devices = db.execute("SELECT * FROM devices ORDER BY device_id")
+        devices = db.execute("""SELECT d.*, s.snapshot AS support_label FROM devices d
+            LEFT JOIN device_support s USING (device_id)
+            LEFT JOIN device_campaign c USING (device_id)
+            LEFT JOIN teacher_roster r ON r.id = 1
+            WHERE r.reset_utc IS NULL OR json_extract(c.installation, '$.completedUtc') > r.reset_utc
+            ORDER BY d.device_id""")
         return {"owner": uid == owner_uid, "places": [
-            teacher_snapshot(db, device, exam_id, version, now, automatic_lti=automatic_lti) for device in devices
+            {**teacher_snapshot(db, device, exam_id, version, now, automatic_lti=automatic_lti),
+             "displayName": device_display_name(json.loads(device["support_label"] or "null"))} for device in devices
         ]}
     if action in ("exam", "normal"):
         selected = request["devices"]
@@ -1496,8 +1511,9 @@ def teacher_command(db, uid, owner_uid, exam_id, version, action, request, now, 
         raise ValueError("ПК не зарегистрирован")
     if action == "details":
         result = teacher_snapshot(db, device, exam_id, version, now, details=True, automatic_lti=automatic_lti)
+        support = support_snapshot(db, device_id, now)
+        result["displayName"] = device_display_name(support)
         if uid == owner_uid:
-            support = support_snapshot(db, device_id, now)
             result["support"] = support
             result["canRecoverNormal"] = can_recover_unstarted_exam(db, device_id, result["device"]["assignment"], exam_id, support, now)
         return result
@@ -2093,6 +2109,7 @@ class PollHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         if support:
             self.send_header("X-ExamLab-Support", "1")
+            self.send_header("X-ExamLab-Admin-Label", "1")
         self.end_headers()
         self.wfile.write(body)
 
@@ -2498,6 +2515,8 @@ def main():
     revoke.add_argument("device_id")
     revoke.add_argument("--diagnostic-enrollment-config", required=True, type=Path, metavar="PATH")
     commands.add_parser("readiness", help="Показать готовность зарегистрированных ПК")
+    roster = commands.add_parser("clear-tui-roster", help="Показывать в TUI места с новой установкой")
+    roster.add_argument("--restore", action="store_true", help="Снова показывать прежние места")
     lti_certificate = commands.add_parser("bind-lti-certificate", help="Закрепить сертификат за текущим пилотным Guest")
     lti_certificate.add_argument("device_id")
     lti_certificate.add_argument("--exam-id", required=True)
@@ -2580,6 +2599,15 @@ def main():
                 result = "Привязка сертификата LTI отозвана"
             elif command == "readiness":
                 result = readiness_table(db)
+            elif command == "clear-tui-roster":
+                db.execute("BEGIN IMMEDIATE")
+                if args.restore:
+                    db.execute("DELETE FROM teacher_roster WHERE id = 1")
+                    result = "Прежний список TUI восстановлен"
+                else:
+                    cutoff = iso_utc(utc_now())
+                    db.execute("INSERT OR REPLACE INTO teacher_roster VALUES (1, ?)", (cutoff,))
+                    result = f"Список TUI очищен. Новые установки после {cutoff}"
             elif command == "revoke-diagnostic-enrollment":
                 pilot.revoke(args.device_id, db)
                 result = "Ключи тестового ПК отозваны"

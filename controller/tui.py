@@ -134,13 +134,25 @@ def visible_submission(row, *, manual=False):
     return row["submitted"] and (manual or row.get("submissionSource") == "lti")
 
 
+def place_label(row):
+    return (row or {}).get("displayName") or "Без имени"
+
+
 def place_title(row, *, manual=False):
-    device = row["deviceId"]
+    device = place_label(row)
     student = place_student(row, manual=manual)
     if not student:
         return device
     source = f" · {MANUAL_STUDENT}" if row.get("sessionStudentSource") != "lti" else ""
     return f"{device}{source} · {student}"
+
+
+def visible_report(value):
+    if isinstance(value, dict):
+        return {key: visible_report(item) for key, item in value.items() if key != "deviceId"}
+    if isinstance(value, list):
+        return [visible_report(item) for item in value]
+    return value
 
 
 def alert_label(alert):
@@ -401,13 +413,14 @@ class PlaceDialog(Dialog):
 
 
 class GroupDialog(MessageDialog):
-    def __init__(self, mode, results, exam, *, owner=False, manual=False):
+    def __init__(self, mode, results, exam, *, owner=False, manual=False, labels=None):
         super().__init__("Экзамен · результаты по ПК" if mode == "exam" else "Обычный режим · результаты по ПК", "")
         self.mode = mode
         self.results = results
         self.exam = exam
         self.owner = owner
         self.manual = manual
+        self.labels = labels or {}
 
     def update_reports(self, rows, *, fresh=True):
         report = Text()
@@ -416,7 +429,8 @@ class GroupDialog(MessageDialog):
         for entry in self.results:
             device = entry["deviceId"]
             label, color = ASSIGNMENT_RESULT[entry["status"]]
-            report.append(f"{device} · ", "bold")
+            name = self.labels.get(device) or place_label(rows.get(device))
+            report.append(f"{name} · ", "bold")
             if entry["status"] == "blocked":
                 report.append(f"{label} · {entry['reason']}", color)
             else:
@@ -699,7 +713,7 @@ class ExamTUI(App):
     def table_values(self, row):
         device = row["deviceId"]
         mark = Text("✓", f"bold {GREEN}") if device in self.marked else Text("·", "dim")
-        person = Text(device, style=f"bold {HEADING}")
+        person = Text(place_label(row), style=f"bold {HEADING}")
         student = place_student(row, manual=self.manual_placement)
         if student and row.get("sessionStudentSource") != "lti":
             person.append(" · вручную", YELLOW)
@@ -822,7 +836,8 @@ class ExamTUI(App):
             self.notice("Контроллер принимает до 100 ПК за одно действие", YELLOW)
             return
         title = "Включить экзамен" if mode == "exam" else "Вернуть в обычный режим"
-        target = f"ПК {selection[0]}" if len(selection) == 1 else f"Мест выбрано {len(selection)}\n{', '.join(selection)}"
+        labels = [place_label(self.rows[device]) for device in selection]
+        target = labels[0] if len(labels) == 1 else f"Мест выбрано {len(labels)}\n{', '.join(labels)}"
         fields = {"devices": selection}
         if mode == "normal":
             fields["targets"] = {
@@ -876,20 +891,21 @@ class ExamTUI(App):
                     "normalTarget": detail["normalTarget"] if submitted else None,
                     "canReturnToNormal": detail["canReturnToNormal"] and (submitted or detail["normalTarget"] is None),
                 }
-            self.push_screen(MessageDialog("Технический отчёт", json.dumps(detail, ensure_ascii=False, indent=2)))
+            self.push_screen(MessageDialog("Технический отчёт", json.dumps(visible_report(detail), ensure_ascii=False, indent=2)))
             return
         device = detail["deviceId"]
+        device_label = place_label(detail)
         fields = {"deviceId": device}
         if action == "bind" and self.manual_placement:
             self.push_screen(
-                ConfirmDialog("Назначить студента", self.scoped_message(f"Рабочее место {device}"),
+                ConfirmDialog("Назначить студента", self.scoped_message(f"Рабочее место {device_label}"),
                               prompt="Фамилия Имя", value=detail["student"] or ""),
                 lambda answer: self.change(scope, "bind", **fields, student=answer) if answer else None,
             )
             return
         if action == "move" and self.manual_placement:
             self.push_screen(
-                ConfirmDialog("Пересадить студента", self.scoped_message(f"{detail['student']} — {device}"),
+                ConfirmDialog("Пересадить студента", self.scoped_message(f"{detail['student']} — {device_label}"),
                               prompt="Номер нового ПК"),
                 lambda answer: self.change(scope, "move", **fields, destination=answer) if answer else None,
             )
@@ -899,7 +915,7 @@ class ExamTUI(App):
                 return
             fields["revision"] = detail["device"]["assignment"]["revision"]
             title = "Восстановить обычный режим"
-            question = (f"{detail['support']['computerName']} · отменить участие ПК в этом экзамене?\n"
+            question = (f"{device_label} · отменить участие ПК в этом экзамене?\n"
                         "ПК вернётся в обычный режим после выхода Guest. Для повторной попытки нужен новый экзамен.")
         elif action == "dismiss-alert":
             if not self.owner:
@@ -912,7 +928,7 @@ class ExamTUI(App):
             fields["target"] = target
             action = "dismiss"
             title = "Снять текущую тревогу"
-            question = f"{device} · {alert_label(alert)}\nТекущий Guest · событие {alert['alertId']}"
+            question = f"{device_label} · {alert_label(alert)}\nТекущий Guest · событие {alert['alertId']}"
         elif action in ("guest", "submit"):
             guest = detail["guestObservation"]
             exited = (
@@ -930,7 +946,7 @@ class ExamTUI(App):
                 self.notice("Требуется подтверждённый сеанс Guest", YELLOW)
                 return
             fields["target"] = {key: session[key] for key in SESSION_FIELDS}
-            place = f"{name} — {device}"
+            place = f"{name} — {device_label}"
             if action == "guest":
                 title = "Подтвердить место и текущий Guest"
                 question = f"{place}\nМесто сверено, контрольное чтение запрещено, проект доступен, Wazuh готов?"
@@ -963,7 +979,8 @@ class ExamTUI(App):
             self.push_screen(MessageDialog("Действие не подтверждено", str(error)))
         else:
             if action in ("exam", "normal"):
-                group = GroupDialog(action, result, scope.exam_id, owner=self.owner, manual=self.manual_placement)
+                group = GroupDialog(action, result, scope.exam_id, owner=self.owner, manual=self.manual_placement,
+                                    labels={device: place_label(row) for device, row in self.rows.items()})
                 self.active_group = group
                 await self.push_screen(group, self.close_group)
                 group.update_reports({})

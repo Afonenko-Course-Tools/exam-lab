@@ -227,7 +227,7 @@ class CampaignTest(TestCase):
                 self.assertEqual("pc-01", app.cursor_device())
                 self.assertEqual("textual-light", app.theme)
                 self.assertFalse(app.query("#scope-controls"))
-                self.assertEqual("pc-01 · —", app.table.get_cell("pc-01", "place").plain)
+                self.assertEqual("Без имени · —", app.table.get_cell("pc-01", "place").plain)
                 self.assertTrue(await pilot.click("#places", offset=(1, 2)))
                 self.assertEqual("pc-02", app.cursor_device())
                 self.assertTrue(await pilot.click("#places", offset=(1, 2)))
@@ -359,7 +359,7 @@ class CampaignTest(TestCase):
             app.POLL_SECONDS = 60
             async with app.run_test(size=(80, 24)) as pilot:
                 await app.workers.wait_for_complete()
-                self.assertEqual("pc-01 · —", app.table.get_cell("pc-01", "place").plain)
+                self.assertEqual("Без имени · —", app.table.get_cell("pc-01", "place").plain)
                 self.assertEqual("Требуется LTI", app.table.get_cell("pc-01", "action").plain)
                 await pilot.press("enter")
                 await app.workers.wait_for_complete()
@@ -423,7 +423,7 @@ class CampaignTest(TestCase):
                 self.assertEqual(HTTPStatus.NO_CONTENT, claim("gw-" + "b" * 64 + "@example.invalid", student))
                 app.action_reload()
                 await app.workers.wait_for_complete()
-                self.assertEqual(f"pc-01 · {student}", app.table.get_cell("pc-01", "place").plain)
+                self.assertEqual(f"Без имени · {student}", app.table.get_cell("pc-01", "place").plain)
                 self.assertEqual("Сверить Guest", app.table.get_cell("pc-01", "action").plain)
                 self.assertNotIn("ФИО вручную", app.query_one("#selected", Static).content.plain)
 
@@ -432,7 +432,7 @@ class CampaignTest(TestCase):
                 self.assertFalse(app.screen.query("#bind"))
                 self.assertTrue(await pilot.click("#guest"))
                 self.assertIsInstance(app.screen, ConfirmDialog)
-                self.assertIn(f"{student} — pc-01", app.screen.message)
+                self.assertIn(f"{student} — Без имени", app.screen.message)
                 self.assertTrue(await pilot.click("#confirm"))
                 await app.workers.wait_for_complete()
                 self.assertEqual("Можно начинать", app.table.get_cell("pc-01", "action").plain)
@@ -440,7 +440,7 @@ class CampaignTest(TestCase):
                 self.assertEqual(HTTPStatus.CONFLICT, claim("gw-" + "c" * 64 + "@example.invalid", "Другая учётка"))
                 app.action_reload()
                 await app.workers.wait_for_complete()
-                self.assertEqual("pc-01 · —", app.table.get_cell("pc-01", "place").plain)
+                self.assertEqual("Без имени · —", app.table.get_cell("pc-01", "place").plain)
                 self.assertEqual("Конфликт LTI", app.table.get_cell("pc-01", "action").plain)
                 await pilot.press("enter")
                 await app.workers.wait_for_complete()
@@ -486,7 +486,7 @@ class CampaignTest(TestCase):
 
                 await pilot.press("n")
                 self.assertIsInstance(app.screen, ConfirmDialog)
-                self.assertIn("ПК pc-01", app.screen.message)
+                self.assertIn("Без имени", app.screen.message)
                 self.assertTrue(await pilot.click("#confirm"))
                 await app.workers.wait_for_complete()
                 self.assertEqual({"pc-01": target}, commands[-1]["targets"])

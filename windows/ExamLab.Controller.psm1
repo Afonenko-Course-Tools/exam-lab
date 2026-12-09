@@ -514,6 +514,9 @@ function Invoke-ControllerRequest {
                 $support = $response.Headers.Contains('X-ExamLab-Support') -and
                     (@($response.Headers.GetValues('X-ExamLab-Support')) -join ',') -ceq '1'
                 Add-Member -InputObject $envelope -NotePropertyName SupportSnapshot -NotePropertyValue $support
+                $adminLabel = $response.Headers.Contains('X-ExamLab-Admin-Label') -and
+                    (@($response.Headers.GetValues('X-ExamLab-Admin-Label')) -join ',') -ceq '1'
+                Add-Member -InputObject $envelope -NotePropertyName AdminLabel -NotePropertyValue $adminLabel
                 return $envelope
             }
             ConvertTo-ControllerAssignment $body $Configuration.deviceId

@@ -1057,7 +1057,23 @@ function Get-ExamLabControllerObservation($Configuration, $Snapshot, [DateTime]$
     return $observation
 }
 
-function Get-ExamLabControllerClientReport($Observation, [switch]$SupportSnapshot) {
+function Get-ExamLabPrimaryAdministratorName {
+    $administratorSids = @(Get-ExamLabAdministratorSids)
+    $accounts = @(Get-LocalUser -ErrorAction Stop | Where-Object {
+        $_.Enabled -and $_.SID.Value -in $administratorSids -and
+        $_.Name -ine 'ExamLab-Recovery' -and $_.Name -ine 'defaultuser0' -and $_.Name -inotmatch '\Ashpctac'
+    })
+    $baseline = if ($script:AutoLogonLoaded) { Read-ExamLabAutoLogonRecord }
+    if ($baseline) {
+        $original = @($accounts | Where-Object { $_.SID.Value -ceq $baseline.Sid -and $_.Name -ieq $baseline.UserName })
+        if ($original.Count -eq 1) { return $original[0].Name }
+    }
+    $ordinary = @($accounts | Where-Object { $_.SID.Value -notmatch '-500$' })
+    if ($ordinary.Count -eq 1) { return $ordinary[0].Name }
+    if ($accounts.Count -eq 1) { return $accounts[0].Name }
+}
+
+function Get-ExamLabControllerClientReport($Observation, [switch]$SupportSnapshot, [string]$PrimaryAdministrator) {
     $installation = $null
     try {
         $reportsRoot = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'ExamLabSetupReports'
@@ -1085,6 +1101,7 @@ function Get-ExamLabControllerClientReport($Observation, [switch]$SupportSnapsho
         $support = [ordered]@{
             computerName=$env:COMPUTERNAME; autoLogon=$autoLogonState; console=$consoleState
         }
+        if ($PrimaryAdministrator) { $support.adminName = $PrimaryAdministrator }
         $sshPath = Join-Path $script:DataRoot 'recovery-ssh.json'
         try {
             if (Test-ExistingFile $sshPath) {
@@ -1172,6 +1189,9 @@ function Invoke-ExamLabControllerLoop {
     }
     $client = New-ExamLabHttpClient
     $supportSnapshot = $false
+    $adminLabel = $false
+    $adminLabelRead = $false
+    $primaryAdministrator = $null
     try {
         while ($true) {
             $cycle = [Diagnostics.Stopwatch]::StartNew()
@@ -1196,12 +1216,19 @@ function Invoke-ExamLabControllerLoop {
             }
             try {
                 $observation = Get-ExamLabControllerObservation $configuration $snapshot $boot $bootUtc
-                $clientReport = Get-ExamLabControllerClientReport $observation -SupportSnapshot:$supportSnapshot
+                $clientReport = Get-ExamLabControllerClientReport $observation -SupportSnapshot:$supportSnapshot `
+                    -PrimaryAdministrator $(if ($adminLabel) { $primaryAdministrator })
                 $response = Invoke-ControllerRequest $client $configuration $observation.Result $observation.Readiness `
                     -ClientReport $clientReport -ResponseEnvelope
                 $assignment = $response.Assignment
                 $null = Compare-ControllerAssignment $assignment $snapshot.Assignment
                 $supportSnapshot = $response.PSObject.Properties['SupportSnapshot'] -and $response.SupportSnapshot -eq $true
+                $adminLabel = $response.AdminLabel
+                if ($adminLabel -and -not $adminLabelRead) {
+                    try { $primaryAdministrator = Get-ExamLabPrimaryAdministratorName }
+                    catch { Write-Warning 'Основная учётная запись администратора не подтверждена.' }
+                    $adminLabelRead = $true
+                }
                 $health.LastValidContactUtc = Get-ControllerUtc
                 if (-not $health.FirstValidContactUtc) { $health.FirstValidContactUtc = $health.LastValidContactUtc }
                 $health.Status='Connected'
@@ -1243,6 +1270,7 @@ function Invoke-ExamLabControllerLoop {
                 }
             } catch {
                 $supportSnapshot = $false
+                $adminLabel = $false
                 $health.Status = if ($_.Exception.Message -ceq 'controller-unreachable') { 'Unavailable' } else { 'Rejected' }
                 $health.Reason = $_.Exception.Message
                 if ($health.Status -ceq 'Unavailable' -and (Test-ControllerNormalPending $snapshot) -and

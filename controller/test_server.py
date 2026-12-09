@@ -226,6 +226,24 @@ class ControllerTest(unittest.TestCase):
         self.assertEqual("normal", owner("recover-normal", revision=active["revision"])["mode"])
         self.assertEqual("normal", self.poll()[1]["mode"])
 
+    def test_tui_roster_reset_retains_registration_and_requires_new_installation(self):
+        clock = self.clock("2026-12-09T08:30:00.000Z")
+        support = {"computerName": "DESKTOP-SUPPORT", "adminName": "Аудитория-13",
+                   "autoLogon": "enabled", "console": "guest-absent"}
+        client = {"guestState": None, "alert": None, "support": support,
+                  "installation": {"version": "test-release", "completedUtc": iso_utc(clock.return_value)}}
+        self.assertEqual(200, self.poll(client=client)[0])
+        self.assertEqual("Аудитория-13", self.teacher("list")["places"][0]["displayName"])
+        with closing(connect(self.path)) as db, db:
+            db.execute("INSERT INTO teacher_roster VALUES (1, ?)", (iso_utc(clock.return_value),))
+        self.assertEqual(200, self.poll(client=client)[0])
+        self.assertEqual([], self.teacher("list")["places"])
+        self.assertEqual("pc-01", self.teacher("details", deviceId="pc-01")["deviceId"])
+        clock.return_value += timedelta(seconds=1)
+        client["installation"]["completedUtc"] = iso_utc(clock.return_value)
+        self.assertEqual(200, self.poll(client=client)[0])
+        self.assertEqual("pc-01", self.teacher("list")["places"][0]["deviceId"])
+
     def test_recovery_refuses_an_exam_whose_machine_was_ready(self):
         clock = self.clock("2026-12-08T08:30:00.000Z")
         active = self.assign("exam-a")
