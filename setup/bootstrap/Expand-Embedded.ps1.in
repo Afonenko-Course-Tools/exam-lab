@@ -1,0 +1,48 @@
+﻿# Windows PowerShell 5.1: распаковывает закреплённые отдельные файлы загрузчика.
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version 2
+$release = '@REVISION@'
+$parts = [regex]::Matches($launcherText, '(?m)^(?:# )?rem EXAMLAB_BOOTSTRAP:([A-Za-z0-9+/=]+)\r?$')
+if (-not $parts.Count) { throw 'The verified launcher is missing the bootstrap archive.' }
+$bytes = [Convert]::FromBase64String((($parts | ForEach-Object { $_.Groups[1].Value }) -join ''))
+$hash = [Security.Cryptography.SHA256]::Create()
+try { $actual = [BitConverter]::ToString($hash.ComputeHash($bytes)).Replace('-', '') }
+finally { $hash.Dispose() }
+if ($actual -ine '@BOOTSTRAP_ZIP_SHA256@') { throw 'Bootstrap archive SHA-256 mismatch.' }
+$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+$isAdministrator = ([Security.Principal.WindowsPrincipal]::new($identity)).IsInRole(
+    [Security.Principal.WindowsBuiltInRole]::Administrator)
+$parent = if ($isAdministrator) { [Environment]::GetFolderPath('ProgramFiles') }
+    else { [Environment]::GetFolderPath('LocalApplicationData') }
+$sourcePath = Join-Path $parent ('ExamLabSource-' + [Guid]::NewGuid().ToString('N'))
+if (Test-Path -LiteralPath $sourcePath) { throw 'Bootstrap source directory already exists.' }
+$acl = [Security.AccessControl.DirectorySecurity]::new()
+$acl.SetAccessRuleProtection($true, $false)
+foreach ($sid in @($identity.User.Value, 'S-1-5-18', 'S-1-5-32-544') | Select-Object -Unique) {
+    $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+        [Security.Principal.SecurityIdentifier]::new($sid), 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow'))
+}
+[void][IO.Directory]::CreateDirectory($sourcePath, $acl)
+try {
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $stream = [IO.MemoryStream]::new($bytes, $false)
+    $archive = [IO.Compression.ZipArchive]::new($stream, [IO.Compression.ZipArchiveMode]::Read)
+    try {
+        foreach ($entry in $archive.Entries) {
+            # ZIP создаёт сборщик из фиксированного дерева, без ссылок и директорий.
+            if ($entry.FullName -cnotmatch '\A(?:[A-Za-z0-9._-]+/)*[A-Za-z0-9._-]+\z' -or
+                @($entry.FullName.Split('/') | Where-Object { $_ -in '.', '..' }).Count) {
+                throw 'Unexpected bootstrap archive path.'
+            }
+            $target = Join-Path $sourcePath $entry.FullName
+            [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($target))
+            [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $target, $false)
+        }
+    } finally { $archive.Dispose(); $stream.Dispose() }
+    $global:LASTEXITCODE = 0
+    & (Join-Path $sourcePath '@BOOTSTRAP_ENTRY@')
+    $bootstrapExit = $LASTEXITCODE
+} finally {
+    Remove-Item -LiteralPath $sourcePath -Recurse -Force
+}
+exit $bootstrapExit

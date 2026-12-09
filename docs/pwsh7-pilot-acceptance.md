@@ -64,7 +64,7 @@
 Регистрация возвращала в том числе HTTP 403. К концу прогона контроллер выдал
 три из десяти мест, первый опрос не пришёл ни от одного из них. В проверенной
 ревизии выдача места предшествует загрузке крупных пакетов и проверке ПО.
-[Порядок действий в установщике](https://github.com/Afonenko-Course-Tools/exam-lab/blob/6ee99511cfb01b8b0d8385d5623cd20ef96b321a/setup/Install-FromHttps.ps1.in#L298-L373)
+[Порядок действий в установщике](https://github.com/Afonenko-Course-Tools/exam-lab/blob/6ee99511cfb01b8b0d8385d5623cd20ef96b321a/setup/installer/Install-FromHttps.ps1.in#L298-L373)
 
 Для обсуждения перед исправлениями предлагается следующий порядок.
 

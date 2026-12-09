@@ -1,5 +1,10 @@
 # План разработки и автоматизации
 
+## Рефакторинг исходников — 9 декабря 2026 года
+
+[Карта модулей, сборка отдельных файлов, SHA-256 и результаты локальных проверок](refactoring-2026-12-09.md).
+Публикация и инфраструктурная приёмка в рефакторинг не входят.
+
 ## Текущее продолжение — 9 декабря 2026 года
 
 Актуальный договор: постоянная регистрация из IPv4 `10/8`, подготовка в normal,
@@ -230,7 +235,7 @@ AppContainer и полный сетевой путь Guest ещё не прин�
 по версии и рабочей пробе, пригодный кэш использовать повторно. Штатный откат
 MSI действует в пределах транзакции отдельного пакета. Обработку собственных
 задач и политик обеспечивает exam-lab.
-[Создание задач](../setup/Install-LocalPilot.ps1) · [Проверка и учёт владения](../setup/ExamLabMaintenance.Core.ps1) · [Откат Windows Installer](https://learn.microsoft.com/en-us/windows/win32/msi/rollback-installation) · [Проверка установки Win32](https://learn.microsoft.com/en-us/intune/app-management/deployment/add-win32)
+[Создание задач](../setup/installer/Install-LocalPilot.ps1) · [Проверка и учёт владения](../setup/maintenance/ExamLabMaintenance.Core.ps1) · [Откат Windows Installer](https://learn.microsoft.com/en-us/windows/win32/msi/rollback-installation) · [Проверка установки Win32](https://learn.microsoft.com/en-us/intune/app-management/deployment/add-win32)
 
 **Экзаменационным режимом управляет Windows-клиент.** Сейчас
 `Get-ExamLabControllerObservation` может запустить Wazuh при подтверждённых
@@ -243,7 +248,7 @@ MSI действует в пределах транзакции отдельно
 Сейчас установщик копирует из `tests/` на ПК два рабочих сценария,
 `windows-fileio-light.ps1` и `Export-ExamLabFileTrace.ps1`. Их место в составе
 Windows-компонента, рядом с вызовами штатных инструментов трассировки.
-[Цикл опроса и наблюдение](../windows/ExamLab.psm1) · [Состав установки](../setup/Install-LocalPilot.ps1)
+[Цикл опроса и наблюдение](../windows/runtime/ExamLab.psm1) · [Состав установки](../setup/installer/Install-LocalPilot.ps1)
 
 **Контроллер хранит состояние места, Deployment эксплуатирует одну существующую
 службу.** На выделенном сервере пилота предлагается принимать сырой диагностический

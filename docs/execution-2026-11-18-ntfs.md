@@ -46,7 +46,7 @@ Apply за рабочим столом наблюдает оператор. Ав
 | `Read-NtfsCanary.ps1` | `0366e8904a9a314cc7e0553fb7e62c6a7921cc4da3ab248cd324e356c3d3563e` |
 | `Test-ParentRights.ps1` | `f2925f5978e5a96f440ea9eda60f9c66c61a6e202e9c9d11de36d278718e4c6c` |
 
-Java-проба переиспользует [`WindowsProbe.java`](../tests/WindowsProbe.java).
+Java-проба переиспользует [`WindowsProbe.java`](../tests/probes/java/WindowsProbe.java).
 Независимый рецензент сверил SHA-256 всех трёх сценариев, границы записи,
 привязку к SID и адресную очистку. Перед Apply оператор дополнительно
 проверяет локальный NTFS и фактический отказ Guest открыть родительские

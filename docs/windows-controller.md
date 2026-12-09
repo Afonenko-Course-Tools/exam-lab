@@ -40,7 +40,7 @@ PolicyFileEditor, объявленную конфигурацию ПК и при
 одинаковом порядке.
 
 ```powershell
-.\setup\Install-LocalPilot.ps1 -LGPOPath $lgpo -PolicyFileEditorPath $pfe -ConfigurationPath $pc -ControllerConfigurationPath $registrationFile -TrustedRootCertificatePath $publicRoot -TrustedRootSha256 $verifiedSha256
+.\setup\installer\Install-LocalPilot.ps1 -LGPOPath $lgpo -PolicyFileEditorPath $pfe -ConfigurationPath $pc -ControllerConfigurationPath $registrationFile -TrustedRootCertificatePath $publicRoot -TrustedRootSha256 $verifiedSha256
 ```
 
 Регистрация и результаты находятся в приватном `%ProgramData%\ExamLab`.
@@ -61,7 +61,7 @@ Authorization по этому HTTPS-соединению. Смена токен�
 процесса. Edge пользуется штатным доверием Windows.
 
 ```powershell
-& $java '-Djavax.net.ssl.trustStore=NONE' '-Djavax.net.ssl.trustStoreType=Windows-ROOT-LOCALMACHINE' .\tests\NetworkProbe.java https $serviceUrl
+& $java '-Djavax.net.ssl.trustStore=NONE' '-Djavax.net.ssl.trustStoreType=Windows-ROOT-LOCALMACHINE' .\tests\probes\java\NetworkProbe.java https $serviceUrl
 ```
 
 Проверьте успешное соединение с доверенным именем и отказ с чужим именем

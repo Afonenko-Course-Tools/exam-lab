@@ -1,6 +1,6 @@
 # Компонент запрета чтения съёмных дисков
 
-`windows/ExamLab.Usb.psm1` применяет штатную пользовательскую политику
+`windows/policies/usb/ExamLab.Usb.psm1` применяет штатную пользовательскую политику
 **Removable Disks: Deny read access** через Non-Administrators MLGPO.
 Ограничение относится ко всем локальным неадминистраторам, включая обычные
 учебные учётные записи во время экзамена. Это не Guest-only ограничение.
@@ -176,6 +176,6 @@ SID1000 также дало AccessDenied на E:, хотя его HKCU USB-по�
 Физический USB, Windows 11, другие сборки/редакции, ru-RU и полный экзамен этими
 результатами не подтверждены. Файловая изоляция и общая сетевая готовность здесь
 не принимались; `FullReady=false` и блокировка основного `exam` сохраняются.
-Переносимая `tests/usb-policy-logic.ps1 -PolicyFileEditorPath <offline-root>`
+Переносимая `tests/windows/policies/usb-policy-logic.ps1 -PolicyFileEditorPath <offline-root>`
 проверяет готовый codec на временных файлах и orchestration с явно подменёнными
 Windows observations; GPT, ACL и настоящую Windows она не испытывает.

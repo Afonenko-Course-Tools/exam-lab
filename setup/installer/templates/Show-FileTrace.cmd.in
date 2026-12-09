@@ -1,0 +1,3 @@
+﻿@echo off
+"%ProgramFiles%\PowerShell\7\pwsh.exe" -NoLogo -NoProfile -Command "$ErrorActionPreference='Stop'; $root=[Environment]::GetFolderPath('ProgramFiles'); $runtime=Join-Path $root 'PowerShell\7\pwsh.exe'; $script=Join-Path $root 'ExamLab\Export-ExamLabFileTrace.ps1'; $quoted=[string]::Concat([char]34,$script,[char]34); $process=Start-Process -Verb RunAs -FilePath $runtime -ArgumentList @('-NoLogo','-NoProfile','-STA','-ExecutionPolicy','Bypass','-File',$quoted,'-OpenLatest') -PassThru -Wait; exit $process.ExitCode"
+if errorlevel 1 pause

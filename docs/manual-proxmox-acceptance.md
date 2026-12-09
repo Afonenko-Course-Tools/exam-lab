@@ -72,7 +72,7 @@
    Повтор публикации сверяет содержимое существующих файлов.
 
    ```bash
-   sudo bash vm/proxmox/publish-windows-release.sh "$release_dir" "$tools_dir"
+   sudo bash vm/proxmox/publication/publish-windows-release.sh "$release_dir" "$tools_dir"
    ```
 
 4. Подключите [маршруты загрузки](../vm/proxmox/exam-lab-install.nginx.conf.example)
@@ -101,7 +101,7 @@
    CIDR. При обновлении на настроенной VM достаточно двух файлов.
 
    ```bash
-   bash vm/proxmox/publish-http-bootstrap.sh \
+   bash vm/proxmox/publication/publish-http-bootstrap.sh \
      "$launcher_dir/Start-ExamLab.cmd" "$launcher_dir/Check-ExamLab.cmd"
    ```
 
@@ -111,7 +111,7 @@
    обоих CMD и файлов текущего выпуска снимите прежние выпуски с публикации.
 
    ```bash
-   sudo bash vm/proxmox/retire-windows-releases.sh "$(git rev-parse HEAD)"
+   sudo bash vm/proxmox/publication/retire-windows-releases.sh "$(git rev-parse HEAD)"
    ```
 
    Для отправки отчётов
@@ -160,9 +160,9 @@ Git-ревизии, что и Windows-комплект. На VM 103 выполн
 идентификатором экзамена. Приватный ключ остаётся у владельца.
 
 ```bash
-sudo -n bash vm/proxmox/configure-owner-tui.sh \
+sudo -n bash vm/proxmox/controller/configure-owner-tui.sh \
   "$controller_source" "$revision" "$exam_id" "$owner_public_key" "$file_trace_exam"
-sudo -n bash vm/proxmox/activate-controller-tui.sh "$revision"
+sudo -n bash vm/proxmox/controller/activate-controller-tui.sh "$revision"
 ```
 
 Активация останавливает только контроллер, переносит согласованную копию его
@@ -182,7 +182,7 @@ systemd-службу. Команда запуска панели каждый р
 и правами `0600`. Gateway использует тот же секрет из своего защищённого файла.
 
 ```bash
-sudo -n bash vm/proxmox/activate-controller-tui.sh "$revision" --automatic-lti-exam "$exam_id"
+sudo -n bash vm/proxmox/controller/activate-controller-tui.sh "$revision" --automatic-lti-exam "$exam_id"
 ```
 
 При активации следующей ревизии без этой опции сохраняется уже выбранный
@@ -196,7 +196,7 @@ RSA CA с `pathLen=0` и `keyCertSign`. Сверьте SHA-256 DER-сертиф�
 с закреплённым значением Windows и доверенным CA на входе mTLS.
 
 ```bash
-sudo -n bash vm/proxmox/activate-controller-tui.sh "$revision" \
+sudo -n bash vm/proxmox/controller/activate-controller-tui.sh "$revision" \
   --automatic-lti-exam "$exam_id" --enable-lti-issuer
 ```
 

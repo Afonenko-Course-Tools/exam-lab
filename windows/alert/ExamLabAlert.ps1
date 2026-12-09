@@ -44,8 +44,8 @@ if ($Action -in 'Receive','GetControllerAlert','AcknowledgeRemote','ControlProbe
 if ($Action -eq 'Initialize') {
     $localAccountsSource = [IO.File]::ReadAllText((Join-Path $base 'ExamLab.LocalAccounts.ps1')).Replace("`r`n", "`n")
     $localAccountsHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($localAccountsSource)))
-    if ($localAccountsHash -cne 'BD74DFF813DBED8A293713E89908EDAAEA31DC5FA6A9120FC9FB7888AFAADD2A') { throw 'ExamLab.LocalAccounts.ps1 failed SHA-256 verification.' }
-    . ([ScriptBlock]::Create($localAccountsSource))
+    if ($localAccountsHash -cne '@LOCAL_ACCOUNTS_SHA256@') { throw 'ExamLab.LocalAccounts.ps1 failed SHA-256 verification.' }
+    . (Join-Path $base 'ExamLab.LocalAccounts.ps1')
     $private = Join-Path $base 'Private'
     $hasPrivate = Test-Path -LiteralPath $private
     $hasStatus = Test-Path -LiteralPath $registryPath
@@ -128,168 +128,6 @@ if ($Action -eq 'Receive') {
     }
 }
 
-function Save-State($Value) {
-    Set-ItemProperty -LiteralPath $registryPath -Name Status -Value ($Value | ConvertTo-Json -Compress -Depth 3)
-}
-
-function ConvertFrom-AlertState([string]$Json) {
-    if (-not $Json) { return }
-    $value = ConvertFrom-Json -DateKind String -InputObject $Json
-    if ($null -eq $value) { return }
-    foreach ($name in 'Revision','BootUtc','OpaqueGuestSessionId','AuthenticationId','SecurityReadRecordId',
-        'SignalIssued','Reason','ShownUtc','AcknowledgementId','AcknowledgementAcceptedUtc','ScreenClosedUtc','LastAcknowledgement') {
-        if (-not $value.PSObject.Properties[$name]) {
-            Add-Member -InputObject $value -NotePropertyName $name -NotePropertyValue $null
-        }
-    }
-    $value
-}
-
-function Get-Acknowledgement($Value) {
-    if ($null -eq $Value) { return }
-    if (-not $Value.AcknowledgedUtc) { return $Value.LastAcknowledgement }
-    $Value | Select-Object RunId, GuestSid, SessionId, Revision, BootUtc, OpaqueGuestSessionId,
-        AcknowledgedUtc, AcknowledgedBy, AcknowledgedBySid, AcknowledgementId, ScreenClosedUtc
-}
-
-function Get-AlertUtc([DateTime]$Utc = [DateTime]::UtcNow) {
-    $Utc.ToString("yyyy-MM-ddTHH:mm:ss.fff'Z'", [Globalization.CultureInfo]::InvariantCulture)
-}
-
-function Get-AlertGuestBinding {
-    $examLab = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'ExamLab\ExamLab.psm1'
-    Import-Module $examLab -Scope Local -ErrorAction Stop
-    Get-ExamLabControllerGuestBinding
-}
-
-function Test-AlertGuestBinding($State, $Binding) {
-    return ($null -ne $Binding -and $State.Revision -eq $Binding.Revision -and
-        $State.BootUtc -ceq $Binding.BootUtc -and $State.OpaqueGuestSessionId -ceq $Binding.GuestSessionId -and
-        $State.GuestSid -ceq $Binding.GuestSid -and $State.SessionId -eq $Binding.SessionId -and
-        $State.AuthenticationId -eq $Binding.AuthenticationId)
-}
-
-function Update-AlertShown($State) {
-    if ($State.ShownUtc -or $State.Phase -cne 'Pending') { return }
-    $shown = $null
-    $rights = [Security.AccessControl.EventWaitHandleRights]'Synchronize, ReadPermissions'
-    try {
-        if ([Threading.EventWaitHandleAcl]::TryOpenExisting("Global\ExamLab-Alert-Shown-$($State.RunId)", $rights, [ref]$shown) -and
-            ([Threading.ThreadingAclExtensions]::GetAccessControl($shown)).GetOwner([Security.Principal.SecurityIdentifier]).Value -ceq $State.GuestSid -and
-            $shown.WaitOne(0)) {
-            $task = Find-AlertScreen (Get-AlertTaskFolder) $State.RunId
-            if ($task -and $task.GetInstances(0).Count -gt 0) {
-                $State.ShownUtc = Get-AlertUtc
-                Save-State $State
-            }
-        }
-    } catch [UnauthorizedAccessException] {
-        # Объект без ожидаемых прав не подтверждает показ.
-    } finally { if ($shown) { $shown.Dispose() } }
-}
-
-function Get-ControllerAlert($State, [switch]$AsJson) {
-    $phase = if ($State.Phase -ceq 'Acknowledged') { 'acknowledged' } elseif ($State.ShownUtc) { 'shown' } else { 'received' }
-    $result = [pscustomobject]@{
-        alertId = $State.RunId
-        revision = $State.Revision
-        bootUtc = $State.BootUtc
-        guestSessionId = $State.OpaqueGuestSessionId
-        reason = $State.Reason
-        phase = $phase
-        receivedUtc = $State.ReceivedUtc
-        shownUtc = $State.ShownUtc
-        acknowledgedUtc = $State.AcknowledgedUtc
-        acknowledgedBy = $State.AcknowledgedBy
-        acknowledgementId = $State.AcknowledgementId
-    }
-    if ($AsJson) { $result | ConvertTo-Json -Depth 3 -Compress } else { $result }
-}
-
-function Start-Acknowledgement($State, [string]$Name, $Sid, $Id, [DateTimeOffset]$Expiry = [DateTimeOffset]::MaxValue) {
-    if ($State.Revision) { Update-AlertShown $State }
-    $accepted = [DateTimeOffset]::UtcNow
-    if ($accepted -ge $Expiry) { throw 'Срок удалённого подтверждения истёк.' }
-    $State.Phase = 'Closing'
-    $State.AcknowledgedBy = $Name
-    $State.AcknowledgedBySid = $Sid
-    $State | Add-Member -NotePropertyName AcknowledgementId -NotePropertyValue $Id -Force
-    $State | Add-Member -NotePropertyName AcknowledgementAcceptedUtc -NotePropertyValue (Get-AlertUtc $accepted.UtcDateTime) -Force
-    Save-State $State
-    Complete-Acknowledgement $State
-}
-
-function Complete-Acknowledgement($State) {
-    Remove-AlertScreen $State
-    $State.Phase = 'Acknowledged'
-    $closed = Get-AlertUtc
-    $State.AcknowledgedUtc = if ($State.AcknowledgementAcceptedUtc) { $State.AcknowledgementAcceptedUtc } else { $closed }
-    $State | Add-Member -NotePropertyName ScreenClosedUtc -NotePropertyValue $closed -Force
-    $State | Add-Member -NotePropertyName LastAcknowledgement -NotePropertyValue (Get-Acknowledgement $State) -Force
-    Save-State $State
-}
-
-function Test-GuestDesktop([string]$Sid, [int]$SessionId) {
-    $explorers = Get-CimInstance Win32_Process -Filter "Name='explorer.exe' AND SessionId=$SessionId"
-    $desktop = $explorers | Where-Object {
-        (Invoke-CimMethod -InputObject $_ -MethodName GetOwnerSid).Sid -eq $Sid
-    } | Select-Object -First 1
-    return $null -ne $desktop
-}
-
-function Get-AlertTaskFolder {
-    $scheduler = New-Object -ComObject Schedule.Service
-    $scheduler.Connect()
-    $scheduler.GetFolder('\')
-}
-
-function Find-AlertScreen($Folder, [string]$Id) {
-    $name = "ExamLab-Alert-Pilot-$Id"
-    foreach ($candidate in $Folder.GetTasks(1)) {
-        if ($candidate.Name -ceq $name) { return $candidate }
-    }
-}
-
-function Register-AlertScreen($State) {
-    $settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -Disable `
-        -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
-    $screen = Join-Path $base 'Show-ExamLabAlert.ps1'
-    $arguments = '-NoLogo -NoProfile -NonInteractive -STA -WindowStyle Hidden -ExecutionPolicy Bypass ' +
-        ('-File "{0}" -RunId {1} -GuestSid {2} -GuestSessionId {3}' -f $screen, $State.RunId, $State.GuestSid, $State.SessionId)
-    $action = New-ScheduledTaskAction -Execute $powerShell -Argument $arguments -WorkingDirectory $base
-    $taskPrincipal = New-ScheduledTaskPrincipal -UserId $State.GuestSid -LogonType Interactive -RunLevel Limited
-    $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) `
-        -RepetitionInterval (New-TimeSpan -Minutes 1)
-    $name = "ExamLab-Alert-Pilot-$($State.RunId)"
-    Register-ScheduledTask -TaskName $name -Action $action -Principal $taskPrincipal `
-        -Settings $settings -Trigger $trigger -Description 'ExamLab: экран текущего Guest' | Out-Null
-    try {
-        (Get-AlertTaskFolder).GetTask($name).SetSecurityDescriptor('D:P(A;;FA;;;SY)(A;;FA;;;BA)', 16)
-        Enable-ScheduledTask -TaskName $name | Out-Null
-    } catch {
-        Unregister-ScheduledTask -TaskName $name -Confirm:$false
-        throw
-    }
-}
-
-function Remove-AlertScreen($State) {
-    $folder = Get-AlertTaskFolder
-    $task = Find-AlertScreen $folder $State.RunId
-    if ($task) {
-        $task.Enabled = $false
-        if ($task.GetInstances(0).Count -gt 0) {
-            try { $task.Stop(0) } catch { if ($task.GetInstances(0).Count -gt 0) { throw } }
-            $deadline = [DateTime]::UtcNow.AddSeconds(2)
-            while ($task.GetInstances(0).Count -gt 0) {
-                if ([DateTime]::UtcNow -ge $deadline) { throw 'Процесс задачи экрана ещё работает.' }
-                Start-Sleep -Milliseconds 100
-            }
-        }
-        $folder.DeleteTask($task.Name, 0)
-    }
-    if (Find-AlertScreen $folder $State.RunId) { throw 'Задача экрана сохранилась после снятия.' }
-}
-
 $lockPath = Join-Path $base 'Private\writer.lock'
 $lock = $null
 $deadline = [Datetime]::UtcNow.AddSeconds(5)
@@ -306,7 +144,10 @@ try {
     $key = Get-Item -LiteralPath $registryPath
     try { $json = $key.GetValue('Status') } finally { $key.Dispose() }
     $state = ConvertFrom-AlertState $json
-    switch ($Action) {
+    . (Join-Path $PSScriptRoot 'modules/State.ps1')
+. (Join-Path $PSScriptRoot 'modules/Screen.ps1')
+
+switch ($Action) {
         { $_ -in 'Arm','ControlProbe' } {
             $binding = $null
             if ($ForController -or $Action -ceq 'ControlProbe') {

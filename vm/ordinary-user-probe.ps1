@@ -3,7 +3,7 @@ $ErrorActionPreference = 'Stop'
 $project = Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'OrdinaryCourse'
 New-Item -ItemType Directory -Path $project -Force | Out-Null
 Set-Content (Join-Path $project 'DoNotDelete.txt') 'ExamLab ordinary class data: preserve through enable and finish.' -Encoding UTF8
-Set-Content (Join-Path $project 'Hello.java') 'public class Hello { public static void main(String[] args) { System.out.println("ordinary-java-ok"); } }' -Encoding ASCII
+Set-Content (Join-Path $project 'Hello.java') ([IO.File]::ReadAllText((Join-Path $PSScriptRoot 'probes/Hello.java'))) -Encoding ASCII
 & 'C:\Program Files\Eclipse Adoptium\jdk-25\bin\javac.exe' -g (Join-Path $project 'Hello.java')
 if ($LASTEXITCODE -ne 0) { throw "javac exit $LASTEXITCODE" }
 $java = & 'C:\Program Files\Eclipse Adoptium\jdk-25\bin\java.exe' -cp $project Hello

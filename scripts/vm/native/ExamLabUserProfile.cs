@@ -1,0 +1,1 @@
+using System; using System.Text; using System.Runtime.InteropServices; public static class ExamLabUserProfile { [DllImport("userenv.dll", CharSet=CharSet.Unicode)] public static extern int CreateProfile(string sid, string name, StringBuilder path, uint size); }

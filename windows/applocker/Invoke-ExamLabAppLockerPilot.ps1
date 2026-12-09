@@ -135,14 +135,7 @@ function Assert-StandalonePolicyContext {
 
 function Read-GuestBinding {
     $pwsh = Join-Path $programFiles 'PowerShell\7\pwsh.exe'
-    $command = @'
-$ErrorActionPreference = 'Stop'
-Import-Module (Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'ExamLab\ExamLab.psm1') -Scope Local
-$guest = Get-ExamLabControllerGuestBinding
-if ($guest) {
-    $guest | Select-Object @{n='Sid';e={$_.GuestSid}},SessionId,Revision,BootUtc,GuestSessionId | ConvertTo-Json -Compress
-}
-'@
+    $command = ([IO.File]::ReadAllText((Join-Path $PSScriptRoot 'GuestProbe.ps1')))
     $reply = @(& $pwsh -NoLogo -NoProfile -NonInteractive -Command $command)
     if ($LASTEXITCODE -ne 0) { throw 'Не удалось прочитать действующий Guest.' }
     if ($reply.Count) { ($reply -join [Environment]::NewLine) | ConvertFrom-Json }

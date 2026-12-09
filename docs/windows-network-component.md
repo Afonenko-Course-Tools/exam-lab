@@ -1,6 +1,6 @@
 # Экспериментальный сетевой компонент Windows
 
-`windows/ExamNetwork.psm1` использует штатные NetSecurity и локальную GPO.
+`windows/policies/network/ExamNetwork.psm1` использует штатные NetSecurity и локальную GPO.
 Он пока не включён в основной `exam`: `FullReady=false`, приёмка файловых
 ограничений и общего экзаменационного пути остаётся отдельной.
 

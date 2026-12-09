@@ -1,6 +1,6 @@
 # Подготовка существующей Windows
 
-`setup/Prepare-ExamLab.ps1` — отдельный инструмент для уже установленной Windows.
+`setup/software/Prepare-ExamLab.ps1` — отдельный инструмент для уже установленной Windows.
 Он проверяет и устанавливает IDEA, JDK, Git, Gradle и WinDirStat. QEMU, WinRM, специальные учётные
 записи и ISO для него не нужны. Скрипты `scripts/vm/` обслуживают только
 испытательную VM и не являются способом развёртывания в аудитории.
@@ -86,7 +86,7 @@ Shared PC включает локальную политику, скрывающ
 через защищённый канал регистрации и ждёт подтверждения. Повтор установки
 продолжает ту же операцию. Пароль можно получить для одного точного идентификатора
 на привилегированном терминале VM через
-[`read-recovery-password.py`](../vm/proxmox/read-recovery-password.py).
+[`read-recovery-password.py`](../vm/proxmox/remote/ssh/read-recovery-password.py).
 Скрипту нужен закрытый ключ в каталоге `/var/lib/exam-lab-recovery` с именем
 `<sha256 RSA DER>.pem`, режим каталога `0700`, ключа `0600`, владелец `root`.
 Факт чтения записывается в журнал того же каталога.
@@ -168,7 +168,7 @@ API доступен с Windows 10 1709; сборки ниже общего ми
 [политики выполнения PowerShell 7](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_execution_policies?view=powershell-7.6).
 
 ```powershell
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\setup\Prepare-ExamLab.ps1 -Action Check -ReportPath .\check.json
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\setup\software\Prepare-ExamLab.ps1 -Action Check -ReportPath .\check.json
 ```
 
 `Check` читает реестр, метаданные программ, известные каталоги и пути команд.
@@ -196,8 +196,8 @@ Git использует пустой template и отключает конфи�
 В окне PowerShell от администратора:
 
 ```powershell
-pwsh.exe -NoProfile -ExecutionPolicy Bypass -File .\setup\Prepare-ExamLab.ps1 -Action Prepare -ExpectedPlanPath .\check.json -ReportPath .\prepare.json
-pwsh.exe -NoProfile -ExecutionPolicy Bypass -File .\setup\Prepare-ExamLab.ps1 -Action Verify -ReportPath .\verify.json
+pwsh.exe -NoProfile -ExecutionPolicy Bypass -File .\setup\software\Prepare-ExamLab.ps1 -Action Prepare -ExpectedPlanPath .\check.json -ReportPath .\prepare.json
+pwsh.exe -NoProfile -ExecutionPolicy Bypass -File .\setup\software\Prepare-ExamLab.ps1 -Action Verify -ReportPath .\verify.json
 ```
 
 `-ExpectedPlanPath` необязателен. С ним `Prepare` до запуска установщиков
@@ -230,7 +230,7 @@ ACL существующего cache не меняется. Журналы и р
 из констант скрипта в отдельный каталог. Для Gradle используйте `gradle-9.8.2-bin.zip`.
 
 ```powershell
-pwsh.exe -NoProfile -ExecutionPolicy Bypass -File .\setup\Prepare-ExamLab.ps1 -Action Prepare -CacheDirectory D:\ExamLabInstallers -ReportPath .\prepare.json
+pwsh.exe -NoProfile -ExecutionPolicy Bypass -File .\setup\software\Prepare-ExamLab.ps1 -Action Prepare -CacheDirectory D:\ExamLabInstallers -ReportPath .\prepare.json
 ```
 
 Существующий cache с неправильным хешем не заменяется молча. При отсутствующем
@@ -284,7 +284,7 @@ SYSTEM и Administrators получают полный доступ, Users и Gu
 подходящую установку явно.
 
 ```powershell
-pwsh.exe -NoProfile -ExecutionPolicy Bypass -File .\setup\Prepare-ExamLab.ps1 -Action Check -IdeaPath 'C:\Tools\IDEA-2025.2' -JdkPath 'C:\Tools\jdk-25' -GitPath 'C:\Tools\Git' -GradlePath 'C:\Gradle\gradle-9.8.2'
+pwsh.exe -NoProfile -ExecutionPolicy Bypass -File .\setup\software\Prepare-ExamLab.ps1 -Action Check -IdeaPath 'C:\Tools\IDEA-2025.2' -JdkPath 'C:\Tools\jdk-25' -GitPath 'C:\Tools\Git' -GradlePath 'C:\Gradle\gradle-9.8.2'
 ```
 
 Для автоматически найденных IDEA и Gradle флаг `-InstallAlongside` разрешает
@@ -405,7 +405,7 @@ WinRM используется только тестовой обвязкой с
 
 ## Установка экспериментального локального пилота
 
-`setup/Install-LocalPilot.ps1` доставляет переключатель на существующую standalone
+`setup/installer/Install-LocalPilot.ps1` доставляет переключатель на существующую standalone
 Windows client build19041+ с native AMD64 и повышенным административным token.
 QEMU, WinRM, определённый производитель и `ProgramData\ExamLab-TestVM` не требуются.
 Нижний предел компонентов отличается от software floor 17763 общего Check/Prepare.
@@ -419,7 +419,7 @@ client/build и отсутствие домена. Исходники, подп�
 требуют отдельного native-испытания.
 
 ```powershell
-pwsh.exe -NoProfile -ExecutionPolicy Bypass -File .\setup\Install-LocalPilot.ps1 -LGPOPath 'D:\LGPO_30\LGPO.exe' -ConfigurationPath 'D:\ExamLab\pc.json' -PolicyFileEditorPath 'D:\PolicyFileEditor-3.0.1'
+pwsh.exe -NoProfile -ExecutionPolicy Bypass -File .\setup\installer\Install-LocalPilot.ps1 -LGPOPath 'D:\LGPO_30\LGPO.exe' -ConfigurationPath 'D:\ExamLab\pc.json' -PolicyFileEditorPath 'D:\PolicyFileEditor-3.0.1'
 ```
 
 LGPO3.0 берётся из официального [Security Compliance Toolkit](https://download.microsoft.com/download/8/5/c/85c25433-a1b0-4ffa-9429-7e023e7da8d8/LGPO.zip).

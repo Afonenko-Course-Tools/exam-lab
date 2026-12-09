@@ -23,8 +23,8 @@
 ## Установка и конфигурация
 
 Установка программ и установка переключателя — разные операции. Программную
-подготовку обслуживает `setup/Prepare-ExamLab.ps1`; переключатель доставляет
-`setup/Install-LocalPilot.ps1`. Установщик переключателя не запускает политики,
+подготовку обслуживает `setup/software/Prepare-ExamLab.ps1`; переключатель доставляет
+`setup/installer/Install-LocalPilot.ps1`. Установщик переключателя не запускает политики,
 `prepare` или `check` автоматически. Его `-ConfigurationPath` указывает на
 явно составленный список ordinary accounts, например
 [pc.example.json](../examples/pc.example.json). Примерные SID нужно заменить.
@@ -235,15 +235,15 @@ normal при остановленном прокси: прямые IPv4/IPv6 д
 `FullReady=false` сохраняются даже после успешного снятия собственных source entries.
 
 
-В Linux выполняются `tests/parse-windows.ps1` и `tests/pilot-logic.ps1`:
+В Linux выполняются `tests/support/parse-windows.ps1` и `tests/windows/policies/pilot-logic.ps1`:
 синтаксис, строгая конфигурация roster, ранний отказ exam и отсутствие старых
 global restore/FW/ACL-reset команд. Они не подменяют Windows API и не являются
 приёмкой нового SharedPC, USB, файловой или сетевой политики.
-`tests/GuestProbe.ps1` и Java `file read|deny` — дополнительные наблюдения под
+`tests/probes/windows/GuestProbe.ps1` и Java `file read|deny` — дополнительные наблюдения под
 настоящим пользователем. Нужны заранее проверенные removable volume, путь и hash;
 отсутствующий файл не считается USB deny. Основная USB-проверка — Explorer.
 
-Для прямого TCP из Java есть `tests/NetworkProbe.java`: запуск исходного файла
+Для прямого TCP из Java есть `tests/probes/java/NetworkProbe.java`: запуск исходного файла
 на JDK25 с двумя аргументами — literal IPv4/IPv6 и порт. Проба отключает JVM proxy
 для своего сокета, ждёт соединения до пяти секунд и выводит `CONNECTED` либо
 `CONNECT_FAILED` с типом ошибки. Отказ сам по себе не доказывает firewall:

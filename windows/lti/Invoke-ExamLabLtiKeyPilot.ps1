@@ -1,4 +1,4 @@
-#requires -Version 7.6
+﻿#requires -Version 7.6
 [CmdletBinding(DefaultParameterSetName='Prepare')]
 param(
     [Parameter(Mandatory, ParameterSetName='Prepare')]
@@ -35,10 +35,10 @@ foreach ($path in $code, $PSCommandPath, $core, $localAccounts) {
 }
 $localAccountsSource = [IO.File]::ReadAllText($localAccounts).Replace("`r`n", "`n")
 $localAccountsHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($localAccountsSource)))
-if ($localAccountsHash -cne '878916593CF413CC26E8053D70932476892895E790E4D82B059D06F22B89D7E2') {
+if ($localAccountsHash -cne '@LOCAL_ACCOUNTS_SHA256@') {
     throw 'Не подтверждён SHA-256 установленного ExamLab.LocalAccounts.ps1.'
 }
-. ([ScriptBlock]::Create($localAccountsSource))
+. $localAccounts
 . $core
 Assert-ExamLabProtectedPath $code -Readable
 Assert-ExamLabProtectedPath $PSCommandPath -Readable

@@ -22,7 +22,7 @@
   **guestSessionId**. Windows вычисляет **guestSessionId** из SID,
   Terminal Services session и LSA logon ID с ключом установленной
   регистрации. Сервер отличает наблюдения **present**, **absent** и
-  **unknown**. [Сведения контроллера](../controller/server.py) · [Наблюдение Windows](../windows/ExamLab.psm1) · [Вычисление идентификатора](../windows/ExamLab.Controller.psm1)
+  **unknown**. [Сведения контроллера](../controller/server.py) · [Наблюдение Windows](../windows/runtime/ExamLab.psm1) · [Вычисление идентификатора](../windows/controller/ExamLab.Controller.psm1)
 - Единственный общий сетевой признак — адрес. Аудит Gateway может показать
   два UID на одном доверенном IP и смену адреса UID. При общем адресе двух
   мест эти наблюдения совместимы с обоими порядками рассадки. В заведомо

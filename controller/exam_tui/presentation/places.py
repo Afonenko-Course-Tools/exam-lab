@@ -1,0 +1,279 @@
+"""Чистое представление состояния места и подсказки преподавателю."""
+
+from rich.text import Text
+from exam_tui.presentation.labels import (
+    ALERT,
+    ALERT_REASON,
+    CONNECTION,
+    CYAN,
+    GREEN,
+    IDENTITY_REFUSAL,
+    INSTALLATION,
+    MANUAL_STUDENT,
+    RED,
+    REPORT,
+    REPORT_REASON,
+    YELLOW,
+)
+
+
+def exam_places(places, exam_id, *, manual=False):
+    return {
+        row["deviceId"]
+        for row in places
+        if row["examId"] == exam_id or (manual and row["student"] is not None)
+    }
+
+
+def place_student(row, *, manual=False):
+    if row.get("sessionIdentityStatus") in IDENTITY_REFUSAL:
+        return None
+    if row.get("sessionStudentSource") == "lti":
+        return row.get("sessionStudent")
+    if manual:
+        return row.get("sessionStudent") or row["student"]
+    return None
+
+
+def visible_guest_exit(row, *, manual=False):
+    last_exit = row.get("lastGuestExit")
+    if last_exit and (manual or last_exit.get("source") == "lti"):
+        return last_exit
+    return None
+
+
+def visible_submission(row, *, manual=False):
+    return row["submitted"] and (manual or row.get("submissionSource") == "lti")
+
+
+def place_label(row):
+    row = row or {}
+    computer, admin = row.get("computerName"), row.get("adminName")
+    if computer and admin and computer.casefold() != admin.casefold():
+        return f"{computer} · {admin}"
+    return computer or admin or row.get("displayName") or "Без имени"
+
+
+def place_title(row, *, manual=False):
+    device = place_label(row)
+    student = place_student(row, manual=manual)
+    if not student:
+        return device
+    source = f" · {MANUAL_STUDENT}" if row.get("sessionStudentSource") != "lti" else ""
+    return f"{device}{source} · {student}"
+
+
+def visible_report(value):
+    if isinstance(value, dict):
+        return {
+            key: visible_report(item)
+            for key, item in value.items()
+            if key != "deviceId"
+        }
+    if isinstance(value, list):
+        return [visible_report(item) for item in value]
+    return value
+
+
+def alert_label(alert):
+    return ALERT_REASON.get(alert["reason"], alert["reason"])
+
+
+def machine_report(row):
+    if row["reportReason"] == "local-normal-source-confirmed":
+        return "источники политик очищены локально", CYAN
+    if row["reportStatus"] == "source-applied":
+        if row["assignedMode"] == "normal":
+            return "источники политик очищены", GREEN
+        return "политики ПК применены", GREEN
+    if row["reportStatus"] == "applied":
+        return "режим применён", GREEN
+    return REPORT[row["reportStatus"]]
+
+
+def reported_mode(row):
+    if row["reportReason"] == "local-normal-source-confirmed":
+        return "Снят", CYAN
+    if row["connection"] == "fresh":
+        if row["reportStatus"] == "applied":
+            return ("Экзамен" if row["assignedMode"] == "exam" else "Обычный"), GREEN
+        if row["reportStatus"] == "source-applied":
+            return ("Подгот." if row["assignedMode"] == "exam" else "Снят"), CYAN
+    return "Неясен", YELLOW
+
+
+def report_reason(row, *, brief=False):
+    if row["reportStatus"] not in ("blocked", "error"):
+        return None
+    reason = row["reportReason"]
+    return REPORT_REASON.get(reason, (reason, reason))[0 if brief else 1]
+
+
+def place_guidance(row, exam_id, *, brief=False, owner=False, manual=False):
+    def label(short, full, color):
+        return short if brief else full, color
+
+    if row["connection"] != "fresh":
+        return label("Ждём опрос", "Нет свежей связи с ПК", YELLOW)
+    if row["reportReason"] == "local-normal-source-confirmed":
+        return label(
+            "Проверить вход", "Проверьте обычный вход после локального снятия.", CYAN
+        )
+    if row["examId"] and row["examId"] != exam_id:
+        return label("Другой экзамен", f"Другой экзамен — {row['examId']}", YELLOW)
+    if row["reportStatus"] in ("blocked", "error"):
+        return report_reason(row, brief=brief) or "Смотреть отказ", RED
+    if row["assignedMode"] == "normal":
+        if row["reportStatus"] in ("applied", "source-applied"):
+            return label("Проверить вход", "Проверьте обычный вход.", GREEN)
+        return label("Ждём отчёт", "Ожидается отчёт о режиме.", YELLOW)
+    alert = row["alert"]
+    if alert and alert["current"]:
+        if alert["status"] == "requested":
+            return label(
+                "Снятие тревоги", "Ожидается подтверждение снятия от ПК.", YELLOW
+            )
+        if alert["status"] in ("received", "shown"):
+            return ("Снять тревогу" if owner else "Позвать владельца") + (
+                "" if brief else "."
+            ), RED
+        if alert["status"] == "expired":
+            return label("Снятие истекло", "Истёк срок команды снятия тревоги.", RED)
+    if identity_refusal := IDENTITY_REFUSAL.get(row.get("sessionIdentityStatus")):
+        return label(*identity_refusal, RED)
+    if visible_submission(row, manual=manual):
+        if row.get("canReturnToNormal"):
+            return label("Вернуть режим", "Guest вышел. Доступен обычный режим.", GREEN)
+        return label(
+            "Дождаться выхода", "Дождитесь подтверждения выхода Guest.", YELLOW
+        )
+    student = place_student(row, manual=manual)
+    if row.get("admissionsOpen") is False and row["machineReady"]:
+        if (
+            row["guestState"] == "present"
+            and student
+            and row.get("sessionStudentSource") == "lti"
+        ):
+            return label(
+                "Работа продолжается",
+                "Допуск закрыт. Открытая работа и текущий Guest сохраняются.",
+                GREEN,
+            )
+        return label(
+            "Допуск закрыт",
+            "Время допуска завершено. Новые входы и LTI-запуски запрещены.",
+            YELLOW,
+        )
+    if row["guestReady"] and student:
+        return label(
+            "Можно начинать", "Преподаватель сверил Guest. Можно начинать.", GREEN
+        )
+    if row.get("canSubmitAfterExit") and visible_guest_exit(row, manual=manual):
+        return label(
+            "Сверить сдачу", "Guest вышел. Сверьте сдачу в PrairieLearn.", CYAN
+        )
+    if row["machineReady"]:
+        if row["guestState"] == "absent":
+            return label("Можно входить", "ПК готов. Можно входить в Guest.", GREEN)
+        if row["guestState"] == "present" and student:
+            return label(
+                "Сверить Guest", "Guest открыт. Подтвердите место и проверки.", YELLOW
+            )
+        if (
+            row["guestState"] == "present"
+            and row.get("sessionStudentSource") == "manual"
+        ):
+            return label(
+                "Требуется LTI",
+                "Для этого Guest требуется подтверждённая связь через LTI.",
+                YELLOW,
+            )
+        if row["guestState"] == "present":
+            return label(
+                "Открыть задание", "Ожидает открытия задания через Moodle.", YELLOW
+            )
+        return label("Ждём Guest", "Ожидается подтверждение состояния Guest.", YELLOW)
+    return label("Ждём готовность", "Ожидается подтверждение готовности ПК.", YELLOW)
+
+
+def place_information(row, exam_id, *, compact=False, owner=False, manual=False):
+    result = Text()
+    if not compact:
+        if computer := row.get("computerName"):
+            result.append(f"Компьютер · {computer}\n")
+        if admin := row.get("adminName"):
+            result.append(f"Администратор · {admin}\n")
+    connection, connection_color = CONNECTION[row["connection"]]
+    report, report_color = machine_report(row)
+    result.append("Связь с ПК · ")
+    result.append(connection, connection_color)
+    if (age := row.get("connectionAgeSeconds")) is not None:
+        result.append(f" · {age} с назад" if age < 60 else f" · {age // 60} мин назад")
+    result.append("\nОтчёт ПК · ")
+    result.append(report, report_color)
+    if reason := report_reason(row):
+        result.append(f" · {reason}", RED)
+    exam_place = row["assignedMode"] == "exam" and row["examId"] == exam_id
+    if exam_place:
+        result.append("\nГотовность ПК · ")
+        result.append(
+            "есть" if row["machineReady"] else "не подтверждена",
+            GREEN if row["machineReady"] else YELLOW,
+        )
+    guest_separator = " · Guest · " if exam_place and compact else "\nGuest · "
+    last_exit = visible_guest_exit(row, manual=manual)
+    student = place_student(row, manual=manual)
+    if row["guestState"] == "present":
+        result.append(f"{guest_separator}открыт")
+    elif row["guestState"] == "absent":
+        state = "вышел" if last_exit and student else "отсутствует"
+        result.append(f"{guest_separator}{state}")
+    elif exam_place:
+        result.append(f"{guest_separator}состояние неизвестно")
+    submitted = visible_submission(row, manual=manual)
+    if student or submitted:
+        result.append("\nСверка сдачи · ")
+        if submitted:
+            result.append("преподаватель сверил в PrairieLearn", GREEN)
+        else:
+            result.append("отметки преподавателя пока нет", YELLOW)
+    if not report_reason(row):
+        result.append("\n")
+        result.append(*place_guidance(row, exam_id, owner=owner, manual=manual))
+    alert = row["alert"]
+    if alert and (
+        alert["current"]
+        or (row["examId"] == exam_id and alert["status"] == "acknowledged")
+    ):
+        label, color = ALERT[alert["status"]]
+        result.append("\n")
+        result.append(f"Тревога · {label} · {alert_label(alert)}", color)
+    if last_exit and (not compact or not (student and row.get("sessionStudent"))):
+        label = "Прошлый выход" if compact else "Последний подтверждённый выход Guest"
+        source = f"{MANUAL_STUDENT} · " if last_exit.get("source") != "lti" else ""
+        result.append(f"\n{label} · {source}{last_exit['student']}")
+        if not compact:
+            result.append(f" · {last_exit['exitedUtc']}")
+    if not compact:
+        if owner and (support := row.get("support")):
+            state = {
+                "enabled": "включён",
+                "disabled": "выключен",
+                "not-configured": "не настроен",
+                "unknown": "не подтверждён",
+            }[support["autoLogon"]]
+            ending = "" if support["fresh"] else " · отчёт устарел"
+            result.append(
+                f"\nWindows · {support['computerName']} · автовход {state}{ending}"
+            )
+            if fingerprint := support.get("sshFingerprint"):
+                result.append(f"\nКлюч узла аварийного SSH · {fingerprint}")
+        _, installation_color, installation = INSTALLATION[
+            row["installation"]["status"]
+        ]
+        result.append("\n")
+        result.append(installation, installation_color)
+        version = row["installation"].get("version")
+        if version:
+            result.append(f" · {version[:12] if compact else version}")
+    return result

@@ -29,7 +29,7 @@ VM105 этим тестом не изменялась. Более новая lib
 
 ## Кандидат конфигурации
 
-[`prepare-windows-ssh-fixture.sh`](../vm/proxmox/prepare-windows-ssh-fixture.sh)
+[`prepare-windows-ssh-fixture.sh`](../vm/proxmox/remote/ssh/prepare-windows-ssh-fixture.sh)
 только читает `qm config 105` и выводит JSON с `CandidateArgs`. Он не меняет
 конфигурацию, питание VM или сеть. Сценарий проверяет ожидаемый usernet и
 сохраняет остальные аргументы.
@@ -53,9 +53,9 @@ firewall сохраняют действие. Проверка `nft -c -f FILE` 
 
 ## Проверка удостоверения
 
-[`prepare-windows-ssh-operator.sh`](../vm/proxmox/prepare-windows-ssh-operator.sh)
+[`prepare-windows-ssh-operator.sh`](../vm/proxmox/remote/ssh/prepare-windows-ssh-operator.sh)
 готовит отдельный ключ текущего пользователя VM. Закрытая часть остаётся на VM.
-[`verify-managed-windows-ssh.py`](../vm/proxmox/verify-managed-windows-ssh.py)
+[`verify-managed-windows-ssh.py`](../vm/proxmox/remote/ssh/verify-managed-windows-ssh.py)
 нужно запускать от UID владельца teacher-сокета с собственным ключом этого UID.
 Перенос закрытого ключа между административными ролями этим не предусмотрен.
 

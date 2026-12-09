@@ -16,7 +16,7 @@
 администратор удаляет после подтверждения регистрации и проверки повтора.
 
 ```powershell
-& .\setup\Install-ExamLabWazuh.ps1 -Action Install `
+& .\setup\agents\wazuh\Install-ExamLabWazuh.ps1 -Action Install `
     -MsiPath $wazuhMsi -ManagerIPv4 $managerAddress -AgentKeyPath $privateKeyFile
 ```
 

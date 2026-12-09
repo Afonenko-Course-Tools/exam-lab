@@ -1,4 +1,4 @@
-$script:LtiUserPolicy = 'Software\Policies\Microsoft\Edge\AutoSelectCertificateForUrls'
+﻿$script:LtiUserPolicy = 'Software\Policies\Microsoft\Edge\AutoSelectCertificateForUrls'
 
 function Read-ExamLabLtiConfiguration {
     $path = Join-Path $script:CodeRoot 'lti-client.json'
