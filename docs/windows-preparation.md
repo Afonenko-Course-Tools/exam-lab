@@ -1,6 +1,6 @@
 # Подготовка существующей Windows
 
-`setup/Prepare-ExamLab.ps1` — отдельный инструмент для уже установленной Windows.
+`setup/software/Prepare-ExamLab.ps1` — отдельный инструмент для уже установленной Windows.
 Он проверяет и устанавливает IDEA, JDK, Git, Gradle и WinDirStat. QEMU, WinRM, специальные учётные
 записи и ISO для него не нужны. Скрипты `scripts/vm/` обслуживают только
 испытательную VM и не являются способом развёртывания в аудитории.
@@ -20,8 +20,91 @@ Windows 11 и разные редакции проверяются по возм
 IDEA содержит собственный JBR 21; отдельный JDK 25 нужен для учебных проектов.
 Минимум IDEA — 2 GiB свободной памяти и 3,5 GB диска; рекомендуется 8 GiB общей
 памяти и SSD с 5 GB свободного места. Для загрузки и временной копии установщиков
-нужно дополнительное место. Скрипт сообщает свободную память; это не замена
-проверки производительности на конкретном ПК.
+нужно дополнительное место. `Check` и `Apply` требуют не меньше 8 ГиБ
+установленной ОЗУ и суммируют ёмкость физических модулей. При меньшем или
+неподтверждённом объёме работа останавливается с кодом 2 до загрузки пакетов.
+В `early-check.json` сохраняются результат проверки, объём в байтах и порог.
+Свободная память указывается отдельно для оценки текущей нагрузки.
+
+Перед установкой `Apply` завершает сеансы других учётных записей Windows
+и дожидается выхода. Запускайте его из собственного административного сеанса
+после сохранения работы в других сеансах. Текущая учётная запись сохраняет
+свои сеансы. `Check` только показывает список, когда Windows разрешает
+просмотр. Номера сеансов и результат сохраняются в `windows-sessions.json`.
+
+Для запуска без участия оператора выполните `Start-ExamLab.cmd Apply --quiet`
+из уже повышенного административного сеанса. Режим пропускает меню обслуживания
+и паузу в конце. Он сохраняет обычные отчёты и коды возврата. Параметры
+`--offline` и `--clean` по-прежнему можно указать явно.
+
+### Экран входа и результаты на 124‑202
+
+1 декабря 2026 года выпуск `c437142` завершил `Apply` на 124‑202 с кодом 0.
+Windows сообщила ровно 8 ГиБ установленной ОЗУ. Сеанс `Student` завершился,
+Shared PC подготовлен, задача обычного режима прошла. После выхода Windows
+показала «Гость» и «Другой пользователь».
+
+Shared PC включает локальную политику, скрывающую последнего вошедшего
+пользователя. Новый `Apply` после подготовки Shared PC применяет один
+параметр через подписанный LGPO и считывает итог в `sign-in-policy.json`.
+`Check` и `Apply` одинаково фиксируют исходную политику входа, профили
+и локальную конфигурацию в `seat-preflight.json`. Чтобы принять изменение,
+нужно подтвердить плитки `Admin`, `Student` и «Гость» после выхода,
+обновления политик и перезагрузки, затем проверить удаление временного
+гостевого профиля после выхода.
+[Политики Shared PC](https://learn.microsoft.com/en-us/windows/configuration/shared-pc/shared-pc-technical) ·
+[Политика отображения пользователя](https://learn.microsoft.com/en-us/windows/security/threat-protection/security-policy-settings/interactive-logon-do-not-display-last-user-name)
+
+### Сохранение автовхода и удалённая диагностика
+
+Перед первой подготовкой Shared PC установщик сверяет существующий автовход
+с обычной локальной учётной записью и сохраняет её параметры под системными ACL.
+В режиме экзамена управляемый автовход приостанавливается. `normal` возвращает
+исходный флаг после подтверждённого выхода Guest и снятия экзаменационных
+ограничений. Это использует учётные данные, которые уже хранит сама Windows.
+Если исходная настройка не подтверждена или изменилась вне ExamLab,
+требуется административная проверка.
+
+Установленный опрос передаёт статус автовхода, состояние Guest и имя компьютера
+по исходящему аутентифицированному HTTPS. Эти поля доступны владельцу в TUI.
+Из карточки ПК владелец может вернуть `normal` после сбоя до первого
+подтверждённого запуска экзамена. Контроллер сверяет ревизию и свежий отчёт
+ПК. Если Guest ещё открыт, Windows запоминает принятое назначение и применяет
+его после выхода. Уже принятое назначение может завершиться локально, если
+при выходе из Guest пропадает Wi‑Fi.
+
+### Аварийный административный доступ на новых местах
+
+В управляемом выпуске аудитории сборка получает два публичных ключа. Параметр
+`--recovery-encryption-key` принимает RSA-3072 DER SPKI, а `--recovery-ssh-key` —
+отдельный ключ Ed25519 оператора. Закрытые ключи хранятся на VM. Контроллеру
+передаётся SHA‑256 RSA DER через `--recovery-key-id`. На TLS-входе для этой
+операции подключается [точный маршрут приёма](../vm/proxmox/exam-lab-recovery-key.nginx.conf.example).
+
+Установщик готовит `ExamLab-Recovery` до включения Shared PC и изменения экрана
+входа. Он генерирует случайный пароль для этого ПК, передаёт зашифрованную запись
+через защищённый канал регистрации и ждёт подтверждения. Повтор установки
+продолжает ту же операцию. Пароль можно получить для одного точного идентификатора
+на привилегированном терминале VM через
+[`read-recovery-password.py`](../vm/proxmox/remote/ssh/read-recovery-password.py).
+Скрипту нужен закрытый ключ в каталоге `/var/lib/exam-lab-recovery` с именем
+`<sha256 RSA DER>.pem`, режим каталога `0700`, ключа `0600`, владелец `root`.
+Факт чтения записывается в журнал того же каталога.
+
+В обычном режиме SSH принимает только ключ оператора от `10.135.250.231`.
+Перед входом сверяйте ключ узла с отпечатком в карточке ПК. Во время экзамена
+сохраняются штатные сетевые правила. Для доступа после завершения экзамена
+сначала верните ПК в `normal` через управляющий канал. Проверка приёмки на новом
+ПК включает успешную квитанцию хранения, SSH-вход с VM и отказ с другого
+источника, вход по сохранённому паролю и перезагрузку с прежним автовходом в
+`normal`.
+
+При первой подготовке допускается существующая машинная `Registry.pol` из
+проверенного образа 124‑201. Она содержит одну настройку
+`SettingsPageVisibility`, скрывающую страницы Cortana. Установщик сверяет
+SHA‑256 всего файла и оставляет политику как есть. Изменённый файл требует
+отдельного разбора. `Check` записывает SHA‑256 в `seat-preflight.json`,
+когда файл доступен для чтения.
 
 Готовность Shared PC определяется отдельно: [Microsoft указывает](https://learn.microsoft.com/en-us/windows/client-management/mdm/sharedpc-csp)
 Pro, Enterprise, Education и IoT Enterprise начиная с Windows 10 1607.
@@ -85,7 +168,7 @@ API доступен с Windows 10 1709; сборки ниже общего ми
 [политики выполнения PowerShell 7](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_execution_policies?view=powershell-7.6).
 
 ```powershell
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\setup\Prepare-ExamLab.ps1 -Action Check -ReportPath .\check.json
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\setup\software\Prepare-ExamLab.ps1 -Action Check -ReportPath .\check.json
 ```
 
 `Check` читает реестр, метаданные программ, известные каталоги и пути команд.
@@ -113,8 +196,8 @@ Git использует пустой template и отключает конфи�
 В окне PowerShell от администратора:
 
 ```powershell
-pwsh.exe -NoProfile -ExecutionPolicy Bypass -File .\setup\Prepare-ExamLab.ps1 -Action Prepare -ExpectedPlanPath .\check.json -ReportPath .\prepare.json
-pwsh.exe -NoProfile -ExecutionPolicy Bypass -File .\setup\Prepare-ExamLab.ps1 -Action Verify -ReportPath .\verify.json
+pwsh.exe -NoProfile -ExecutionPolicy Bypass -File .\setup\software\Prepare-ExamLab.ps1 -Action Prepare -ExpectedPlanPath .\check.json -ReportPath .\prepare.json
+pwsh.exe -NoProfile -ExecutionPolicy Bypass -File .\setup\software\Prepare-ExamLab.ps1 -Action Verify -ReportPath .\verify.json
 ```
 
 `-ExpectedPlanPath` необязателен. С ним `Prepare` до запуска установщиков
@@ -147,7 +230,7 @@ ACL существующего cache не меняется. Журналы и р
 из констант скрипта в отдельный каталог. Для Gradle используйте `gradle-9.8.2-bin.zip`.
 
 ```powershell
-pwsh.exe -NoProfile -ExecutionPolicy Bypass -File .\setup\Prepare-ExamLab.ps1 -Action Prepare -CacheDirectory D:\ExamLabInstallers -ReportPath .\prepare.json
+pwsh.exe -NoProfile -ExecutionPolicy Bypass -File .\setup\software\Prepare-ExamLab.ps1 -Action Prepare -CacheDirectory D:\ExamLabInstallers -ReportPath .\prepare.json
 ```
 
 Существующий cache с неправильным хешем не заменяется молча. При отсутствующем
@@ -201,7 +284,7 @@ SYSTEM и Administrators получают полный доступ, Users и Gu
 подходящую установку явно.
 
 ```powershell
-pwsh.exe -NoProfile -ExecutionPolicy Bypass -File .\setup\Prepare-ExamLab.ps1 -Action Check -IdeaPath 'C:\Tools\IDEA-2025.2' -JdkPath 'C:\Tools\jdk-25' -GitPath 'C:\Tools\Git' -GradlePath 'C:\Gradle\gradle-9.8.2'
+pwsh.exe -NoProfile -ExecutionPolicy Bypass -File .\setup\software\Prepare-ExamLab.ps1 -Action Check -IdeaPath 'C:\Tools\IDEA-2025.2' -JdkPath 'C:\Tools\jdk-25' -GitPath 'C:\Tools\Git' -GradlePath 'C:\Gradle\gradle-9.8.2'
 ```
 
 Для автоматически найденных IDEA и Gradle флаг `-InstallAlongside` разрешает
@@ -322,7 +405,7 @@ WinRM используется только тестовой обвязкой с
 
 ## Установка экспериментального локального пилота
 
-`setup/Install-LocalPilot.ps1` доставляет переключатель на существующую standalone
+`setup/installer/Install-LocalPilot.ps1` доставляет переключатель на существующую standalone
 Windows client build19041+ с native AMD64 и повышенным административным token.
 QEMU, WinRM, определённый производитель и `ProgramData\ExamLab-TestVM` не требуются.
 Нижний предел компонентов отличается от software floor 17763 общего Check/Prepare.
@@ -336,7 +419,7 @@ client/build и отсутствие домена. Исходники, подп�
 требуют отдельного native-испытания.
 
 ```powershell
-pwsh.exe -NoProfile -ExecutionPolicy Bypass -File .\setup\Install-LocalPilot.ps1 -LGPOPath 'D:\LGPO_30\LGPO.exe' -ConfigurationPath 'D:\ExamLab\pc.json' -PolicyFileEditorPath 'D:\PolicyFileEditor-3.0.1'
+pwsh.exe -NoProfile -ExecutionPolicy Bypass -File .\setup\installer\Install-LocalPilot.ps1 -LGPOPath 'D:\LGPO_30\LGPO.exe' -ConfigurationPath 'D:\ExamLab\pc.json' -PolicyFileEditorPath 'D:\PolicyFileEditor-3.0.1'
 ```
 
 LGPO3.0 берётся из официального [Security Compliance Toolkit](https://download.microsoft.com/download/8/5/c/85c25433-a1b0-4ffa-9429-7e023e7da8d8/LGPO.zip).

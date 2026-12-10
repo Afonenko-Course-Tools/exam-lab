@@ -1,0 +1,7 @@
+﻿#requires -Version 7.6
+$ErrorActionPreference='Stop'
+try {
+    $global:LASTEXITCODE=0
+    & '__ENTRY__' -Action __ACTION__ *> '__LOG__'
+    exit $LASTEXITCODE
+} catch { $_ | Out-File -LiteralPath '__LOG__' -Encoding UTF8 -Append; exit 1 }

@@ -1,9 +1,9 @@
+# Требуется общий http geo exam-lab-client-network.nginx.conf.example.
 # Подключается вручную в TLS-сервере изолированного стенда.
 # Перед включением создайте рядом с controller.sqlite3 каталог file-traces
 # с правами 0700 и владельцем процесса контроллера. ZIP хранятся вне Git.
 location = /exam/v1/file-trace {
-    allow REPLACE_WITH_EXACT_CLIENT_CIDR;
-    deny all;
+    if ($exam_lab_client_allowed = 0) { return 403; }
     limit_except POST { deny all; }
     access_log off;
 

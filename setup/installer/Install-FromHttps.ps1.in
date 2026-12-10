@@ -1,0 +1,304 @@
+﻿& {
+    $ErrorActionPreference = 'Stop'
+    Set-StrictMode -Version 2
+    $ProgressPreference = 'SilentlyContinue'
+    $toolHashes = @TOOLS_SHA256@
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    if ($PSVersionTable.PSEdition -ne 'Core' -or $PSVersionTable.PSVersion -lt [version]'7.6' -or
+        -not [Environment]::Is64BitProcess -or -not ([Security.Principal.WindowsPrincipal]::new($identity)).IsInRole(
+            [Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        throw 'Open elevated 64-bit PowerShell 7.'
+    }
+    $startCertificates = Get-Variable -Name examLabStartCertificates -ErrorAction SilentlyContinue
+    if (-not $startCertificates -or $startCertificates.Value.Count -ne 1) {
+        throw 'Start ExamLab through the verified Start-ExamLab.cmd.'
+    }
+
+    Add-Type -AssemblyName System.Diagnostics.EventLog
+    . (Join-Path $PSScriptRoot '../../windows/accounts/ExamLab.LocalAccounts.ps1')
+    . (Join-Path $PSScriptRoot '../maintenance/ExamLabMaintenance.Core.ps1')
+    . (Join-Path $PSScriptRoot '../enrollment/ExamLabEnrollment.ps1')
+    . (Join-Path $PSScriptRoot '../shared/ExamLabSignInPolicy.ps1')
+    $release = '@REVISION@'
+    $moodleActivityUrl = '@MOODLE_ACTIVITY_URL@'
+    $guestAuditSubcategory = '{0CCE9235-69AE-11D9-BED3-505054503030}'
+
+    . (Join-Path $PSScriptRoot 'modules/Diagnostics.ps1')
+    . (Join-Path $PSScriptRoot 'modules/Policies.ps1')
+    . (Join-Path $PSScriptRoot 'modules/Packages.ps1')
+    . (Join-Path $PSScriptRoot 'modules/Moodle.ps1')
+    . (Join-Path $PSScriptRoot 'modules/Alert.ps1')
+    . (Join-Path $PSScriptRoot 'modules/Verify.ps1')
+
+
+    Add-InstallPhase 'preflight'
+    Write-Host 'ExamLab @REVISION@'
+    $machine = Get-CimInstance Win32_ComputerSystem
+    $os = Get-CimInstance Win32_OperatingSystem
+    if ($machine.PartOfDomain -or [int]$os.ProductType -ne 1 -or [int]$os.BuildNumber -lt 19041) {
+        throw 'The test installation requires a standalone Windows client, build 19041 or newer.'
+    }
+    $programFiles = $examLabProgramFiles
+    $systemPath = [Environment]::GetFolderPath('System')
+    $auditpolPath = Join-Path $systemPath 'auditpol.exe'
+    $auditPolicyPath = Join-Path $systemPath 'GroupPolicy\Machine\Microsoft\Windows NT\Audit\Audit.csv'
+    $published = Join-Path $examLabReportsPath 'Downloads'
+    Assert-ExamLabProtectedPath $examLabReportsPath
+    Assert-ExamLabProtectedPath $published
+    $stage = Join-Path $diagnosticDirectory 'setup-stage'
+    $maintenance = $null
+    $systemChanges = $false
+    try {
+        if ($Action -in 'Apply', 'Cleanup') {
+            $maintenance = Open-ExamLabMaintenanceLock -AllowLocalNormal:($Action -eq 'Apply')
+            if ($Action -eq 'Apply') {
+                $pendingChanges=Read-ExamLabInstallChanges
+                if (-not $pendingChanges -or $pendingChanges.Committed) {
+                    Add-InstallPhase 'normal-before-configuration-upgrade'
+                    Invoke-ExamLabUpgradeNormal
+                }
+            }
+            Add-InstallPhase 'recover-interrupted-installation'
+            $recovery = [Collections.Generic.List[object]]::new()
+            try { Invoke-ExamLabInstallRecovery | ForEach-Object { $recovery.Add($_) } }
+            finally { Save-InstallReport 'previous-attempt-recovery.json' ($recovery.ToArray()) }
+            # Старый recovery мог восстановить Enabled из прежнего interrupted journal.
+            if ($Action -eq 'Apply') { $null=Suspend-ExamLabPolling -ForLocalNormal }
+            if ($Clean -or $Action -eq 'Cleanup') {
+                Add-InstallPhase 'confirmed-cleanup'
+                $cleanup = [Collections.Generic.List[object]]::new()
+                try { Invoke-ExamLabConfirmedCleanup '@REVISION@' | ForEach-Object { $cleanup.Add($_) } }
+                finally { Save-InstallReport 'confirmed-cleanup.json' ($cleanup.ToArray()) }
+                if ($Action -eq 'Cleanup') { return }
+            }
+        }
+        $taskChecks = @(Get-ExamLabTaskCheck)
+        Save-InstallReport 'task-checks-before.json' $taskChecks
+        New-SetupDirectory $stage
+        if ($Action -eq 'Apply') {
+            Add-InstallPhase 'check-guest-audit-policy'
+            Save-InstallReport 'guest-audit-policy-before.json' (Get-PilotGuestAuditState $auditPolicyPath)
+        }
+        $package = Get-CachedBundle
+        $setup = Join-Path $package 'setup'
+        if ($Action -eq 'Verify') {
+            Test-LocalInstallation $taskChecks
+            return
+        }
+        foreach ($task in $taskChecks) { Assert-ExamLabTaskCheck $task -RequireOwnership }
+        $ownership = Read-ExamLabOwnership
+        if ($ownership.Removing) { throw 'Finish the previous local uninstall before installing ExamLab again.' }
+        if ($ownership.Disabled) { throw 'Enable the locally disabled ExamLab installation before updating it.' }
+        Assert-ExamLabArp $ownership
+        $boot = $os.LastBootUpTime.ToUniversalTime().ToString('o')
+        if ($ownership.RebootBootUtc -ceq $boot) { exit 3010 }
+
+        $lgpoZip = Get-PublishedTool 'LGPO.zip'
+        $pfeZip = Get-PublishedTool 'PolicyFileEditor-3.0.1.zip'
+        $msi = Get-PublishedTool 'wazuh-agent-4.14.10-1.msi'
+        $gradleArchive = Get-PublishedTool 'gradle-9.8.2-bin.zip'
+        Add-InstallPhase 'verify-policy-tools'
+        $lgpoRoot = Join-Path $stage 'lgpo'
+        Expand-Archive -LiteralPath $lgpoZip -DestinationPath $lgpoRoot
+        $lgpo = Get-Item -LiteralPath (Join-Path $lgpoRoot 'LGPO_30\LGPO.exe')
+        $pfe = Join-Path $stage 'pfe'
+        Expand-Archive -LiteralPath $pfeZip -DestinationPath $pfe
+
+        $alertKey = 'HKLM:\SOFTWARE\ExamLabAlertPilot'
+        Register-ExamLabResource $ownership $alertKey (Test-Path -LiteralPath $alertKey)
+        Register-ExamLabResource $ownership 'ExamLab-Alert event source' ([Diagnostics.EventLog]::SourceExists('ExamLab-Alert'))
+        foreach ($name in 'ExamLabAlert', 'ExamLabBrowser', 'ExamLabIdea', 'ExamLabGradleCache') {
+            $path = Join-Path $programFiles $name
+            Register-ExamLabResource $ownership $path (Test-Path -LiteralPath $path)
+        }
+        foreach ($name in 'ExamLab - Moodle.lnk', 'ExamLab - IDEA.lnk') {
+            $path = Join-Path ([Environment]::GetFolderPath('CommonDesktopDirectory')) $name
+            Register-ExamLabResource $ownership $path (Test-Path -LiteralPath $path)
+        }
+
+        $softwareReport = Join-Path $diagnosticReport 'software.json'
+        $machineReport = Join-Path $diagnosticReport 'installation.json'
+        $prepareArguments = @('-Action', 'Prepare', '-HumanOutput', '-ReportPath', $softwareReport,
+            '-CacheDirectory', $published, '-UsePublishedInstallers', '-ResolveIdeaConflict',
+            '-ExpectedPlanPath', (Join-Path $diagnosticReport 'early-check.json'))
+        if ('@MOODLE_ACTIVITY_URL@') { $prepareArguments += '-RequireEdge' }
+        $restartRequired = $false
+        Write-Host 'Checking and preparing IDEA, JDK, Git, and Gradle.'
+        Invoke-Setup 'Prepare-ExamLab.ps1' $prepareArguments -RestartRequired ([ref]$restartRequired)
+        if ($restartRequired) {
+            $ownership.RebootBootUtc = $boot
+            Save-ExamLabOwnership $ownership
+            exit 3010
+        }
+        $ownership.RebootBootUtc = $null
+        Save-ExamLabOwnership $ownership
+        Add-InstallPhase 'prepare-gradle-cache'
+        Install-PilotGradleCache
+        Invoke-Setup 'Install-ExamLabIdea.ps1' @('-SoftwareReportPath', $softwareReport,
+            '-GradleCachePath', (Join-Path $programFiles 'ExamLabGradleCache'), '-GradleArchivePath', $gradleArchive)
+        $ideaRoot = Join-Path $programFiles 'ExamLabIdea'
+        $verifiedIdeaFiles = @('Install-ExamLabIdea.ps1', 'exam-lab-idea.json', 'gradle-9.8.2-bin.zip' |
+            ForEach-Object { Join-Path $ideaRoot $_ })
+        Save-ExamLabOwnedTree $ownership $ideaRoot -VerifiedFiles $verifiedIdeaFiles
+        Save-ExamLabOwnedTree $ownership (Join-Path $programFiles 'ExamLabGradleCache')
+        Save-ExamLabOwnedFile $ownership (Join-Path ([Environment]::GetFolderPath('CommonDesktopDirectory')) 'ExamLab - IDEA.lnk')
+
+        Add-InstallPhase 'enrollment-prerequisites'
+        $enrollmentDirectory = Join-Path $examLabReportsPath 'Enrollment'
+        $enrollmentRecord = Read-ExamLabEnrollmentRecord $enrollmentDirectory '@ENROLLMENT_URL@'
+        if ($Offline -and ($null -eq $enrollmentRecord -or $null -eq $enrollmentRecord.receipt)) {
+            Add-InstallPhase 'pending-enrollment'
+            Save-InstallReport 'pending-enrollment.json' ([ordered]@{
+                Release='@REVISION@'; LocalSoftwarePrepared=$true; RegistrationRequired=$true
+            })
+            Write-Host 'Local software preparation completed. Run Apply with network access to enroll this computer.'
+            exit 10
+        }
+
+        Import-Module (Join-Path $package 'windows\ExamNetwork.psm1') -Scope Local -ErrorAction Stop
+        Import-Module (Join-Path $package 'windows\ExamLab.psm1') `
+            -Function Get-ExamLabSetupAccountIssue, Get-ExamLabGuestRosterEvidence -Scope Local -ErrorAction Stop
+        $ordinaryRoster = @(if ($null -eq $enrollmentRecord) { Get-ExamLabEnrollmentRoster }
+            else {
+                $previouslyPrepared = Test-ExamLabPreviouslyPreparedEnrollment $enrollmentRecord '@CONTROLLER_URL@'
+                Get-ExamLabEnrollmentRoster -SavedOrdinaryAccounts $enrollmentRecord.ordinaryAccounts `
+                    -PreviouslyPrepared:$previouslyPrepared
+            })
+        Add-InstallPhase 'begin-system-changes'
+        Start-ExamLabInstallChanges
+        $systemChanges = $true
+        Add-InstallPhase 'verify-certificate-trust'
+        Set-ExamLabRootTrust $ownership $examLabStartCertificates
+        Add-InstallPhase 'enroll-pc'
+        $enrollment = Get-ExamLabEnrollmentInputs $enrollmentDirectory '@ENROLLMENT_URL@' '@CONTROLLER_URL@' $ordinaryRoster
+        $pcPath = $enrollment.ComputerConfigPath
+        $registrationPath = $enrollment.RegistrationPath
+        $pc = Read-ExamLabProtectedJson $pcPath
+        $null = Suspend-ExamLabPolling
+        $pilotArguments = @('-HumanOutput', '-ReportPath', $machineReport, '-DeferPolling', '-UsePublishedInstallers',
+            '-InstallAttemptId', (Read-ExamLabInstallChanges).Id)
+        Invoke-Setup 'Install-LocalPilot.ps1' (@('-LGPOPath', $lgpo.FullName, '-PolicyFileEditorPath', $pfe,
+            '-ConfigurationPath', $pcPath, '-ControllerConfigurationPath', $registrationPath,
+            '-EnableLabControllerPolicyProbe') + $pilotArguments)
+        $ownership = Read-ExamLabOwnership
+        $machine = Read-ExamLabProtectedJson $machineReport
+        $verifiedCode = @($machine.Files | Where-Object Path -Like "$examLabCodePath\*").Path
+        Add-InstallPhase 'register-alert-event-source'
+        Add-ExamLabInstallResidual 'ExamLab alert' 'Verify the event source and alert configuration after interruption.'
+        Set-UpAlert
+        Save-ExamLabOwnedTree $ownership (Join-Path $programFiles 'ExamLabAlert')
+        Save-ExamLabAlertRegistration $ownership
+        Save-ExamLabOwnership $ownership
+        Add-ExamLabInstallResidual 'Wazuh agent' 'Verify the MSI installation and service state after interruption.'
+        Invoke-Setup 'Install-ExamLabWazuh.ps1' @('-Action', 'Install', '-MsiPath', $msi, '-ManagerIPv4', $enrollment.ManagerIPv4,
+            '-AgentKeyPath', $enrollment.WazuhKeyPath, '-UsePublishedInstallers')
+        $operatorKeyPath = Join-Path $setup 'recovery-operator.pub'
+        if (-not (Test-Path -LiteralPath $operatorKeyPath -PathType Leaf)) {
+            throw 'В комплекте отсутствует закреплённый открытый SSH-ключ оператора.'
+        }
+        Add-InstallPhase 'configure-managed-ssh'
+        Assert-ExamLabInactive
+        $administrator = & (Get-Module ExamLab) { Get-ExamLabPrimaryAdministratorName }
+        if (-not $administrator) {
+            throw 'Не удалось однозначно определить существующего основного локального администратора для SSH.'
+        }
+        Add-ExamLabInstallResidual 'Managed SSH' 'Проверьте управляемые службу, правила и ключи OpenSSH после прерывания.'
+        $operatorKey = [IO.File]::ReadAllText($operatorKeyPath).Trim()
+        $ssh = & (Join-Path $setup 'Prepare-ExamLabOpenSSH.ps1') -PublicKey $operatorKey -AdministratorName $administrator
+        if ($ssh.Port -ne 22 -or $ssh.HostKeyFingerprint -cnotmatch '\ASHA256:[A-Za-z0-9+/]{43}\z') {
+            throw 'Управляемый SSH не подтвердил ключ узла.'
+        }
+        Write-ExamLabMaintenanceJson (Join-Path $examLabStatePath 'recovery-ssh.json') ([ordered]@{
+            port=$ssh.Port; fingerprint=$ssh.HostKeyFingerprint; administratorName=$administrator
+            verification='PendingVmVerification'
+        })
+        Save-InstallReport 'recovery-access.json' ([ordered]@{
+            Status='PendingVmVerification'; Port=$ssh.Port; AdministratorName=$administrator
+            HostKeyFingerprint=$ssh.HostKeyFingerprint
+        })
+        Add-InstallPhase 'start-shared-pc-service'
+        Start-PilotSharedPCService
+        Add-InstallPhase 'system-prepare'
+        Add-ExamLabInstallResidual 'Shared PC' 'Verify the effective Shared PC policy after interruption.'
+        $before = [IO.File]::GetLastWriteTimeUtc((Join-Path $examLabStatePath 'prepare.log'))
+        try { $prepared = Invoke-ExamLabSystemTask 'prepare' 610 }
+        finally {
+            Copy-CurrentTaskReport 'prepare' $before
+            try {
+                Get-ScheduledTaskInfo -TaskName 'ExamLab-Local-prepare' -TaskPath '\' |
+                    Select-Object LastRunTime, LastTaskResult, NumberOfMissedRuns |
+                    ForEach-Object { Save-InstallReport 'prepare-task-result.json' $_ }
+            } catch { Write-Warning "Could not read the prepare task result: $_" }
+        }
+        if ($prepared.Prepared -ne $true -or $prepared.SharedPCTargetMatches -ne $true -or $prepared.Conflicts.Count) {
+            throw 'Shared PC preparation is unconfirmed. See system-prepare.log.'
+        }
+        Add-InstallPhase 'system-normal'
+        $before = [IO.File]::GetLastWriteTimeUtc((Join-Path $examLabStatePath 'normal.log'))
+        try { $normal = Invoke-ExamLabSystemTask 'normal' }
+        finally { Copy-CurrentTaskReport 'normal' $before }
+        if ($normal.OwnSourceNormal -ne $true -or $normal.Normal.SourceCleanupCompleted -ne $true -or
+            $normal.Conflicts.Count -or $normal.Normal.Collection.Errors.Count) {
+            throw 'Local normal was not verified. See system-normal.log.'
+        }
+        Add-InstallPhase 'configure-sign-in-visibility'
+        $machinePolicy = Join-Path $systemPath 'GroupPolicy\Machine\Registry.pol'
+        Set-PilotSignInPolicy $lgpo.FullName $machinePolicy (Join-Path $systemPath 'gpupdate.exe')
+        Add-InstallPhase 'configure-guest-audit'
+        Enable-PilotGuestAudit $auditpolPath $auditPolicyPath
+        Add-InstallPhase 'publish-local-installation'
+        # SYSTEM prepare сохраняет новые Created exemptions в ownership.json.
+        # Публикация должна продолжить свежую запись, сохранив эти доказательства.
+        $ownership = Read-ExamLabOwnership
+        Install-PilotMoodleShortcut $ownership
+        Save-ExamLabOwnedTree $ownership $examLabCodePath $verifiedCode
+        Save-ExamLabOwnedTree $ownership (Join-Path $programFiles 'ExamLabAlert')
+        Save-ExamLabOwnedFile $ownership (Join-Path ([Environment]::GetFolderPath('CommonDesktopDirectory')) 'ExamLab - Moodle.lnk')
+        Save-ExamLabOwnedFile $ownership (Join-Path $examLabStatePath 'controller-registration.json')
+        Save-ExamLabAlertRegistration $ownership
+        Complete-ExamLabInstallation $ownership '@REVISION@'
+        Complete-ExamLabInstallChanges
+        $systemChanges = $false
+        Add-InstallPhase 'retire-owned-obsolete-roots'
+        try {
+            $activeRootPins=@($examLabStartCertificates | ForEach-Object {Get-CertificateSha256 $_.RawData})
+            $ltiConfiguration=Join-Path $package 'windows\lti-client.json'
+            if (Test-Path -LiteralPath $ltiConfiguration) {
+                $lti=Read-ExamLabProtectedJson $ltiConfiguration
+                if ($lti -and $lti.PSObject.Properties['issuerSha256']) {$activeRootPins+= $lti.issuerSha256}
+            }
+            Remove-ExamLabRetiredOwnedRoots $ownership $activeRootPins
+        } catch {
+            Write-Warning "Owned certificate retirement needs review: $($_.Exception.Message)"
+            Save-InstallReport 'retired-owned-roots.json' ([pscustomobject]@{Status='NeedsReview';Error=$_.Exception.Message})
+        }
+        Add-InstallPhase 'complete'
+        Write-Host 'ExamLab installation and Shared PC preparation completed.'
+    } catch {
+        $failure = $_
+        try {
+            $failure | Format-List * -Force | Out-String -Width 360 |
+                Set-Content -LiteralPath (Join-Path $diagnosticReport 'primary-installation-error.log') -Encoding utf8
+        } catch { Write-Warning "Could not save the primary installation failure: $_" }
+        if ($systemChanges) {
+            Add-InstallPhase 'rollback'
+            $changes = [Collections.Generic.List[object]]::new()
+            try {
+                Invoke-ExamLabInstallRecovery | ForEach-Object { $changes.Add($_) }
+            }
+            catch { $changes.Add([pscustomobject]@{ Status='Conflict'; Error=$_.Exception.ToString() }) }
+            try { Save-InstallReport 'rollback.json' ($changes.ToArray()) }
+            catch { Write-Warning "Could not write the rollback report: $_" }
+        }
+        throw $failure
+    } finally {
+        try {
+            if (Test-Path -LiteralPath $examLabInstallChangesPath -PathType Leaf) {
+                Assert-ExamLabProtectedPath $examLabInstallChangesPath
+                [IO.File]::Copy($examLabInstallChangesPath, (Join-Path $diagnosticReport 'installation-pending.json'))
+            }
+            if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
+        } catch { Write-Warning "Installation staging cleanup failed: $_" }
+        finally { if ($maintenance) { $maintenance.Dispose() } }
+    }
+}

@@ -1,0 +1,22 @@
+# Требуется общий http-фрагмент exam-lab-client-network.nginx.conf.example.
+# Директива limit_req_zone относится к контексту http.
+limit_req_zone $realip_remote_addr zone=exam_lab_classroom_enrollment:1m rate=12r/m;
+
+# Блок location относится к действующему TLS server ExamLab.
+location = /install/enroll {
+    if ($exam_lab_client_allowed = 0) { return 403; }
+    limit_except POST { deny all; }
+    limit_req zone=exam_lab_classroom_enrollment burst=16 nodelay;
+    limit_req_status 429;
+
+    access_log off;
+    client_max_body_size 512;
+    client_body_timeout 5s;
+    proxy_connect_timeout 3s;
+    proxy_read_timeout 30s;
+    proxy_set_header X-ExamLab-Client-Address $realip_remote_addr;
+    proxy_set_header Authorization "";
+    proxy_set_header Cookie "";
+    proxy_set_header X-Exam-Teacher-Proxy REPLACE_WITH_EXISTING_PROXY_TOKEN;
+    proxy_pass http://127.0.0.1:21653/install/enroll;
+}

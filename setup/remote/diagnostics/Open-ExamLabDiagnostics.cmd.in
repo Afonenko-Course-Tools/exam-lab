@@ -1,0 +1,17 @@
+﻿@echo off
+setlocal EnableExtensions DisableDelayedExpansion
+set "ERRORLEVEL="
+set "EXAMLAB_ACCESS_LAUNCHER=%~f0"
+set "EXAMLAB_ACCESS_ACTION=%~1"
+set "NATIVE=%SystemRoot%\System32"
+if exist "%SystemRoot%\Sysnative\WindowsPowerShell\v1.0\powershell.exe" set "NATIVE=%SystemRoot%\Sysnative"
+"%NATIVE%\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -ExecutionPolicy Bypass -Command "try { $launcherText = [IO.File]::ReadAllText($env:EXAMLAB_ACCESS_LAUNCHER); $launcher = ($launcherText -split '(?m)^:NativePowerShell\r?$', 2)[1]; & ([scriptblock]::Create($launcher)) } catch { [Console]::Error.WriteLine('ExamLab Diagnostics: ' + $_.Exception.Message); exit 1 }"
+set "RESULT=%ERRORLEVEL%"
+if not defined EXAMLAB_NO_PAUSE pause
+exit /b %RESULT%
+
+@BOOTSTRAP_PAYLOAD@
+
+:NativePowerShell
+if ($env:EXAMLAB_ACCESS_ACTION -and $env:EXAMLAB_ACCESS_ACTION -ine 'disable') { throw 'Supported argument: disable' }
+@NATIVE_SCRIPT@

@@ -1,0 +1,35 @@
+Screen { background: #f5f7fa; color: #233649; }
+#banner { height: 1; background: #dce8f1; color: #153c56; padding: 0 1; text-style: bold; }
+#scope-controls { height: 1; margin: 0 1; background: #e8eff5; }
+#scope-state { width: 1fr; height: 1; padding-left: 1; text-wrap: nowrap; }
+#switch-exam { margin: 0; }
+#summary { height: 1; padding: 0 1; margin-top: 1; color: #215973; }
+#places-panel { height: 1fr; min-height: 3; margin: 0 1; border: round #8ca3b6; }
+#places { height: 1fr; background: #ffffff; color: #233649; scrollbar-size: 1 1; }
+#places > .datatable--header { background: #dce8f1; color: #153c56; text-style: bold; }
+#places > .datatable--odd-row { background: #f1f5f9; }
+#places > .datatable--cursor { background: #c9e2f5; color: #153c56; text-style: bold; }
+#places > .datatable--hover { background: #e2eef7; }
+#places-empty { height: 1; padding: 0 1; color: #4a6378; }
+#selected { height: auto; max-height: 8; padding: 0 1; margin: 0 1; background: #e8eff5; }
+#notice { height: 1; padding: 0 1; color: #4a6378; }
+#key-hint { height: 1; padding: 0 1; background: #dce8f1; color: #153c56; }
+.toolbar { height: 1; grid-size: 4 1; grid-gutter: 0 1; margin: 0 1; }
+.toolbar Button { width: 100%; margin: 0; }
+#mode-actions { grid-size: 3 1; margin-bottom: 1; }
+.button-row { height: 1; }
+Button { border: none !important; height: 1; min-width: 4; width: auto; margin-right: 1; }
+Button:focus { text-style: bold underline; }
+Dialog { background: #435b70 28%; align: center middle; }
+.dialog { width: 68; max-width: 96%; height: auto; max-height: 94%;
+          padding: 1 2; border: round #8ca3b6; background: #ffffff; }
+.dialog-title { color: #153c56; text-style: bold; height: auto; margin-bottom: 1; }
+.dialog-content { height: auto; max-height: 14; margin-bottom: 1; scrollbar-size: 1 1; }
+.dialog-content Static { height: auto; }
+.dialog .button-row { margin-top: 1; }
+#input-error { height: auto; color: #912138; }
+#answer { height: 3; }
+Screen.compact #mode-actions { margin-bottom: 0; }
+Screen.compact #selected { max-height: 7; }
+Screen.compact #summary { margin-top: 0; }
+Screen.compact .dialog { padding: 0 1; }

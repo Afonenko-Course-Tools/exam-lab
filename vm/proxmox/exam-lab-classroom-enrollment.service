@@ -1,0 +1,23 @@
+[Unit]
+Description=ExamLab classroom enrollment
+After=network.target exam-lab-pilot-controller-panel.service exam-lab-classroom-wazuh-api.socket
+Requires=exam-lab-classroom-wazuh-api.socket
+
+[Service]
+User=examcontroller
+Group=examcontroller
+UMask=0077
+ExecStart=/usr/bin/python3 -Es /opt/exam-lab/controller/current/server.py --db /var/lib/exam-lab-controller/controller.sqlite3 serve --port 21653 --teacher-proxy-token-file /var/lib/exam-lab-controller/teacher-proxy-token --diagnostic-enrollment-config /var/lib/exam-lab-controller/classroom-enrollment/config.json
+Restart=on-failure
+RestartSec=3s
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/exam-lab-controller
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+IPAddressDeny=any
+IPAddressAllow=localhost
+
+[Install]
+WantedBy=multi-user.target

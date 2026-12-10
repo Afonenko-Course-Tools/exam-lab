@@ -1,0 +1,9 @@
+gradle.projectsEvaluated {
+    rootProject.tasks.register('prepareExamDependencyCache') {
+        doLast {
+            ['apiCompileClasspath', 'apiRuntimeClasspath', 'testCompileClasspath', 'testRuntimeClasspath'].each {
+                rootProject.configurations.getByName(it).resolve()
+            }
+        }
+    }
+}

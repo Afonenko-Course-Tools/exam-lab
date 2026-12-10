@@ -1,0 +1,21 @@
+[Unit]
+Description=ExamLab controller for the isolated pilot
+After=network.target
+
+[Service]
+User=@SERVICE_USER@
+Group=@SERVICE_USER@
+UMask=0077
+StateDirectory=exam-lab-controller
+StateDirectoryMode=0700
+RuntimeDirectory=exam-lab-controller
+RuntimeDirectoryMode=0755
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=strict
+ExecStart=@EXEC_START@
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

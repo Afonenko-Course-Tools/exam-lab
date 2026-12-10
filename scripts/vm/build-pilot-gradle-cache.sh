@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Подготовить переносимый кеш зависимостей для выданной работы пилота.
 set -euo pipefail
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 
 if [[ $# != 3 ]]; then
     echo 'Использование: build-pilot-gradle-cache.sh GRADLE STARTER_ZIP OUTPUT_ZIP' >&2
@@ -15,17 +16,7 @@ tmp=$(mktemp -d --tmpdir="$(dirname "$output")" .exam-lab-cache.XXXXXX)
 trap 'rm -rf -- "$tmp"' EXIT
 unzip -q "$starter" -d "$tmp/project"
 
-cat > "$tmp/cache.init.gradle" <<'GRADLE'
-gradle.projectsEvaluated {
-    rootProject.tasks.register('prepareExamDependencyCache') {
-        doLast {
-            ['apiCompileClasspath', 'apiRuntimeClasspath', 'testCompileClasspath', 'testRuntimeClasspath'].each {
-                rootProject.configurations.getByName(it).resolve()
-            }
-        }
-    }
-}
-GRADLE
+cp -- "$script_dir/gradle/cache.init.gradle" "$tmp/cache.init.gradle"
 
 GRADLE_USER_HOME="$tmp/gradle" "$gradle" --no-daemon --project-dir "$tmp/project" \
     --init-script "$tmp/cache.init.gradle" prepareExamDependencyCache

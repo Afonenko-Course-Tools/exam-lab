@@ -58,7 +58,10 @@
    launcher_dir=$(mktemp -d)
    python3 scripts/build-windows-release.py --output "$release_dir" \
      --launcher "$launcher_dir/Start-ExamLab.cmd" --tools-dir "$tools_dir" \
-     --controller-ca "$controller_ca_der" --squid-ca "$squid_ca_der" \
+     --check-launcher "$launcher_dir/Check-ExamLab.cmd" \
+     --check-script-base-url 'http://10.135.250.231/c-release' \
+     --controller-ca "$controller_ca_der" \
+     --recovery-ssh-key "$windows_ssh_operator_public_key" \
      --moodle-activity-url 'https://moodle.exam-server-20261119.test:21643/mod/lti/view.php?id=2'
    ```
 
@@ -69,7 +72,7 @@
    Повтор публикации сверяет содержимое существующих файлов.
 
    ```bash
-   sudo bash vm/proxmox/publish-windows-release.sh "$release_dir" "$tools_dir"
+   sudo bash vm/proxmox/publication/publish-windows-release.sh "$release_dir" "$tools_dir"
    ```
 
 4. Подключите [маршруты загрузки](../vm/proxmox/exam-lab-install.nginx.conf.example)
@@ -93,9 +96,25 @@
    `/install/` и прежнюю авторизацию панели преподавателя.
    Маршрут контроллера и порты учебных служб задаёт действующая конфигурация.
 
-5. Опубликуйте CMD через `vm/proxmox/publish-http-bootstrap.sh` для адресов
-   пилотных Windows-клиентов. Передайте SHA-256 и ссылку на HTTP-загрузку по
-   административному SSH с закреплённым ключом хоста. Для отправки отчётов
+5. Опубликуйте оба CMD со служебным сценарием из одного выпуска.
+   При первичной настройке после двух CMD укажите сети Windows-клиентов в
+   CIDR. При обновлении на настроенной VM достаточно двух файлов.
+
+   ```bash
+   bash vm/proxmox/publication/publish-http-bootstrap.sh \
+     "$launcher_dir/Start-ExamLab.cmd" "$launcher_dir/Check-ExamLab.cmd"
+   ```
+
+   Пользовательские адреса — [установка](http://10.135.250.231/) и
+   [проверка](http://10.135.250.231/c). Передайте эти адреса и SHA-256 по
+   административному SSH с закреплённым ключом хоста. После проверки выдачи
+   обоих CMD и файлов текущего выпуска снимите прежние выпуски с публикации.
+
+   ```bash
+   sudo bash vm/proxmox/publication/retire-windows-releases.sh "$(git rev-parse HEAD)"
+   ```
+
+   Для отправки отчётов
    создайте `/var/lib/exam-lab-controller/diagnostics` с владельцем
    `examcontroller` и режимом `0700`. Подключите HTTPS-фрагмент
    `exam-lab-diagnostics.nginx.conf.example` с точными CIDR пилота.
@@ -141,9 +160,9 @@ Git-ревизии, что и Windows-комплект. На VM 103 выполн
 идентификатором экзамена. Приватный ключ остаётся у владельца.
 
 ```bash
-sudo -n bash vm/proxmox/configure-owner-tui.sh \
+sudo -n bash vm/proxmox/controller/configure-owner-tui.sh \
   "$controller_source" "$revision" "$exam_id" "$owner_public_key" "$file_trace_exam"
-sudo -n bash vm/proxmox/activate-controller-tui.sh "$revision"
+sudo -n bash vm/proxmox/controller/activate-controller-tui.sh "$revision"
 ```
 
 Активация останавливает только контроллер, переносит согласованную копию его
@@ -156,6 +175,36 @@ Wazuh, Moodle и PrairieLearn продолжают использовать св
 До передачи владельцу те же команды позволяют проверить следующую ревизию
 с действующей SQLite. При ошибке запуска активация возвращает прежнюю
 systemd-службу. Команда запуска панели каждый раз выбирает активную ревизию.
+
+После отдельной проверки маршрута LTI администратор может включить обязательную
+автоматическую привязку для указанного экзамена. Службе контроллера нужен файл
+`/var/lib/exam-lab-controller/lti-binding-token` с владельцем `examcontroller`
+и правами `0600`. Gateway использует тот же секрет из своего защищённого файла.
+
+```bash
+sudo -n bash vm/proxmox/controller/activate-controller-tui.sh "$revision" --automatic-lti-exam "$exam_id"
+```
+
+При активации следующей ревизии без этой опции сохраняется уже выбранный
+экзамен автоматической привязки.
+
+Чтобы включить выдачу клиентских сертификатов Guest, подготовьте в
+`/var/lib/exam-lab-controller/lti-issuer` отдельный CA с владельцем
+`examcontroller`. У каталога должны быть права `0700`, у файлов
+`client-ca.crt` и `client-ca.key` — `0600`. Выдача использует самоподписанный
+RSA CA с `pathLen=0` и `keyCertSign`. Сверьте SHA-256 DER-сертификата CA
+с закреплённым значением Windows и доверенным CA на входе mTLS.
+
+```bash
+sudo -n bash vm/proxmox/controller/activate-controller-tui.sh "$revision" \
+  --automatic-lti-exam "$exam_id" --enable-lti-issuer
+```
+
+Подключите [точный маршрут выдачи](../vm/proxmox/exam-lab-lti-certificate.nginx.conf.example)
+в действующем HTTPS-сервере контроллера и проверьте `nginx -t` перед
+перечитыванием конфигурации. Неавторизованный `POST` к маршруту выдачи
+должен вернуть `401`. При последующих ротациях активация сохраняет выдачу
+и выбранный экзамен.
 
 Владелец импортирует [профиль Muon](../vm/proxmox/exam-lab-owner.muon.ssh-config.example)
 с собственным приватным ключом, сверяет ключ хоста и подключается как `examowner-ssh`.

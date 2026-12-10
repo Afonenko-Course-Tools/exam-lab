@@ -23,8 +23,8 @@
 ## Установка и конфигурация
 
 Установка программ и установка переключателя — разные операции. Программную
-подготовку обслуживает `setup/Prepare-ExamLab.ps1`; переключатель доставляет
-`setup/Install-LocalPilot.ps1`. Установщик переключателя не запускает политики,
+подготовку обслуживает `setup/software/Prepare-ExamLab.ps1`; переключатель доставляет
+`setup/installer/Install-LocalPilot.ps1`. Установщик переключателя не запускает политики,
 `prepare` или `check` автоматически. Его `-ConfigurationPath` указывает на
 явно составленный список ordinary accounts, например
 [pc.example.json](../examples/pc.example.json). Примерные SID нужно заменить.
@@ -137,6 +137,19 @@ preflight обоих компонентов setters не вызываются; �
 свои проверки перед записью. Ошибка второго не откатывает первый и возвращается
 как незавершённый частичный результат, а не успешный normal.
 
+Если перед подготовкой включён штатный постоянный автовход в подтверждённую
+обычную локальную учётную запись, ExamLab сохраняет её SID и параметры Winlogon
+в защищённой записи. На время Shared PC prepare и назначенного экзамена
+приостанавливается только `AutoAdminLogon`. `normal` возвращает свой флаг после
+выхода Guest. Исходное имя возвращается, если Windows подставила туда имя
+подтверждённого Guest. Домен, счётчик, политика входа и сохранённые Windows
+учётные данные остаются у Windows. Успешный автовход возможен, пока эти данные
+действительны. ПК с выключенным или отсутствующим автовходом остаются без
+изменений Winlogon. При неподдерживаемой конфигурации подготовка останавливается
+до изменений Shared PC. При неожиданном изменении `normal` снимает свои сетевые
+и USB-ограничения и возвращает `AutoLogon=NeedsReview`. Проверка фактического
+автовхода требует перезагрузки Windows. [Автовход Windows](https://learn.microsoft.com/en-us/troubleshoot/windows-server/user-profiles-and-logon/turn-on-automatic-logon)
+
 USB снимает только точную собственную Non-Administrators MLGPO entry через
 PolicyFileEditor: NotConfigured, без DWORD0/DELETE/CLEAR, замены чужого дерева
 и сброса ACL. Это общее ограничение для nonadmin, включая ordinary, не Guest-only.
@@ -222,15 +235,15 @@ normal при остановленном прокси: прямые IPv4/IPv6 д
 `FullReady=false` сохраняются даже после успешного снятия собственных source entries.
 
 
-В Linux выполняются `tests/parse-windows.ps1` и `tests/pilot-logic.ps1`:
+В Linux выполняются `tests/support/parse-windows.ps1` и `tests/windows/policies/pilot-logic.ps1`:
 синтаксис, строгая конфигурация roster, ранний отказ exam и отсутствие старых
 global restore/FW/ACL-reset команд. Они не подменяют Windows API и не являются
 приёмкой нового SharedPC, USB, файловой или сетевой политики.
-`tests/GuestProbe.ps1` и Java `file read|deny` — дополнительные наблюдения под
+`tests/probes/windows/GuestProbe.ps1` и Java `file read|deny` — дополнительные наблюдения под
 настоящим пользователем. Нужны заранее проверенные removable volume, путь и hash;
 отсутствующий файл не считается USB deny. Основная USB-проверка — Explorer.
 
-Для прямого TCP из Java есть `tests/NetworkProbe.java`: запуск исходного файла
+Для прямого TCP из Java есть `tests/probes/java/NetworkProbe.java`: запуск исходного файла
 на JDK25 с двумя аргументами — literal IPv4/IPv6 и порт. Проба отключает JVM proxy
 для своего сокета, ждёт соединения до пяти секунд и выводит `CONNECTED` либо
 `CONNECT_FAILED` с типом ошибки. Отказ сам по себе не доказывает firewall:

@@ -1,4 +1,4 @@
-function Test-ExamLabFileReadAudit {
+﻿function Test-ExamLabFileReadAudit {
     param(
         [xml]$EventXml,
         [string]$Path,

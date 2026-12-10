@@ -1,6 +1,6 @@
+# Требуется общий http geo exam-lab-client-network.nginx.conf.example.
 location ~ "^/install/(exam-lab-[0-9a-f]{40}\.ps1)$" {
-    allow 10.0.0.0/8;
-    deny all;
+    if ($exam_lab_client_allowed = 0) { return 403; }
     limit_except GET { deny all; }
     alias /srv/exam-lab-release/$1;
     send_timeout 180s;
@@ -10,8 +10,7 @@ location ~ "^/install/(exam-lab-[0-9a-f]{40}\.ps1)$" {
 }
 
 location ~ "^/install/(exam-lab-[0-9a-f]{40}\.zip)$" {
-    allow 10.0.0.0/8;
-    deny all;
+    if ($exam_lab_client_allowed = 0) { return 403; }
     limit_except GET { deny all; }
     alias /srv/exam-lab-release/$1;
     send_timeout 180s;
@@ -21,8 +20,7 @@ location ~ "^/install/(exam-lab-[0-9a-f]{40}\.zip)$" {
 }
 
 location ~ "^/install/(exam-lab-[0-9a-f]{40}/tools/[A-Za-z0-9_-][A-Za-z0-9._-]*)$" {
-    allow 10.0.0.0/8;
-    deny all;
+    if ($exam_lab_client_allowed = 0) { return 403; }
     limit_except GET { deny all; }
     alias /srv/exam-lab-release/$1;
     send_timeout 180s;

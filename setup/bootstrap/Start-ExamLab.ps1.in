@@ -1,0 +1,58 @@
+﻿[CmdletBinding()]
+param(
+    [ValidateSet('Apply','Verify','Cleanup')][string]$Action = 'Apply',
+    [switch]$Offline,
+    [switch]$Clean
+)
+
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+# The launcher runs this verified entry from an administrators-only directory.
+$diagnosticDirectory = $env:EXAMLAB_DIAGNOSTICS_DIR
+if (-not $diagnosticDirectory -or [IO.Path]::GetDirectoryName($PSCommandPath) -ine $diagnosticDirectory) {
+    throw 'Start ExamLab through the verified Start-ExamLab.cmd.'
+}
+$diagnosticReport = Join-Path $diagnosticDirectory 'report'
+
+# Весь собственный код хранится в проверенном ZIP отдельными файлами.
+$cache = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'ExamLabSetupReports/Downloads'
+$bundle = Join-Path $cache '@BUNDLE_FILE@'
+if ((Get-FileHash -LiteralPath $bundle -Algorithm SHA256).Hash -ine '@BUNDLE_SHA256@') {
+    throw 'Release archive SHA-256 mismatch.'
+}
+$examLabPackageRoot = Join-Path $diagnosticDirectory 'package'
+if (Test-Path -LiteralPath $examLabPackageRoot) { throw 'Release directory already exists.' }
+Expand-Archive -LiteralPath $bundle -DestinationPath $examLabPackageRoot
+. (Join-Path $examLabPackageRoot 'setup/Collect-ExamLabDiagnostics.ps1')
+
+$examLabStartCertificates = [Collections.Generic.List[Security.Cryptography.X509Certificates.X509Certificate2]]::new()
+$transcribing = $false
+$childLock = [IO.File]::Open((Join-Path $diagnosticDirectory 'child.lock'), 'CreateNew', 'ReadWrite', 'None')
+try {
+    Start-Transcript -LiteralPath (Join-Path $diagnosticReport 'powershell-transcript.log') | Out-Null
+    $transcribing = $true
+    . (Join-Path $examLabPackageRoot 'setup/ExamLabRootTrust.ps1')
+    @LOAD_ROOTS@
+    . (Join-Path $examLabPackageRoot 'setup/Install-FromHttps.ps1')
+} catch {
+    $failure = $_
+    try {
+        $failure | Format-List * -Force | Out-String -Width 360 |
+            Set-Content -LiteralPath (Join-Path $diagnosticReport 'powershell-error.log') -Encoding utf8
+        $failure.Exception.ToString() |
+            Set-Content -LiteralPath (Join-Path $diagnosticReport 'powershell-exception.log') -Encoding utf8
+    } catch { Write-Warning "Could not write the PowerShell failure: $_" }
+    [Console]::Error.WriteLine($failure.ToString())
+    exit 1
+} finally {
+    foreach ($certificate in $examLabStartCertificates) { $certificate.Dispose() }
+    if ($transcribing) { try { Stop-Transcript | Out-Null } catch { Write-Warning $_ } }
+    try { Collect-ExamLabDiagnostics -DiagnosticDirectory $diagnosticDirectory }
+    catch { [Console]::Error.WriteLine("Additional diagnostics unavailable: $($_.Exception.Message)") }
+    finally {
+        $childLock.Dispose()
+        if (Test-Path -LiteralPath $examLabPackageRoot) {
+            Remove-Item -LiteralPath $examLabPackageRoot -Recurse -Force
+        }
+    }
+}

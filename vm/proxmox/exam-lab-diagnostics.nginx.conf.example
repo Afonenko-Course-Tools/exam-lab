@@ -1,6 +1,6 @@
+# Требуется общий http geo exam-lab-client-network.nginx.conf.example.
 location = /install/diagnostics {
-    allow REPLACE_WITH_EXACT_CLIENT_CIDR;
-    deny all;
+    if ($exam_lab_client_allowed = 0) { return 403; }
     limit_except POST { deny all; }
 
     client_max_body_size 8m;

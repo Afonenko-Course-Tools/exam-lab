@@ -1,0 +1,2 @@
+Defaults:examowner-ssh env_reset
+examowner-ssh ALL=(examowner) NOPASSWD: NOSETENV: /opt/exam-lab/controller/owner-tui-entry ""

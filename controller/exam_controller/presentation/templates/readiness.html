@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="refresh" content="5">
+<title>Готовность экзаменационных ПК</title>
+<style>
+  body { font: 1rem/1.5 system-ui, sans-serif; margin: 2rem; }
+  .table { overflow-x: auto; }
+  table { border-collapse: collapse; width: 100%; }
+  td, th { border-bottom: 1px solid #a0a8b2; padding: .55rem; text-align: left; }
+  tbody th { overflow-wrap: anywhere; }
+</style>
+<main>
+  <h1>Готовность экзаменационных ПК</h1>
+  <p>Сводка на <time>${updated}</time></p>
+  <div class="table" role="region" aria-label="Статусы рабочих мест" tabindex="0">
+    <table><thead><tr>${headers}</tr></thead><tbody>${table}</tbody></table>
+  </div>
+</main>
+</html>

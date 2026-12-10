@@ -1,4 +1,4 @@
-$script:FileTraceAuthorization = Join-Path $script:CodeRoot 'file-trace-exam.txt'
+﻿$script:FileTraceAuthorization = Join-Path $script:CodeRoot 'file-trace-exam.txt'
 $script:FileTraceAttempt = Join-Path $script:DataRoot 'file-trace-attempt.json'
 $script:FileTraceLease = Join-Path $script:DataRoot 'file-trace-worker.lock'
 
