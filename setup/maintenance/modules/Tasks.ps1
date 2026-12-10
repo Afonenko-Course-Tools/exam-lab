@@ -259,9 +259,13 @@ function Invoke-ExamLabSystemTask([string]$Action, [int]$TimeoutSeconds = 120) {
     $taskName = 'ExamLab-Local-' + $Action
     $task = Get-ExamLabTask $taskName -RequireOwnership
     if (-not $task -or $task.State -ne 'Ready') { throw "$taskName is not ready." }
+    $folder = Get-ExamLabTaskFolder
+    $registered = Get-ExamLabRegisteredTask $taskName $folder
+    if (-not $registered) { throw "$taskName is not registered." }
     $reportPath = Join-Path $examLabStatePath ($Action + '.log')
     $previousReport = [IO.File]::GetLastWriteTimeUtc($reportPath)
-    $previousRun = (Get-ScheduledTaskInfo -InputObject $task).LastRunTime
+    # При повторном запуске CIM может вернуть метаданные предыдущего вызова.
+    $previousRun = $registered.LastRunTime
     if ($previousRun -ge (Get-Date).AddSeconds(-1)) { Start-Sleep -Seconds 2 }
     Write-Host "Starting $taskName as SYSTEM. Waiting up to $TimeoutSeconds seconds."
     Start-ScheduledTask -InputObject $task
@@ -270,9 +274,9 @@ function Invoke-ExamLabSystemTask([string]$Action, [int]$TimeoutSeconds = 120) {
     do {
         Start-Sleep -Milliseconds 500
         $task = Get-ExamLabTask $taskName
-        $result = Get-ScheduledTaskInfo -InputObject $task
-        if ($task.State -eq 'Ready' -and $result.LastRunTime -gt $previousRun -and $result.LastTaskResult -ne 0x41301) {
-            if ($result.LastTaskResult -ne 0) { throw "$taskName failed with result $($result.LastTaskResult). See $reportPath." }
+        $registered = Get-ExamLabRegisteredTask $taskName $folder
+        if ($task.State -eq 'Ready' -and $registered.LastRunTime -gt $previousRun -and $registered.LastTaskResult -ne 0x41301) {
+            if ($registered.LastTaskResult -ne 0) { throw "$taskName failed with result $($registered.LastTaskResult). See $reportPath." }
             if ([IO.File]::GetLastWriteTimeUtc($reportPath) -gt $previousReport) {
                 return (Read-ExamLabProtectedJson $reportPath)
             }

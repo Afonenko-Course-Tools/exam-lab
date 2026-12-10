@@ -53,6 +53,11 @@ try {
     $script:committed=$true;$script:steps.Clear()
     $null=Invoke-ExamLabInstallRecovery
     if (($script:steps -join ',') -cne 'undo,inactive') {throw 'Committed file cleanup reverted Windows preparation.'}
+    $definition = $ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Write-ExamLabMaintenanceJson' }, $true)
+    . ([ScriptBlock]::Create($definition.Extent.Text))
+    $emptyReport = Join-Path $examLabStatePath 'empty-report.json'
+    Write-ExamLabMaintenanceJson $emptyReport @()
+    if ([IO.File]::ReadAllText($emptyReport) -cne '[]') { throw 'Пустой отчёт очистки должен сохраняться как JSON-массив.' }
     'PASS: repeated Apply pending recovery, committed cleanup and conflict before rollback.'
     'PASS: interrupted install restores Windows side effects before rollback; conflict preserves trusted code.'
 } finally {Remove-Item $examLabStatePath -Recurse -Force}

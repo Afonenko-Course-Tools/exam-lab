@@ -10,12 +10,14 @@ function Get-ExamLabEnrollmentRoster([object[]]$SavedOrdinaryAccounts = @(), [sw
     $setupAccountIssue = Get-ExamLabSetupAccountIssue -LocalAccounts $users
     if ($setupAccountIssue) { throw $setupAccountIssue }
     $recoverySid = Get-ExamLabOwnedRecoverySid $examLabStatePath $users { param($Path) Assert-ExamLabProtectedPath $Path }
+    $sshDirectory = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'ssh'
+    $sshSid = Get-ExamLabOwnedSshServiceSid $sshDirectory $users { param($Path) Assert-ExamLabProtectedPath $Path }
     $roster = @(foreach ($user in $users) {
         $sid = $user.SID.Value
         if ($sid -cnotmatch '\AS-1-5-21-[0-9]+-[0-9]+-[0-9]+-(?<Rid>[0-9]+)\z') {
             throw 'Windows returned an unexpected local user SID.'
         }
-        if ([long]$Matches.Rid -ge 1000 -and $sid -cne $recoverySid) { [pscustomobject]@{ Sid = $sid; Name = $user.Name } }
+        if ([long]$Matches.Rid -ge 1000 -and $sid -cnotin @($recoverySid, $sshSid)) { [pscustomobject]@{ Sid = $sid; Name = $user.Name } }
     })
     $hasSavedRoster = $PSBoundParameters.ContainsKey('SavedOrdinaryAccounts')
     $guestArguments = @{

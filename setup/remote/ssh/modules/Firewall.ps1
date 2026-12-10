@@ -4,7 +4,8 @@ function Get-ExamLabSshRules {
     @(
         @{ Name='ExamLab-RecoverySSH-InstallGuard'; Action='Block'; RemoteAddress=@('Any') }
         @{ Name='ExamLab-RecoverySSH-Block'; Action='Block'; RemoteAddress=@(
-            '0.0.0.0-10.135.250.230', '10.135.250.232-255.255.255.255', '::/0') }
+            # Windows 10 NetSecurity rejects ::/0. These prefixes still cover all IPv6 addresses.
+            '0.0.0.0-10.135.250.230', '10.135.250.232-255.255.255.255', '::/1', '8000::/1') }
         @{ Name='ExamLab-RecoverySSH-Allow'; Action='Allow'; RemoteAddress=@('10.135.250.231') }
     )
 }
@@ -20,7 +21,10 @@ function Assert-ExamLabSshFirewallRule($Actual, [hashtable]$Expected) {
     $application = $Actual | Get-NetFirewallApplicationFilter
     $interfaces = $Actual | Get-NetFirewallInterfaceFilter
     $interfaceTypes = $Actual | Get-NetFirewallInterfaceTypeFilter
-    $remote = $addresses.RemoteAddress | ForEach-Object { $_ -replace '^10\.135\.250\.231/32$', '10.135.250.231' }
+    $remote = $addresses.RemoteAddress | ForEach-Object {
+        if ($_ -ceq '::/0') { '::/1'; '8000::/1' }
+        else { $_ -replace '^10\.135\.250\.231/32$', '10.135.250.231' }
+    }
     $actualRemote = ($remote | Sort-Object) -join ','
     $expectedRemote = ($Expected.RemoteAddress | Sort-Object) -join ','
     if ($Actual.Direction -ne 'Inbound' -or $Actual.Action -ne $Expected.Action -or $Actual.Profile -ne 'Any' -or

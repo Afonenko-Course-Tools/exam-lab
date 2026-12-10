@@ -14,6 +14,9 @@ function Assert-ExamLabSshFreshHost($Capability, $Service, [string[]]$RuleNames)
         @(Get-NetTCPConnection -State Listen | Where-Object LocalPort -eq 22).Count) {
         throw 'Найдена существующая служба OpenSSH или другой процесс на порту 22.'
     }
+    if (Get-LocalUser -ErrorAction Stop | Where-Object Name -ieq 'sshd') {
+        throw 'Существующая локальная учётная запись sshd не принадлежит ExamLab.'
+    }
     foreach ($name in $RuleNames) {
         if (@(Get-ExamLabSshFirewallRule $name 'PersistentStore').Count -or
             @(Get-ExamLabSshFirewallRule $name 'ActiveStore').Count) {
@@ -38,6 +41,11 @@ function Invoke-ExamLabOpenSshPreparation([string]$Key, [string]$AccountName) {
     $guard = $rules[0]
     $authLine = 'from="10.135.250.231" ' + $operatorKey + [Environment]::NewLine
     $configuration = (Get-ExamLabSshConfiguration $AccountName) + [Environment]::NewLine
+    $ownedConfigurations = @(
+        $configuration
+        ((Get-ExamLabSshConfiguration $AccountName -Legacy) + [Environment]::NewLine)
+        ((Get-ExamLabSshConfiguration 'examlab-recovery' -Legacy) + [Environment]::NewLine)
+    )
     $hash = [Security.Cryptography.SHA256]::Create()
     try { $keyId = [Convert]::ToBase64String($hash.ComputeHash([Text.Encoding]::ASCII.GetBytes($operatorKey))) }
     finally { $hash.Dispose() }
@@ -88,9 +96,7 @@ function Invoke-ExamLabOpenSshPreparation([string]$Key, [string]$AccountName) {
     }
     if ($recordedFingerprint -and ($damagedOwnedKey -or -not (Test-Path -LiteralPath $hostKey))) {
         foreach ($file in @($config,$authorized)) { Assert-ExamLabSshPrivatePath $file }
-        $allowedConfiguration = @($configuration,
-            ((Get-ExamLabSshConfiguration 'examlab-recovery') + [Environment]::NewLine))
-        if ([IO.File]::ReadAllText($config) -cnotin $allowedConfiguration -or
+        if ([IO.File]::ReadAllText($config) -cnotin $ownedConfigurations -or
             [IO.File]::ReadAllText($authorized) -cne $authLine -or $capability.State -ne 'Installed') {
             throw 'Защищённая конфигурация OpenSSH изменилась; замена отсутствующего ключа запрещена.'
         }
@@ -113,8 +119,7 @@ function Invoke-ExamLabOpenSshPreparation([string]$Key, [string]$AccountName) {
     if ($recordedFingerprint) {
         foreach ($file in @($config,$authorized,$hostKey)) { Assert-ExamLabSshPrivatePath $file }
         $existingConfiguration = [IO.File]::ReadAllText($config)
-        $legacyConfiguration = (Get-ExamLabSshConfiguration 'examlab-recovery') + [Environment]::NewLine
-        if ($existingConfiguration -cnotin @($configuration, $legacyConfiguration) -or [IO.File]::ReadAllText($authorized) -cne $authLine -or
+        if ($existingConfiguration -cnotin $ownedConfigurations -or [IO.File]::ReadAllText($authorized) -cne $authLine -or
             $capability.State -ne 'Installed') { throw 'Защищённая конфигурация OpenSSH изменилась.' }
         foreach ($rule in $rules[1..2]) { Assert-ExamLabSshEffectiveRule $rule }
         $activeGuard = @(Get-ExamLabSshFirewallRule $guard.Name 'ActiveStore')
@@ -169,6 +174,7 @@ function Invoke-ExamLabOpenSshPreparation([string]$Key, [string]$AccountName) {
         }
         $null = Get-ExamLabSshService $sshd
         $ownedService = $true
+        Save-ExamLabSshServiceAccount $root
         Set-Service -Name sshd -StartupType Disabled
         if ((Get-Service -Name sshd).Status -ne 'Stopped') { Stop-Service -Name sshd }
 
@@ -229,6 +235,7 @@ function Invoke-ExamLabOpenSshPreparation([string]$Key, [string]$AccountName) {
                 Start-Sleep -Milliseconds 250
             }
         } while ($true)
+        Save-ExamLabSshServiceAccount $root
         Remove-NetFirewallRule -PolicyStore PersistentStore -Name $guard.Name
         if (@(Get-ExamLabSshFirewallRule $guard.Name 'ActiveStore').Count) {
             throw 'Не удалось снять временную блокировку установки OpenSSH.'

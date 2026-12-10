@@ -6,6 +6,17 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $source = Join-Path $PSScriptRoot '../../../windows/alert/ExamLabAlert.ps1'
 $tokens = $errors = $null
+$entry = [Management.Automation.Language.Parser]::ParseFile($source, [ref]$tokens, [ref]$errors)
+$stateLibrary = $entry.EndBlock.Statements | Where-Object {
+    $_.Extent.Text -ceq '. (Join-Path $PSScriptRoot ''modules/State.ps1'')'
+}
+$readState = $entry.Find({
+    param($node)
+    $node -is [Management.Automation.Language.CommandAst] -and $node.GetCommandName() -ceq 'ConvertFrom-AlertState'
+}, $true)
+if (-not $stateLibrary -or -not $readState -or $stateLibrary.Extent.EndOffset -gt $readState.Extent.StartOffset) {
+    throw 'Библиотека состояния должна загружаться до чтения статуса тревоги.'
+}
 $scriptAst = (Get-ExamLabTestAst ($source) ([ref]$tokens) ([ref]$errors))
 if ($errors.Count) { throw 'Не удалось разобрать установленный сценарий тревоги.' }
 $names = 'ConvertFrom-AlertState','Get-Acknowledgement','Get-AlertUtc','Test-AlertGuestBinding',

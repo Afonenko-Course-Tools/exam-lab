@@ -49,6 +49,13 @@ function Read-Context {
         Write-Warning 'Запись аварийной учётной записи требует проверки. Снятие собственных ограничений продолжается.'
     }
     $observedSid = if ($ObservedGuest) { $ObservedGuest.Sid }
+    $sshDirectory = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'ssh'
+    $sshSid = $null
+    try { $sshSid = Get-ExamLabOwnedSshServiceSid $sshDirectory $localAccounts { param($Path) Assert-SafePath $Path } }
+    catch {
+        if (-not $AllowRosterDriftOnlyForNormal) { throw }
+        Write-Warning 'Запись служебной учётной записи OpenSSH требует проверки. Снятие собственных ограничений продолжается.'
+    }
     $inactiveGuestSids = @()
     if (-not $AllowRosterDriftOnlyForNormal) {
         $setupAccountIssue = Get-ExamLabSetupAccountIssue -LocalAccounts $localAccounts
@@ -57,7 +64,7 @@ function Read-Context {
             -OrdinaryAccounts $config.OrdinaryAccounts -ObservedGuest $ObservedGuest | Where-Object VerifiedInactive | ForEach-Object Sid)
     }
     $roster=Test-LiveRoster $config $localAccounts -AllowDrift:$AllowRosterDriftOnlyForNormal `
-        -ObservedGuestSid $observedSid -InactiveGuestSids $inactiveGuestSids -RecoverySid $recoverySid
+        -ObservedGuestSid $observedSid -InactiveGuestSids $inactiveGuestSids -RecoverySid $recoverySid -SshServiceSid $sshSid
     & $Trace 'checking LGPO hash and Authenticode signature'
     $lgpo=Join-Path $script:CodeRoot 'LGPO.exe'
     if ((Get-FileHash -LiteralPath $lgpo -Algorithm SHA256).Hash -ne '0C97F29543418B30340C4FF5D930D31E6196DD59C2CC74B6B890FA7B90C910C7') { throw 'Неизвестный LGPO.exe.' }

@@ -43,4 +43,32 @@ try {
     if ($source.IndexOf('Invoke-ExamLabUpgradeNormal',[StringComparison]::Ordinal) -gt
         $source.IndexOf("Invoke-Setup 'Install-LocalPilot.ps1'",[StringComparison]::Ordinal)) {throw 'Upgrade normal occurs after configuration writer.'}
     'PASS: polling stopped before old-code normal; conflict preserves old config and stops upgrade.'
+
+    $definition = $ast.Find({
+        param($node)
+        $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq 'Invoke-ExamLabSystemTask'
+    }, $true)
+    . ([ScriptBlock]::Create($definition.Extent.Text))
+    $reportPath = Join-Path $examLabStatePath 'normal.log'
+    $previousRun = (Get-Date).AddMinutes(-5)
+    function Get-ExamLabTask { [pscustomobject]@{State='Ready'} }
+    function Get-ExamLabTaskFolder { 'folder' }
+    function Get-ExamLabRegisteredTask { [pscustomobject]@{LastRunTime=$script:registeredRun;LastTaskResult=$script:registeredResult} }
+    function Get-ScheduledTaskInfo { throw 'CIM run metadata may be stale after rerunning the task.' }
+    function Start-ScheduledTask($InputObject) {
+        $script:registeredRun = $previousRun.AddSeconds(10)
+        [IO.File]::WriteAllText($reportPath, '{"Completed":true}')
+        [IO.File]::SetLastWriteTimeUtc($reportPath, $previousRun.ToUniversalTime().AddSeconds(11))
+    }
+    function Read-ExamLabProtectedJson($Path) { Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json }
+    $script:registeredRun = $previousRun
+    $script:registeredResult = 0
+    if (-not (Invoke-ExamLabSystemTask 'normal' -TimeoutSeconds 2).Completed) {
+        throw 'Fresh native Task Scheduler result and report were ignored.'
+    }
+    $script:registeredRun = $previousRun
+    $script:registeredResult = 1
+    try { Invoke-ExamLabSystemTask 'normal' -TimeoutSeconds 2; throw 'Failed run accepted.' }
+    catch { if ($_.Exception.Message -notlike 'ExamLab-Local-normal failed with result 1.*') { throw } }
+    'PASS: repeated local normal uses fresh Task Scheduler metadata and rejects a failed run.'
 } finally {Remove-Item $examLabStatePath -Recurse -Force}

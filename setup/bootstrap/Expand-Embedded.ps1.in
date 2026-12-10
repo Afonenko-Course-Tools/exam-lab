@@ -24,6 +24,7 @@ foreach ($sid in @($identity.User.Value, 'S-1-5-18', 'S-1-5-32-544') | Select-Ob
 }
 [void][IO.Directory]::CreateDirectory($sourcePath, $acl)
 try {
+    Add-Type -AssemblyName System.IO.Compression
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $stream = [IO.MemoryStream]::new($bytes, $false)
     $archive = [IO.Compression.ZipArchive]::new($stream, [IO.Compression.ZipArchiveMode]::Read)

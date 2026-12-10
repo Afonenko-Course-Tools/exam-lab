@@ -26,7 +26,7 @@ function Test-DeclaredConfig {
 
 function Test-LiveRoster {
     param($Config, [object[]]$LocalAccounts, [switch]$AllowDrift, [string]$ObservedGuestSid, [string[]]$InactiveGuestSids,
-        [string]$RecoverySid)
+        [string]$RecoverySid, [string]$SshServiceSid)
     $missing=@(); $renamed=@()
     foreach ($account in @($Config.OrdinaryAccounts)) {
         $actual=@($LocalAccounts | Where-Object {$_.SID.Value -ceq $account.Sid})
@@ -40,7 +40,7 @@ function Test-LiveRoster {
     $declared=@($Config.OrdinaryAccounts | ForEach-Object {$_.Sid})
     $unlisted=@($LocalAccounts | Where-Object { [int]($_.SID.Value.Split('-')[-1]) -ge 1000 -and
         $_.SID.Value -notin $declared -and $_.SID.Value -cne $ObservedGuestSid -and $_.SID.Value -cnotin $InactiveGuestSids -and
-        $_.SID.Value -cne $RecoverySid } |
+        $_.SID.Value -cne $RecoverySid -and $_.SID.Value -cne $SshServiceSid } |
         ForEach-Object {[pscustomobject]@{Sid=$_.SID.Value; Name=$_.Name}})
     $unconfirmed=($missing.Count -gt 0 -or $renamed.Count -gt 0 -or $unlisted.Count -gt 0)
     if ($unconfirmed -and -not $AllowDrift) { throw 'Локальный roster изменён: отсутствует SID, изменено имя или есть неописанный SID. Нужна отдельная административная проверка; список не расширяется автоматически.' }

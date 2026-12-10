@@ -275,6 +275,7 @@ class SourceLayoutTest(unittest.TestCase):
         archive, loader = build_bootstrap(read, bootstrap_substitutions())
         self.assertIn(hashlib.sha256(archive).hexdigest(), loader)
         self.assertNotIn("function Invoke-Bootstrap", loader)
+        self.assertRegex(loader, r"(?s)Add-Type -AssemblyName System\.IO\.Compression\s.*\[IO\.Compression\.ZipArchive\]")
         with ZipFile(BytesIO(archive)) as zipped:
             self.assertIsNone(zipped.testzip())
             names = zipped.namelist()

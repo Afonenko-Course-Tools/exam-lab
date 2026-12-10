@@ -128,6 +128,9 @@ if ($Action -eq 'Receive') {
     }
 }
 
+. (Join-Path $PSScriptRoot 'modules/State.ps1')
+. (Join-Path $PSScriptRoot 'modules/Screen.ps1')
+
 $lockPath = Join-Path $base 'Private\writer.lock'
 $lock = $null
 $deadline = [Datetime]::UtcNow.AddSeconds(5)
@@ -144,10 +147,7 @@ try {
     $key = Get-Item -LiteralPath $registryPath
     try { $json = $key.GetValue('Status') } finally { $key.Dispose() }
     $state = ConvertFrom-AlertState $json
-    . (Join-Path $PSScriptRoot 'modules/State.ps1')
-. (Join-Path $PSScriptRoot 'modules/Screen.ps1')
-
-switch ($Action) {
+    switch ($Action) {
         { $_ -in 'Arm','ControlProbe' } {
             $binding = $null
             if ($ForController -or $Action -ceq 'ControlProbe') {

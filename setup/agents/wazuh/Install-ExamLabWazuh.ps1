@@ -59,6 +59,7 @@ Assert-RunnerDependencies
 $trustedSids = @(Get-ExamLabAdministratorSids -IncludeBuiltIn)
 $trustedInstallerSid = 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'
 $previousRunnerHashes = @('14E6E60AAF418B7AF745518738DF9BB30992E66DBAB5AE16886BF94F2170CEB5',
+    '8AFEA0790EF7C5EA2B459EB0A03C5B54FE22ED33343E7E7BC0AD9B10810BBE81', # c5f7aae, установленный сценарий с встроенной библиотекой
     'EE78FF7A7C7997FEB7BE809AC8AC4D6FF84BCFD8E4A4DE9C7EAF5507D32A3AB3',
     '6E3A79D578AF46E53D50746BB216F7E9639DA8D4302F12B4DD6EED2885B16ADA',
     'A7AFA121E339AA02D178EA399F2AA4FC5BC6D1993BFE790D7118C09A10894411')
@@ -245,10 +246,15 @@ try {
         $sid = [Security.Principal.SecurityIdentifier]::new($value)
         $keyAcl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid, 'FullControl', 'Allow'))
     }
-    $complete = $false
+    $cleanupStaged = $false
     try {
-        if (Test-Path -LiteralPath $staged) { Assert-AdministrativePath $staged -Private }
+        if (Test-Path -LiteralPath $staged) {
+            Assert-AdministrativePath $staged -Private
+            (Get-Item -LiteralPath $staged -Force).IsReadOnly = $false
+        }
+        $cleanupStaged = $true
         [IO.File]::Copy($msi, $staged, $true)
+        (Get-Item -LiteralPath $staged -Force).IsReadOnly = $false
         $stagedHash = (Get-FileHash -LiteralPath $staged -Algorithm SHA256).Hash
         $productCode = Read-WazuhPackage $staged
         $digest = [Security.Cryptography.SHA256]::Create()
@@ -345,9 +351,13 @@ try {
         Set-ItemProperty -LiteralPath $marker -Name ProductCode -Value $productCode
         Remove-Item -LiteralPath $staged
         Set-ItemProperty -LiteralPath $marker -Name InstallState -Value 'Installed'
-        $complete = $true
     } finally {
-        if (-not $complete -and (Test-Path -LiteralPath $staged)) { Remove-Item -LiteralPath $staged }
+        if ($cleanupStaged -and (Test-Path -LiteralPath $staged)) {
+            try {
+                Assert-AdministrativePath $staged -Private
+                Remove-Item -LiteralPath $staged -Force
+            } catch { Write-Warning "Не удалось удалить временный MSI Wazuh: $_" }
+        }
     }
     [pscustomobject]@{ Installed = $true; Changed = $true; Service = $serviceName }
 } finally {

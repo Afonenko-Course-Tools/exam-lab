@@ -18,7 +18,9 @@ function Write-ExamLabMaintenanceJson([string]$Path, $Value, [switch]$InstallCha
     $temporary = $Path + '.' + [Guid]::NewGuid().ToString('N') + '.tmp'
     if ($track) { Save-ExamLabInstallTemporaryFile $temporary $false }
     try {
-        $bytes = [Text.Encoding]::UTF8.GetBytes(($Value | ConvertTo-Json -Depth 10 -Compress))
+        $json = $Value | ConvertTo-Json -Depth 10 -Compress
+        if ($null -eq $json) { $json = ConvertTo-Json -InputObject $Value -Depth 10 -Compress }
+        $bytes = [Text.Encoding]::UTF8.GetBytes($json)
         $stream = [IO.File]::Open($temporary, 'CreateNew', 'Write', 'None')
         try {
             $stream.Write($bytes, 0, $bytes.Length)

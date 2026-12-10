@@ -24,6 +24,21 @@
     $members
 }
 
+function Get-ExamLabOwnedSshServiceSid([string]$Directory, [object[]]$LocalAccounts, [scriptblock]$AssertPath) {
+    $account = $LocalAccounts | Where-Object Name -ceq 'sshd'
+    if (-not $account) { return }
+    $path = Join-Path $Directory 'examlab-recovery.resources.json'
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return }
+    & $AssertPath $path
+    if ((Get-Item -LiteralPath $path -Force).Length -gt 4096) { throw 'Запись служебной учётной записи OpenSSH недостоверна.' }
+    $record = [IO.File]::ReadAllText($path) | ConvertFrom-Json
+    $proof = $record.PSObject.Properties['ServiceAccountSid']
+    if ($record.Schema -eq 1 -and $proof -and $proof.Value -is [string] -and
+        $proof.Value -cmatch '\AS-1-5-21-(?:[0-9]+-){3}[0-9]+\z' -and $proof.Value -ceq $account.SID.Value) {
+        $proof.Value
+    }
+}
+
 function Get-ExamLabOwnedRecoverySid([string]$StateDirectory, [object[]]$LocalAccounts, [scriptblock]$AssertPath) {
     $path = Join-Path $StateDirectory 'recovery-identity.json'
     if (-not (Test-Path -LiteralPath $path)) { return }

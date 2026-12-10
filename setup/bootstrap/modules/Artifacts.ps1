@@ -141,7 +141,9 @@ function Save-Artifact($Artifact) {
     if (-not (Test-Artifact $partial $Artifact)) {
         $supplied = Get-SuppliedArtifact $Artifact
         if ($supplied) {
+            if (Test-Path -LiteralPath $partial) { (Get-Item -LiteralPath $partial -Force).IsReadOnly = $false }
             [IO.File]::Copy($supplied, $partial, $true)
+            (Get-Item -LiteralPath $partial -Force).IsReadOnly = $false
             Write-Host "Imported $($Artifact.Name) from the supplied directory."
         } elseif ($offline) {
             throw "The offline cache is missing $($Artifact.Name)."

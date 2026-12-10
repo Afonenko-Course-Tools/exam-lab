@@ -59,11 +59,16 @@ Assert-Throws { Assert-ExamLabSshAclRules 'S-1-5-11' $true $stockAcl -RootDirect
 $config = (Get-ExamLabSshConfiguration 'Teacher') -split '\r?\n'
 foreach ($expected in @('AddressFamily inet','Port 22','HostKey __PROGRAMDATA__/ssh/ssh_host_ed25519_key',
     'AuthenticationMethods publickey','PasswordAuthentication no','KbdInteractiveAuthentication no',
+    'ChallengeResponseAuthentication no',
     'AuthorizedKeysFile __PROGRAMDATA__/ssh/administrators_authorized_keys',
     'AllowUsers teacher@10.135.250.231','DisableForwarding yes')) {
     if (@($config | Where-Object { $_ -ceq $expected }).Count -ne 1) {
         throw "Отсутствует точное ограничение OpenSSH: $expected."
     }
+}
+$legacy = (Get-ExamLabSshConfiguration 'Teacher' -Legacy) -split '\r?\n'
+if (($legacy -join "`n") -cne (($config | Where-Object { $_ -cne 'ChallengeResponseAuthentication no' }) -join "`n")) {
+    throw 'Изменилось точное содержимое прежней управляемой конфигурации OpenSSH.'
 }
 
 # These cmdlet substitutes check the readback logic only. They are not Windows networking tests.
@@ -77,7 +82,7 @@ function Get-NetFirewallInterfaceTypeFilter { process { $_ } }
 $rules = @(Get-ExamLabSshRules)
 if ($rules.Count -ne 3 -or $rules[0].Action -ne 'Block' -or
     ($rules[0].RemoteAddress -join ',') -cne 'Any' -or
-    ($rules[1].RemoteAddress -join ',') -cne '0.0.0.0-10.135.250.230,10.135.250.232-255.255.255.255,::/0' -or
+    ($rules[1].RemoteAddress -join ',') -cne '0.0.0.0-10.135.250.230,10.135.250.232-255.255.255.255,::/1,8000::/1' -or
     ($rules[2].RemoteAddress -join ',') -cne '10.135.250.231') {
     throw 'Область блокировки и разрешения SSH изменилась.'
 }
@@ -92,6 +97,11 @@ function New-RuleFixture($Rule) {
 }
 
 foreach ($rule in $rules) { Assert-ExamLabSshFirewallRule (New-RuleFixture $rule) $rule }
+$legacyBlock = New-RuleFixture $rules[1]
+$legacyBlock.RemoteAddress = @('0.0.0.0-10.135.250.230', '10.135.250.232-255.255.255.255', '::/0')
+Assert-ExamLabSshFirewallRule $legacyBlock $rules[1]
+$legacyBlock.RemoteAddress = @('0.0.0.0-10.135.250.230', '10.135.250.232-255.255.255.255', '::/1')
+Assert-Throws { Assert-ExamLabSshFirewallRule $legacyBlock $rules[1] } 'неполная блокировка IPv6'
 $allow = $rules[2]
 $expected = New-RuleFixture $allow
 $expected.RemoteAddress = @('10.135.250.231/32')
@@ -121,9 +131,14 @@ function New-NetFirewallRule {
 
 $listeners = @()
 function Get-NetTCPConnection { param($State) $listeners }
+$localUser = $null
+function Get-LocalUser { [CmdletBinding()]param() if ($localUser) { $localUser } }
 $absent = [pscustomobject]@{ State='NotPresent' }
 $names = @('OpenSSH-Server-In-TCP') + @($rules.Name)
 Assert-ExamLabSshFreshHost $absent $null $names
+$localUser = [pscustomobject]@{Name='sshd'}
+Assert-Throws { Assert-ExamLabSshFreshHost $absent $null $names } 'существующий чужой пользователь sshd'
+$localUser = $null
 Assert-Throws { Assert-ExamLabSshFreshHost $absent ([pscustomobject]@{Status='Stopped'}) $names } 'чужая остановленная служба'
 Assert-Throws { Assert-ExamLabSshFreshHost ([pscustomobject]@{State='Installed'}) $null $names } 'чужая установленная возможность'
 $listeners = @([pscustomobject]@{LocalPort=22})

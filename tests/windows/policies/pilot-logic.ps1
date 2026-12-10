@@ -204,6 +204,23 @@ try {
         throw 'FAIL: исключение roster должно действовать только для точного наблюдённого SID'
     }
     'PASS: исключение roster действует только на подтверждённый SID наблюдаемого сеанса'
+    $sshAccount = New-AccountData 'S-1-5-21-1-2-3-1004' 'sshd'
+    $sshDirectory = Join-Path $temporary 'ssh-ownership-fixture'
+    [void][IO.Directory]::CreateDirectory($sshDirectory)
+    $sshJournal = Join-Path $sshDirectory 'examlab-recovery.resources.json'
+    [IO.File]::WriteAllText($sshJournal, '{"Schema":1,"ServiceAccountSid":"S-1-5-21-1-2-3-1004"}')
+    & $module {
+        param($config, $ordinary, $account, $path)
+        $sid = Get-ExamLabOwnedSshServiceSid $path @($account) { param($p) }
+        if ($sid -cne $account.SID.Value -or (Test-LiveRoster $config @($ordinary,$account) -SshServiceSid $sid).IdentityUnconfirmed) {
+            throw 'FAIL подтверждённая служебная учётная запись OpenSSH попала в обычный roster.'
+        }
+        $account.SID.Value = 'S-1-5-21-1-2-3-1005'
+        if ((Get-ExamLabOwnedSshServiceSid $path @($account) { param($p) }) -or
+            -not (Test-LiveRoster $config @($ordinary,$account) -SshServiceSid $sid -AllowDrift).IdentityUnconfirmed) {
+            throw 'FAIL одноимённая чужая учётная запись OpenSSH была исключена из roster.'
+        }
+    } $rosterConfig $student $sshAccount $sshDirectory
     $inactive = [pscustomobject]@{Name='shpctac0ffee'; SID=$guest.SID; Enabled=$false}
     $similar = [pscustomobject]@{Name='SHPCTAC0FFEF'; SID=$other.SID; Enabled=$false}
     $profile = [pscustomobject]@{SID=$inactive.SID.Value; Loaded=$false; Special=$false}

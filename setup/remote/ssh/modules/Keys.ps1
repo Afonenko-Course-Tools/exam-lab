@@ -21,9 +21,9 @@ function Get-ExamLabSshAccountName([string]$Name) {
     $Name.ToLowerInvariant()
 }
 
-function Get-ExamLabSshConfiguration([string]$AccountName) {
+function Get-ExamLabSshConfiguration([string]$AccountName, [switch]$Legacy) {
     $account = Get-ExamLabSshAccountName $AccountName
-    (@'
+    $configuration = (@'
 # Управляется ExamLab Recovery SSH.
 Port 22
 AddressFamily inet
@@ -39,6 +39,9 @@ AllowUsers __ACCOUNT__@10.135.250.231
 DisableForwarding yes
 Subsystem sftp sftp-server.exe
 '@).Replace('__ACCOUNT__', $account)
+    if ($Legacy) { return $configuration }
+    # Windows OpenSSH 7.7 uses the legacy spelling to disable this method.
+    $configuration.Replace('KbdInteractiveAuthentication no', "KbdInteractiveAuthentication no`nChallengeResponseAuthentication no")
 }
 
 function Read-ExamLabSshBinaryString([IO.BinaryReader]$Reader) {

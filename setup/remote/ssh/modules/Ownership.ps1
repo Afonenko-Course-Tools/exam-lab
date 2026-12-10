@@ -103,8 +103,28 @@ function Save-ExamLabSshDirectoryOwnership([string]$Directory, [bool]$Created) {
     $path = Join-Path $Directory 'examlab-recovery.resources.json'
     if (Test-Path -LiteralPath $path) { return }
     Write-ExamLabSshPrivateFile $path ([pscustomobject]@{
-        Schema=1; RootCreated=$Created; FileHashes=[pscustomobject]@{}
+        Schema=1; RootCreated=$Created; FileHashes=[pscustomobject]@{}; ServiceAccountSid=$null
     } | ConvertTo-Json -Depth 4)
+}
+
+function Save-ExamLabSshServiceAccount([string]$Directory) {
+    $path = Join-Path $Directory 'examlab-recovery.resources.json'
+    Assert-ExamLabSshPrivatePath $path
+    $record = [IO.File]::ReadAllText($path) | ConvertFrom-Json
+    if ($record.Schema -ne 1 -or $record.FileHashes -isnot [pscustomobject]) { throw 'Повреждён список файлов SSH.' }
+    # This field is created only after the fresh-host check proved that sshd was absent.
+    if (-not $record.PSObject.Properties['ServiceAccountSid']) { return }
+    $account = Get-LocalUser -ErrorAction Stop | Where-Object Name -ceq 'sshd'
+    $sid = if ($account) { $account.SID.Value }
+    if ($record.ServiceAccountSid -and $record.ServiceAccountSid -cne $sid) { throw 'Изменилась служебная учётная запись OpenSSH.' }
+    if ($account -and -not $record.ServiceAccountSid) {
+        if ($account.PrincipalSource -ne 'Local' -or $sid -cnotmatch '\AS-1-5-21-(?:[0-9]+-){3}[0-9]+\z' -or
+            $sid -in @(Get-LocalGroupMember -SID ([Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')) | ForEach-Object { $_.SID.Value })) {
+            throw 'Не подтверждена непривилегированная локальная учётная запись OpenSSH.'
+        }
+        $record.ServiceAccountSid = $sid
+        Write-ExamLabSshPrivateFile $path ($record | ConvertTo-Json -Depth 4)
+    }
 }
 
 function Remove-ExamLabManagedSsh {
@@ -167,6 +187,23 @@ function Remove-ExamLabManagedSsh {
         return [pscustomobject]@{
             Status=$pendingStatus
             Residuals=@('OpenSSH Server: удаление не подтверждено; при требовании Windows перезагрузите ПК и повторите удаление. Журнал, marker и ключи сохранены.')
+        }
+    }
+    if ($record.PSObject.Properties['ServiceAccountSid'] -and $record.ServiceAccountSid) {
+        $sid = $record.ServiceAccountSid
+        if ($sid -cnotmatch '\AS-1-5-21-(?:[0-9]+-){3}[0-9]+\z') { throw 'Повреждён SID служебной учётной записи OpenSSH.' }
+        $account = Get-LocalUser -ErrorAction Stop | Where-Object { $_.SID.Value -ceq $sid }
+        if ($account) {
+            $profiles = @(Get-CimInstance -ClassName Win32_UserProfile -Filter "SID='$sid'")
+            $administrators = @(Get-LocalGroupMember -SID ([Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')))
+            if ($account.Name -cne 'sshd' -or $account.PrincipalSource -ne 'Local' -or
+                @($profiles | Where-Object Loaded).Count -or $sid -in @($administrators | ForEach-Object { $_.SID.Value })) {
+                return [pscustomobject]@{Status='NeedsReview'; Residuals=@('Изменённая или активная служебная учётная запись OpenSSH сохранена.')}
+            }
+            Remove-LocalUser -SID $account.SID -ErrorAction Stop
+            if (Get-LocalUser -ErrorAction Stop | Where-Object { $_.SID.Value -ceq $sid }) {
+                throw 'Удаление служебной учётной записи OpenSSH не подтверждено.'
+            }
         }
     }
     foreach ($path in $paths) { [IO.File]::Delete($path) }

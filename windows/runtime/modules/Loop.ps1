@@ -11,7 +11,11 @@ function Invoke-ExamLabBootNormal([string]$BootUtc) {
     # До первого HTTP новой загрузки: отменить старое назначение и восстановить
     # собственные ограничения и настройку входа даже без контроллера.
     $normal = Set-ExamLabMode -Mode normal
-    if ($normal.EffectiveMode -cne 'normal' -or -not $normal.Normal.SourceCleanupCompleted -or
+    # До входа пользователя нельзя прочитать его эффективную USB-политику.
+    $readbackPending = $normal.EffectiveMode -ceq 'Unconfirmed' -and $normal.Components.Usb.EffectiveReadbackPending -eq $true
+    if ($normal.Prepared -ne $true -or $normal.IdentityUnconfirmed -ne $false -or $normal.Conflicts.Count -or
+        $normal.OwnSourceNormal -ne $true -or -not $normal.Normal.SourceCleanupCompleted -or
+        ($normal.EffectiveMode -cne 'normal' -and -not $readbackPending) -or
         $normal.Normal.Collection.Errors.Count -or $normal.Normal.AutoLogon -cnotin @('NotPending','Restored')) {
         throw 'Восстановление normal при загрузке не подтверждено.'
     }
