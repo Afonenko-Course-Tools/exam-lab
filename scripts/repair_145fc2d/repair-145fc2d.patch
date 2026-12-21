@@ -1,0 +1,627 @@
+--- a/windows/runtime/modules/Preparation.ps1
++++ b/windows/runtime/modules/Preparation.ps1
+@@ -7,7 +7,7 @@
+     if (-not (Test-ExistingFile $Path)) { return 'Absent' }
+     $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+     if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { return 'ReparsePoint' }
+-    if ($item.Length -notin 8,338,516) { return 'Unknown' }
++    if ($item.Length -notin 8,338,422,516) { return 'Unknown' }
+     $stream = [IO.File]::Open($item.FullName, 'Open', 'Read', 'Read')
+     try {
+         $hash = (Get-FileHash -InputStream $stream -Algorithm SHA256 -ErrorAction Stop).Hash
+@@ -15,3 +15,5 @@
+     switch ($hash) {
+         '5BB1F21F806938A043563024B13B33D74A2B95B767C5F81BDE8456E9D0413A89' { return 'EmptyPolicy' }
++        # SettingsPageVisibility скрывает страницы Cortana и поиска Windows.
++        'E5F7E2CF336AA0506961153A97BE90CB35B2D2E898E5CA9AF22BDD6A7E6F0188' { return 'CortanaSearch' }
+         '4FA583D1C18B958C3A24C9DD046DD31B2EFE195FEC87893831D1BDD816405870' { return 'Cortana' }
+@@ -24,7 +26,7 @@
+ function Assert-InitialMachinePolicy([string]$Path) {
+     $source = Get-InitialMachinePolicy $Path
+     # Все потоки задания SYSTEM попадают в JSON. Предупреждение выводит установщик.
+-    if ($source -notin 'Absent','EmptyPolicy','Cortana','CortanaWithExistingSmbGuest') {
++    if ($source -notin 'Absent','EmptyPolicy','Cortana','CortanaSearch','CortanaWithExistingSmbGuest') {
+         throw 'Существующая machine Registry.pol требует адресного разбора до SharedPC prepare.'
+     }
+ }
+--- a/setup/installer/modules/Policies.ps1
++++ b/setup/installer/modules/Policies.ps1
+@@ -19,7 +19,7 @@
+             Write-Warning $reason
+             return New-ExamLabPreflightCheck 'Registry.pol' 'Ready' $source $reason
+         }
+-        if ($source -notin 'Absent','EmptyPolicy','Cortana') {
++        if ($source -notin 'Absent','EmptyPolicy','Cortana','CortanaSearch') {
+             return New-ExamLabPreflightCheck 'Registry.pol' 'Blocked' $source 'Неизвестная машинная политика. Файл сохранён.' 'Проверьте исходную Registry.pol и её SHA-256 в seat-preflight.json. Не удаляйте политику.'
+         }
+         New-ExamLabPreflightCheck 'Registry.pol' 'Ready' $source 'Исходная машинная политика подходит для первой подготовки.'
+--- a/setup/bootstrap/Start-ExamLab.Native.ps1.in
++++ b/setup/bootstrap/Start-ExamLab.Native.ps1.in
+@@ -48,8 +48,12 @@
+     }
+     $arguments = @('--elevated')
++    # RunAs может создать новое окружение. --quiet также запрещает повторный UAC.
++    if (-not @CHECK_ONLY@ -and $env:EXAMLAB_NO_PAUSE) { $arguments = @('--quiet') }
+     if (-not @CHECK_ONLY@) { $arguments = @($action) + $arguments }
+     if ($offline) { $arguments += '--offline' }
+     if ($clean) { $arguments += '--clean' }
+     $elevated = Start-Process -FilePath $env:EXAMLAB_LAUNCHER -ArgumentList $arguments -Verb RunAs -Wait -PassThru
++    # Итог уже показан в повышенном окне. При отказе UAC пауза останется здесь.
++    $env:EXAMLAB_NO_PAUSE = '1'
+     exit $elevated.ExitCode
+ }
+@@ -139,4 +143,12 @@
+     $workerLock = [IO.File]::Open((Join-Path $work 'worker.lock'), 'CreateNew', 'ReadWrite', 'None')
+     try { $result = Invoke-Bootstrap }
++    catch {
++        $failure = $_
++        try {
++            @{Phase='Запуск установщика в PowerShell 7'; Message=$failure.Exception.Message} | ConvertTo-Json |
++                Set-Content -LiteralPath (Join-Path $report 'bootstrap-failure.json') -Encoding UTF8
++        } catch { Write-Warning "Не удалось записать причину сбоя: $_" }
++        throw $failure
++    }
+     finally {
+         if ($action -eq 'Check' -and -not $memoryBlocked) {
+@@ -174,6 +186,10 @@
+     $failure = $_
+     if (Test-Path -LiteralPath $report) {
+-        $failure | Format-List * -Force | Out-String -Width 360 |
+-            Set-Content -LiteralPath (Join-Path $report 'bootstrap-error.log') -Encoding UTF8
++        try {
++            @{Phase='Загрузчик'; Message=$failure.Exception.Message} | ConvertTo-Json |
++                Set-Content -LiteralPath (Join-Path $report 'bootstrap-failure.json') -Encoding UTF8
++            $failure | Format-List * -Force | Out-String -Width 360 |
++                Set-Content -LiteralPath (Join-Path $report 'bootstrap-error.log') -Encoding UTF8
++        } catch { Write-Warning "Не удалось записать причину сбоя: $_" }
+     }
+     [Console]::Error.WriteLine($failure.ToString())
+--- a/setup/bootstrap/Start-ExamLab.ps1.in
++++ b/setup/bootstrap/Start-ExamLab.ps1.in
+@@ -42,4 +42,11 @@
+     $failure = $_
+     try {
++        $failurePath = Join-Path $diagnosticReport 'install-failure.json'
++        if (-not [IO.File]::Exists($failurePath)) {
++            @{ Phase='Запуск проверенной поставки'; Message=$failure.Exception.Message } |
++                ConvertTo-Json | Set-Content -LiteralPath $failurePath -Encoding utf8
++        }
++    } catch { Write-Warning "Не удалось записать причину сбоя: $_" }
++    try {
+         $failure | Format-List * -Force | Out-String -Width 360 |
+             Set-Content -LiteralPath (Join-Path $diagnosticReport 'powershell-error.log') -Encoding utf8
+--- a/setup/bootstrap/modules/Diagnostics.ps1
++++ b/setup/bootstrap/modules/Diagnostics.ps1
+@@ -1,4 +1,65 @@
+ ﻿# Архив диагностики, квитанции и адресная повторная отправка.
+ # Загружается в области видимости основной точки входа.
++
++function Get-ExamLabApplyIssues([string]$Report, [int]$ExitCode, [ref]$RepairPlan) {
++    # Итог строится в Windows PowerShell после выхода pwsh. Один повреждённый
++    # отчёт не должен скрывать остальные причины или подменять код установки.
++    $files = @('install-preflight', 'sign-in-policy', 'retired-owned-roots', 'previous-attempt-recovery',
++        'installer-cleanup', 'installer-cleanup-after-apply')
++    if ($ExitCode -eq 0 -and [IO.File]::Exists((Join-Path $Report 'installation-pending.json'))) {
++        'Остался журнал незавершённых изменений. Перед Verify проверьте installation-pending.json и повторите Apply.'
++    }
++    if ($ExitCode -notin 0,10,3010) {
++        $files += 'install-failure','bootstrap-failure','rollback','installation','recovery-runtime',
++            'software','early-check','pilot-preflight','machine-policy-changed','release-source-failures','release-plan'
++    }
++    foreach ($name in $files) {
++        $path = Join-Path $Report "$name.json"
++        if (-not [IO.File]::Exists($path)) { continue }
++        try {
++            $data = [IO.File]::ReadAllText($path) | ConvertFrom-Json -ErrorAction Stop
++            switch ($name) {
++                'install-preflight' {
++                    $repairs = @($data.Checks | Where-Object Status -eq 'Repair' | ForEach-Object Resource)
++                    if ($repairs.Count) { $RepairPlan.Value = "План восстановления: $($repairs -join ', ')." }
++                    foreach ($item in $data.Checks) {
++                        if ($item.Status -in 'Blocked','Incomplete','NeedsRestart') {
++                            "$($item.Resource) — $($item.Reason) $($item.Limitation) $($item.Action)".Trim()
++                        } elseif ($item.Resource -eq 'Registry.pol' -and $item.Observation -eq 'CortanaWithExistingSmbGuest') {
++                            $item.Reason
++                        }
++                    }
++                }
++                { $_ -in 'install-failure','bootstrap-failure' } { "Этап: $($data.Phase). Причина: $($data.Message)" }
++                'pilot-preflight' { $data.Blockers; $data.Incomplete }
++                'machine-policy-changed' { "Состояние машинной политики изменилось при загрузке. $($data.Reason)" }
++                'release-source-failures' {
++                    foreach ($item in $data) { "Пакет $($item.Name) — $($item.Status) $($item.Detail)" }
++                }
++                'release-plan' {
++                    foreach ($check in $data.SpaceChecks) {
++                        foreach ($volume in $check.Volumes) {
++                            if ($volume.Status -in 'Unknown','InsufficientSpace') { "Диск $($volume.MountPath) — $($volume.Reason)" }
++                        }
++                    }
++                }
++                { $_ -in 'software','early-check' } { $data.Errors }
++                { $_ -in 'installation','recovery-runtime' } {
++                    if ($data.PSObject.Properties['Error'] -and $data.Error) { $data.Error }
++                }
++                default {
++                    foreach ($item in $data) {
++                        if ($item.Status -eq 'Retained') {
++                            "Не удалён файл $($item.Path) — $($item.Reason)"
++                        } elseif ($item.Status -in 'NeedsReview','Conflict','Deferred','ReviewRequired') {
++                            $detail = if ($item.PSObject.Properties['Error']) { $item.Error } else { $item.Reason }
++                            "Требует проверки ($name.json, $($item.Status)): $detail"
++                        }
++                    }
++                }
++            }
++        } catch { "Не удалось прочитать $name.json. Проверьте журнал попытки." }
++    }
++}
+ 
+ function Write-ExamLabFinalResult([string]$Action, [int]$ExitCode, [string]$Release,
+@@ -70,5 +131,5 @@
+         $title = "$label — ПРОВЕРКА НЕПОЛНАЯ"
+         $next = if ($Action -eq 'Apply') {
+-            'Устраните причину из отчёта и повторите Apply. Отдельный Check не требуется.'
++            'Устраните причину и повторите Apply. Если обслуживание OpenSSH ещё идёт, дождитесь завершения и повторите Check.'
+         } else { 'Сверьте причины в отчёте. Успех проверки пока не подтверждён.' }
+     } elseif ($ExitCode -eq 3010) {
+@@ -82,4 +143,16 @@
+         } else { 'Далее: исправьте ошибку по журналам или передайте материалы преподавателю. К экзамену не переходите.' }
+     }
++    $repairPlan = $null
++    $details = @()
++    if ($Action -eq 'Apply') {
++        $details = @(Get-ExamLabApplyIssues (Join-Path $Directory 'report') $ExitCode ([ref]$repairPlan) | Where-Object { $_ })
++        if ($ExitCode -eq 0 -and $details.Count) {
++            $color = 'Yellow'
++            $title = "$label — ЗАВЕРШЕНА С ПРЕДУПРЕЖДЕНИЯМИ"
++        }
++        if ($ExitCode -notin 0,10,3010 -and -not $details.Count) {
++            $details += 'Причина не записана. Проверьте вывод в report/powershell-console.log и report/bootstrap.log.'
++        }
++    }
+     if ($ExitCode -eq 0 -and -not $Offline -and -not $Receipt) {
+         $color = 'Yellow'
+@@ -91,4 +164,6 @@
+         $title
+         "Код завершения: $ExitCode. Версия: $($Release.Substring(0,12))."
++        if ($repairPlan) { $repairPlan }
++        $details
+         $next
+         if ($Receipt) { "Диагностика отправлена. Номер принятого архива: $Receipt" }
+--- a/setup/bootstrap/modules/Runtime.ps1
++++ b/setup/bootstrap/modules/Runtime.ps1
+@@ -154,7 +154,21 @@
+         }
+         $ErrorActionPreference = 'Continue'
++        # Не наследуем нулевой код предыдущей команды при отказе запуска процесса.
++        $global:LASTEXITCODE = $null
+         & $pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $nativeEntry -WorkerDirectory $work 2>&1 |
+             ForEach-Object { [string]$_ } | Tee-Object -FilePath (Join-Path $report 'powershell-console.log') | Out-Host
+-        return $LASTEXITCODE
++        $workerExit = $LASTEXITCODE
++        if ($null -eq $workerExit) { throw 'Не получен код завершения PowerShell 7.' }
++        if ($workerExit -eq 0 -and $action -eq 'Apply') {
++            # Досрочный exit в дочернем процессе может обойти внутреннюю проверку.
++            $completionPath = Join-Path $report 'install-completed.json'
++            if (-not [IO.File]::Exists($completionPath)) { throw 'Установщик завершился без подтверждения установки.' }
++            Assert-ExamLabProtectedPath $completionPath
++            $completion = [IO.File]::ReadAllText($completionPath) | ConvertFrom-Json -ErrorAction Stop
++            if ($completion.Release -cne $release -or $completion.Action -cne 'Apply') {
++                throw 'Отчёт не подтверждает установку текущего выпуска.'
++            }
++        }
++        return $workerExit
+     } finally {
+         if ($restoreEncoding) {
+--- a/setup/bootstrap/modules/Workflow.ps1
++++ b/setup/bootstrap/modules/Workflow.ps1
+@@ -140,5 +140,5 @@
+ }
+ 
+-function Get-ExamLabReleaseSourceFailures($ReleasePlan) {
++function Get-ExamLabReleaseSourceFailures($ReleasePlan, [switch]$LocalOnly) {
+     $channelFailure = $null
+     foreach ($artifact in $ReleasePlan.Artifacts) {
+@@ -160,4 +160,6 @@
+             continue
+         }
++        # При сетевом Apply доступность подтвердит фактическая загрузка с проверкой SHA-256.
++        if ($LocalOnly) { continue }
+         $endpoint = Get-ExamLabDownloadEvidence $artifact
+         if ($endpoint.Status -ne 'Available') {
+--- a/setup/installer/Install-FromHttps.ps1.in
++++ b/setup/installer/Install-FromHttps.ps1.in
+@@ -190,6 +190,8 @@
+             if ($Action -in 'Check', 'Apply') {
+                 if (-not $ReleasePlan) { throw 'Отсутствует проверенный план доставки выпуска.' }
+-                $delivery = @(Get-ExamLabReleaseSourceFailures $ReleasePlan)
+-                Save-InstallReport 'release-source-failures.json' $delivery
++                $delivery = @(Get-ExamLabReleaseSourceFailures $ReleasePlan -LocalOnly:($Action -eq 'Apply' -and -not $Offline))
++                if ($delivery.Count -or $Action -eq 'Check') {
++                    Save-InstallReport 'release-source-failures.json' $delivery
++                }
+                 if ($delivery.Count) {
+                     $delivery | Format-Table Name, Status, Detail -Wrap | Out-Host
+@@ -201,5 +203,7 @@
+         New-SetupDirectory $stage
+         if ($Action -eq 'Apply') {
++            Add-InstallPhase 'download-packages'
+             Complete-ExamLabReleaseDownloads $ReleasePlan
++            Save-InstallReport 'release-source-failures.json' @()
+             if (-not (Test-ReleaseSpace $ReleasePlan $true 'AfterPrefetch')) { $WorkerResult.Value = 2; return }
+         }
+@@ -233,4 +237,5 @@
+                     $sessionCheck = Invoke-ExamLabSessionPreflight -Apply -InitialSession $ReleasePlan.SessionPlan
+                 } catch {
++                    Save-InstallReport 'install-failure.json' @{Phase='Проверка сеанса Student';Message=$_.Exception.Message}
+                     Write-Warning "Не удалось безопасно выполнить этап выхода Student. Проверьте назначение экзамена и состояние ПК. $_"
+                     $WorkerResult.Value = 3
+@@ -238,4 +243,5 @@
+                 } finally { if ($sessionLock) { $sessionLock.Dispose() } }
+                 if ($sessionCheck.Error) {
++                    Save-InstallReport 'install-failure.json' @{Phase='Проверка сеанса Student';Message=$sessionCheck.Error}
+                     Write-Warning $sessionCheck.Error
+                     $WorkerResult.Value = 3
+@@ -490,4 +496,7 @@
+             }
+             Remove-ExamLabRetiredOwnedRoots $ownership $activeRootPins
++            $rootsReport = Join-Path $examLabReportsPath 'retired-owned-roots.json'
++            Assert-ExamLabProtectedPath $rootsReport
++            [IO.File]::Copy($rootsReport, (Join-Path $diagnosticReport 'retired-owned-roots.json'))
+         } catch {
+             Write-Warning "Owned certificate retirement needs review: $($_.Exception.Message)"
+@@ -501,4 +510,7 @@
+     } catch {
+         $failure = $_
++        try {
++            Save-InstallReport 'install-failure.json' @{ Phase=$script:installPhase; Message=$failure.Exception.Message }
++        } catch { Write-Warning "Не удалось записать причину сбоя установки: $_" }
+         try {
+             $failure | Format-List * -Force | Out-String -Width 360 |
+--- a/setup/installer/modules/Diagnostics.ps1
++++ b/setup/installer/modules/Diagnostics.ps1
+@@ -4,4 +4,5 @@
+ function Add-InstallPhase([string]$Phase) {
+     $message = switch ($Phase) {
++        'download-packages' {'Загрузка и проверка пакетов'}
+         'preflight' {'Проверка условий установки'}
+         'sign-out-student' {'Завершение сеанса Student и проверка выгрузки профиля'}
+@@ -38,4 +39,5 @@
+         default {$Phase}
+     }
++    $script:installPhase = $message
+     Write-Host ("[{0}] {1}" -f (Get-Date -Format 'HH:mm:ss'), $message) -ForegroundColor Cyan
+     try {
+--- a/setup/installer/modules/Packages.ps1
++++ b/setup/installer/modules/Packages.ps1
+@@ -12,8 +12,10 @@
+     try {
+         $env:EXAMLAB_DIAGNOSTICS_DIR = $diagnosticReport
++        $global:LASTEXITCODE = $null
+         & $engine -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $setup $Name) @Arguments 2>&1 |
+             ForEach-Object { [string]$_ } | Tee-Object -FilePath $log | Out-Host
+         $code = $LASTEXITCODE
+     } finally { $env:EXAMLAB_DIAGNOSTICS_DIR = $diagnosticDirectory }
++    if ($null -eq $code) { throw "Нет кода завершения $Name. См. $log." }
+     if ($code -eq 3010) {
+         if ($null -eq $RestartRequired) { throw 'Restart Windows and run the same installation command again.' }
+--- a/setup/launchers/Start-ExamLab.cmd
++++ b/setup/launchers/Start-ExamLab.cmd
+@@ -7,15 +7,19 @@
+ if exist "%SystemRoot%\Sysnative\WindowsPowerShell\v1.0\powershell.exe" set "NATIVE=%SystemRoot%\Sysnative"
+ "%NATIVE%\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "try { $launcherText = [IO.File]::ReadAllText($env:EXAMLAB_LAUNCHER); $script = ($launcherText -split '(?m)^:NativePowerShell\r?$', 2)[1]; . ([ScriptBlock]::Create($script)) } catch { [Console]::Error.WriteLine($_.ToString()); exit 1 }"
+-set "RESULT=%ERRORLEVEL%"
+-setlocal EnableDelayedExpansion
+-for %%A in (2 3 4) do (
+-    if /i "!EXAMLAB_ARG%%A!"=="--quiet" goto ExamLabExit
+-    if /i "!EXAMLAB_ARG%%A!"=="--elevated" goto ExamLabExit
+-)
+-if not defined EXAMLAB_NO_PAUSE pause
+-:ExamLabExit
+-exit /b !RESULT!
++exit /b %ERRORLEVEL%
++
+ @BOOTSTRAP_PAYLOAD@
+ 
+ :NativePowerShell
++try {
+ @NATIVE_SCRIPT@
++} catch {
++    [Console]::Error.WriteLine($_.ToString())
++    exit 1
++} finally {
++    # Pause in the window that printed the result, including after UAC.
++    if (-not $env:EXAMLAB_NO_PAUSE -and -not [Console]::IsInputRedirected -and
++        @($env:EXAMLAB_ARG2, $env:EXAMLAB_ARG3, $env:EXAMLAB_ARG4) -notcontains '--quiet') {
++        & ([IO.Path]::Combine([Environment]::SystemDirectory, 'cmd.exe')) /d /c pause
++    }
++}
+--- a/setup/software/Prepare-ExamLab.ps1
++++ b/setup/software/Prepare-ExamLab.ps1
+@@ -16,5 +16,5 @@
+ Внутренний режим локального пилота. Требует защищённый CacheDirectory с готовой HTTPS-поставкой.
+ .PARAMETER HumanOutput
+-Показывает в консоли путь к полному JSON-отчёту. Требует ReportPath.
++Показывает в консоли причины ошибок и путь к полному JSON-отчёту. Требует ReportPath.
+ #>
+ [CmdletBinding()]
+@@ -267,5 +267,7 @@
+         if ($UsePublishedInstallers) { Write-Host 'Testing Java compilation and local Git commands...' }
+         $report.CLIProbe = Test-CLI $report.After
+-        $report.SoftwareReady = $report.Platform.SoftwareEligible -and $installOrder.Where({ $report.After.$_.State -ne 'Compatible' }).Count -eq 0 -and $report.CLIProbe.Passed
++        $issues = @(Get-SoftwareReadinessErrors $report $installOrder)
++        $report.SoftwareReady = $issues.Count -eq 0
++        foreach ($issue in $issues) { $script:Failures.Add($issue) }
+         if (-not $report.SoftwareReady) { $exitCode = 2 }
+     }
+@@ -274,5 +276,5 @@
+     if ($script:RebootRequired -and $report.EnvironmentPreserved -and $script:Failures.Count -eq 0) { $exitCode = 3010 }
+ } catch {
+-    if ($UsePublishedInstallers) { Write-Host "Tool preparation failed. $($_.Exception.Message)" }
++    if ($UsePublishedInstallers -and -not $HumanOutput) { Write-Host "Tool preparation failed. $($_.Exception.Message)" }
+     $script:Failures.Add($_.Exception.Message)
+     $exitCode = 1
+@@ -305,4 +307,7 @@
+     $report.RebootRequired = $script:RebootRequired
+     $report.ExitCode = $exitCode
++    if ($HumanOutput) {
++        foreach ($issue in $report.Errors) { Write-Host "Ошибка проверки программ. $issue" -ForegroundColor Red }
++    }
+     $json = $report | ConvertTo-Json -Depth 8
+     if ($ReportPath) { $json | Set-Content -LiteralPath $ReportPath -Encoding UTF8 }
+--- a/setup/software/modules/Verify.ps1
++++ b/setup/software/modules/Verify.ps1
+@@ -18,4 +18,24 @@
+             JavacExit=$javac.ExitCode; JavaExit=$java.ExitCode; JavaOutput=$java.Output; GitInitExit=$gitInit.ExitCode; GitStatusExit=$gitStatus.ExitCode }
+     } finally { Remove-Item -LiteralPath $temporary -Recurse -Force }
++}
++
++function Get-SoftwareReadinessErrors($Report, [string[]]$ToolNames) {
++    if (-not $Report.Platform.SoftwareEligible) { 'Версия Windows не подходит для установки программ.' }
++    foreach ($name in $ToolNames) {
++        $tool = $Report.After.$name
++        if ($tool.State -eq 'Compatible') { continue }
++        $detail = $tool.Candidates | Where-Object Error | Select-Object -First 1 -ExpandProperty Error
++        if (-not $detail) { $detail = "См. After.$name в отчёте." }
++        "$name ($($tool.State)) — $detail"
++    }
++    $probe = $Report.CLIProbe
++    if ($probe.Passed) { return }
++    if ($probe.PSObject.Properties['Reason']) {
++        "Проверка Java и Git не выполнена. $($probe.Reason)"
++    } elseif ($probe.JavacExit -or $probe.JavaExit -or $probe.GitInitExit -or $probe.GitStatusExit) {
++        "Сбой проверки программ. Коды завершения javac=$($probe.JavacExit), java=$($probe.JavaExit), git init=$($probe.GitInitExit), git status=$($probe.GitStatusExit)."
++    } else {
++        'Пробная программа Java вернула неожиданный текст. См. CLIProbe.JavaOutput в отчёте.'
++    }
+ }
+ 
+diff --git a/tests/windows/installation/apply-repair-logic.ps1 b/tests/windows/installation/apply-repair-logic.ps1
+new file mode 100644
+--- /dev/null
++++ b/tests/windows/installation/apply-repair-logic.ps1
+@@ -0,0 +1,94 @@
++﻿# Исполняем развилку настоящего установщика с подменёнными сетью и подготовкой каталогов.
++$ErrorActionPreference = 'Stop'
++Set-StrictMode -Version 2
++$root = (Resolve-Path (Join-Path $PSScriptRoot '../../..')).Path
++. (Join-Path $root 'setup/bootstrap/modules/Diagnostics.ps1')
++. (Join-Path $root 'setup/bootstrap/modules/Workflow.ps1')
++. (Join-Path $root 'setup/bootstrap/modules/Runtime.ps1')
++. (Join-Path $root 'setup/installer/modules/Diagnostics.ps1')
++$source = [IO.File]::ReadAllText((Join-Path $root 'setup/installer/Install-FromHttps.ps1.in'))
++$start = $source.IndexOf('            switch ($plan.Status)')
++$end = $source.IndexOf('        if($Action -eq ''Apply''){', $start)
++if ($start -lt 0 -or $end -le $start) { throw 'Не найдена развилка Apply.' }
++$decision = [scriptblock]::Create('if ($true) {' + $source.Substring($start, $end-$start) + '$WorkerResult.Value = 0')
++$work = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString('N'))
++$release = 'a' * 40
++$installer = @{Name='entry'}
++$bundle = @{Name='bundle'}
++$stage = Join-Path $work 'stage'
++$releasePlan = @{ Artifacts=@(@{Name='tool'}); Report=@{Artifacts=@(@{Name='tool'; CacheStatus='Missing'})} }
++function New-SetupDirectory {}
++function Assert-ExamLabProtectedPath {}
++function Get-SuppliedArtifact { if ($badLocal) { 'bad-package' } }
++function Test-Artifact { $false }
++function Get-ExamLabDownloadEvidence {
++    if ($Offline) { return [pscustomobject]@{Status='SkippedOffline';Http=$null;Detail=''} }
++    $script:requests += 'HEAD'
++    [pscustomobject]@{Status='Unavailable';Http=405;Detail='Ошибка HEAD'}
++}
++function Complete-ExamLabReleaseDownloads {
++    $script:requests += 'GET'
++    if ($badDownload) { throw 'SHA-256 пакета tool не совпадает' }
++}
++function Test-ReleaseSpace { $true }
++function Test-Route($Action,$Status,$ExpectedCode,$ExpectedRequest,[switch]$Offline,[switch]$BadLocal,[switch]$BadDownload) {
++    $script:requests = ''
++    $plan = @{Status=$Status; Checks=@(@{Resource='Normal';Status=$Status;Reason='Причина';Action='Действие';Limitation=''})}
++    $code = -1
++    $WorkerResult = [ref]$code
++    $report = $diagnosticReport = Join-Path $work 'report'
++    if (Test-Path $report) { Remove-Item $report -Recurse -Force }
++    [void][IO.Directory]::CreateDirectory($report)
++    Save-InstallReport 'install-preflight.json' $plan
++    try { & $decision } catch {
++        if (-not $BadDownload -or $_.Exception.Message -notlike '*SHA-256*') { throw }
++        if (Test-Path (Join-Path $report 'release-source-failures.json')) { throw 'Доставка подтверждена до проверки.' }
++        $code = 1
++    }
++    if ($code -ne $ExpectedCode -or $script:requests -cne $ExpectedRequest) {
++        throw "$Action $Status — код $code, запросы $script:requests"
++    }
++    if ($code -eq 0) {
++        if ((Confirm-ExamLabVerifiedEntryResult Apply) -ne 3) { throw 'Нет подтверждения установки.' }
++        Save-InstallReport 'install-completed.json' @{Release=$release;Action='Apply'}
++        if ((Confirm-ExamLabVerifiedEntryResult Apply) -ne 0) { throw 'Проверенная установка не принята.' }
++    }
++}
++
++function Assert-Summary($Code, [string[]]$Expected) {
++    $screen = (Write-ExamLabFinalResult Apply $Code $release $work 'receipt' '' 6>&1) -join [Environment]::NewLine
++    $file = [IO.File]::ReadAllText((Join-Path $work 'apply-result.txt'))
++    foreach ($text in $Expected) {
++        if (-not $file.Contains($text) -or -not $screen.Contains($text)) { throw "Нет сообщения «$text». $file" }
++    }
++    if ($Code -ne 0 -and $file.Contains('УСПЕШНО')) { throw 'Ошибка показана как успешная установка.' }
++}
++
++try {
++    Test-Route Check Repair 3 HEAD
++    Test-Route Apply Repair 3 '' -Offline
++    Test-Route Apply Repair 3 '' -BadLocal
++    Test-Route Apply Repair 1 GET -BadDownload
++    Test-Route Apply Blocked 2 ''
++    Assert-Summary 2 @('Normal','Причина','Действие')
++    Test-Route Apply Incomplete 3 ''
++    Test-Route Apply NeedsRestart 3010 ''
++    Assert-Summary 3010 @('НУЖНА ПЕРЕЗАГРУЗКА','3010')
++    Test-Route Apply Ready 0 GET
++    Test-Route Apply Repair 0 GET
++    $report = $diagnosticReport = Join-Path $work 'report'
++    Assert-Summary 0 @('УСПЕШНО','План восстановления: Normal')
++    Save-InstallReport 'installation-pending.json' @{Committed=$true}
++    Assert-Summary 0 @('ЗАВЕРШЕНА С ПРЕДУПРЕЖДЕНИЯМИ','installation-pending.json')
++    Save-InstallReport 'sign-in-policy.json' @{Status='NeedsReview';Error='Недоступен LGPO'}
++    Save-InstallReport 'retired-owned-roots.json' @(@{Status='NeedsReview';Error='Ошибка сертификата'})
++    Assert-Summary 0 @('ЗАВЕРШЕНА С ПРЕДУПРЕЖДЕНИЯМИ','Недоступен LGPO','Ошибка сертификата')
++    Save-InstallReport 'rollback.json' @(@{Status='Conflict';Error='Конфликт отката'})
++    Save-InstallReport 'software.json' @{Errors=@('Сбой javac')}
++    Set-Content (Join-Path $report 'early-check.json') '{'
++    Add-InstallPhase 'configure-managed-ssh'
++    Save-InstallReport 'install-failure.json' @{Phase=$script:installPhase;Message='Ошибка SSH'}
++    Add-InstallPhase 'rollback'
++    Assert-Summary 1 @('Настройка удалённого доступа SSH','Ошибка SSH','Конфликт отката','Сбой javac','early-check.json')
++    'PASS Apply выполняет доставку при Repair, сохраняет блокировки и показывает причины и предупреждения.'
++} finally { if (Test-Path $work) { Remove-Item $work -Recurse -Force } }
+diff --git a/tests/windows/software/readiness-errors-logic.ps1 b/tests/windows/software/readiness-errors-logic.ps1
+new file mode 100644
+--- /dev/null
++++ b/tests/windows/software/readiness-errors-logic.ps1
+@@ -0,0 +1,62 @@
++﻿# Переносимый тест заключительной проверки и вывода отчёта. Windows и установщики не запускаются.
++Import-Module (Join-Path $PSScriptRoot '../../support/SourceTools.psm1') -Force
++$ErrorActionPreference = 'Stop'
++Set-StrictMode -Version 2
++$source = Join-Path $PSScriptRoot '../../../setup/Prepare-ExamLab.ps1'
++. (Join-Path $PSScriptRoot '../../../setup/software/modules/Verify.ps1')
++$parseErrors = $null
++$ast = Get-ExamLabTestAst $source ([ref]$null) ([ref]$parseErrors)
++if ($parseErrors.Count) { throw ($parseErrors | Out-String) }
++$main = $ast.EndBlock.Statements | Where-Object { $_ -is [Management.Automation.Language.TryStatementAst] }
++$check = $main.Body.Statements | Where-Object { $_.Extent.Text -match 'Test-CLI \$report.After' }
++$tail = $main.Body.Statements | Where-Object { $_.Extent.StartOffset -ge $check.Extent.StartOffset }
++$finish = [scriptblock]::Create(((@($tail) + $main.Finally.Statements) | ForEach-Object { $_.Extent.Text }) -join "`n")
++
++function Test-CLI {
++    if ($inspectOnly -or $script:RebootRequired) { throw 'Преждевременная проверка Java и Git.' }
++    $probe
++}
++function Get-IDEPlugins {}
++function Test-Result([int]$ExpectedCode, [string[]]$ExpectedIssues, [switch]$Restart, [switch]$CheckOnly) {
++    $inspectOnly = $CheckOnly
++    $script:RebootRequired = $Restart.IsPresent
++    $script:Failures = [Collections.Generic.List[string]]::new()
++    $script:Changes = [Collections.Generic.List[object]]::new()
++    $script:InstallerLocks = @()
++    $script:WorkingDirectory = $null
++    $exitCode = 0
++    $installOrder = @('JDK','Git','IDEA')
++    $UsePublishedInstallers = $HumanOutput = $true
++    $report = [ordered]@{
++        After=$tools; Platform=@{SoftwareEligible=$true}; EnvironmentPreserved=$true; SoftwareReady=$false
++    }
++    $output = (& $finish 6>&1) -join "`n"
++    $result = Get-Content -LiteralPath $ReportPath -Raw | ConvertFrom-Json
++    if ($result.ExitCode -ne $ExpectedCode -or $result.SoftwareReady -ne ($ExpectedCode -eq 0 -and -not $CheckOnly) -or
++        $result.RebootRequired -ne $Restart.IsPresent -or $result.Errors.Count -ne $ExpectedIssues.Count) {
++        throw "Ошибочный итог. $output"
++    }
++    foreach ($issue in $ExpectedIssues) {
++        if (-not ($result.Errors -match $issue) -or $output -notmatch $issue) {
++            throw "В отчёте или на экране нет причины «$issue». $output"
++        }
++    }
++}
++
++$ReportPath = [IO.Path]::GetTempFileName()
++try {
++    $tools = @{JDK=@{State='Compatible'}; Git=@{State='Compatible'}; IDEA=@{State='Compatible'}}
++    $probe = [pscustomobject]@{Passed=$true}
++    Test-Result 0 @()
++    Test-Result 0 @() -CheckOnly
++    $probe = [pscustomobject]@{Passed=$false; JavacExit=0; JavaExit=0; GitInitExit=0; GitStatusExit=128}
++    Test-Result 2 @('git status=128')
++    $probe.GitStatusExit = 0
++    Test-Result 2 @('CLIProbe.JavaOutput')
++    $tools.JDK = @{State='Missing'; Candidates=@()}
++    $tools.IDEA = @{State='Conflict'; Candidates=@([pscustomobject]@{Error='Ошибка чтения версии'})}
++    $probe = [pscustomobject]@{Passed=$false; Reason='Требуются подходящие JDK и Git'}
++    Test-Result 2 @('JDK .Missing','IDEA .Conflict.*Ошибка чтения версии','Требуются подходящие JDK и Git')
++    Test-Result 3010 @() -Restart
++    'PASS Причины ошибок программ видны в JSON и на экране. Проверка и перезагрузка сохраняют свои коды.'
++} finally { [IO.File]::Delete($ReportPath) }
+diff --git a/tests/windows/policies/cortana-search-logic.ps1 b/tests/windows/policies/cortana-search-logic.ps1
+new file mode 100644
+--- /dev/null
++++ b/tests/windows/policies/cortana-search-logic.ps1
+@@ -0,0 +1,57 @@
++﻿# Проверяем фактические байты политики без обращения к реестру Windows.
++$ErrorActionPreference = 'Stop'
++$temporary = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString('N'))
++[void][IO.Directory]::CreateDirectory($temporary)
++try {
++    $module = New-Module -ArgumentList (Join-Path $PSScriptRoot '../../../windows/runtime/modules/Preparation.ps1') -ScriptBlock {
++        param($Source)
++        function Test-ExistingFile([string]$Path) { [IO.File]::Exists($Path) }
++        . $Source
++    }
++    . (Join-Path $PSScriptRoot '../../../setup/installer/modules/Policies.ps1')
++    . (Join-Path $PSScriptRoot '../../../setup/maintenance/modules/Upgrade.ps1')
++    $pol = Join-Path $temporary 'Registry.pol'
++    & $module { param($Path) Assert-InitialMachinePolicy $Path } $pol
++    $utf16 = [Text.Encoding]::Unicode
++    $key = 'SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer'
++    $value = 'SettingsPageVisibility'
++    $pages = 'hide:cortana;cortana-language;cortana-moredetails;cortana-notifications'
++    $separator = $utf16.GetBytes(';')
++    $header = [Text.Encoding]::ASCII.GetBytes('PReg') + [BitConverter]::GetBytes([int]1)
++    function Assert-PolicyFile([byte[]]$Bytes, [string]$Expected) {
++        [IO.File]::WriteAllBytes($pol, $Bytes)
++        $actual = & $module { param($Path) Get-InitialMachinePolicy $Path } $pol
++        if ($actual -cne $Expected) { throw "Registry.pol: ожидалось $Expected, получено $actual." }
++        $check = Get-PilotInitialPolicyCheck $module $pol (Join-Path $temporary 'mode.json')
++        $status = if ($Expected -eq 'Unknown') { 'Blocked' } else { 'Ready' }
++        if ($check.Status -ne $status -or $check.Observation -ne $Expected) {
++            throw "Check и SYSTEM расходятся для Registry.pol ($Expected)."
++        }
++        $refused = $false
++        try { & $module { param($Path) Assert-InitialMachinePolicy $Path } $pol }
++        catch {
++            if ($_.Exception.Message -notlike '*machine Registry.pol*') { throw }
++            $refused = $true
++        }
++        if ($refused -ne ($Expected -eq 'Unknown')) { throw "Неверное решение для Registry.pol ($Expected)." }
++        $after = [IO.File]::ReadAllBytes($pol)
++        if (-not [Linq.Enumerable]::SequenceEqual[byte]($Bytes, $after)) { throw 'Проверка изменила Registry.pol.' }
++    }
++    Assert-PolicyFile $header 'EmptyPolicy'
++    Assert-PolicyFile ([byte[]]::new(8)) 'Unknown'
++    foreach ($case in @(
++        @{ Name='Cortana'; Pages=$pages },
++        @{ Name='CortanaSearch'; Pages="$pages;cortana-permissions;cortana-windowssearch" }
++    )) {
++        $visibility = $utf16.GetBytes($case.Pages + "`0")
++        [byte[]]$known = $header + $utf16.GetBytes("[${key}`0;${value}`0;") +
++            [BitConverter]::GetBytes([int]1) + $separator + [BitConverter]::GetBytes([int]$visibility.Length) +
++            $separator + $visibility + $utf16.GetBytes(']')
++        Assert-PolicyFile $known $case.Name
++        Assert-PolicyFile ($known + $utf16.GetBytes('[')) 'Unknown'
++        $known[$known.Length - 8] = 88
++        Assert-PolicyFile $known 'Unknown'
++    }
++    Remove-Item -LiteralPath $pol
++    'PASS Registry.pol: обе политики Cortana сохраняются, изменённые файлы отклоняются.'
++} finally { Remove-Item -LiteralPath $temporary -Recurse -Force }
