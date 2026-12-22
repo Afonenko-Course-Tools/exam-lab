@@ -113,8 +113,9 @@ class PlaceDialog(Dialog):
             for alert in row["alerts"]
         )
         student = place_student(row, manual=self.manual)
-        guest_confirmable = row["guestState"] == "present" and bool(student)
-        can_submit = (row["guestReady"] and student) or (
+        network_pending = row.get("networkPhasePending") or row.get("networkLoginPending")
+        guest_confirmable = row["guestState"] == "present" and bool(student) and not network_pending
+        can_submit = (row["guestReady"] and student and not network_pending) or (
             row.get("canSubmitAfterExit")
             and visible_guest_exit(row, manual=self.manual)
         )

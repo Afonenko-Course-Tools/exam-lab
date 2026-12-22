@@ -3,13 +3,13 @@
 import argparse
 import sys
 from exam_tui.ui.app import ExamTUI
-from exam_tui.presentation.labels import FILE_TRACE_ID, FILE_TRACE_PREFIX
+from exam_tui.presentation.labels import FILE_TRACE_ID, FILE_TRACE_PREFIX, SELECTED_SCOPE
 
 
 def main():
     parser = argparse.ArgumentParser(description="Рабочие места экзамена")
     parser.add_argument("--socket", required=True)
-    parser.add_argument("--exam", required=True)
+    parser.add_argument("--exam", default=SELECTED_SCOPE, help="Открыть ранее настроенный экзамен")
     parser.add_argument(
         "--file-trace-exam",
         help="Дополнительный экзамен с записью файлов для владельца",
@@ -21,6 +21,8 @@ def main():
     )
     parser.add_argument("--version", required=True)
     args = parser.parse_args()
+    if args.manual_pilot and args.exam == SELECTED_SCOPE:
+        parser.error("Для ручной пробы укажите --exam")
     if args.exam.startswith(FILE_TRACE_PREFIX):
         parser.error(
             "Укажите обычный идентификатор в --exam, а file-trace-* передайте через --file-trace-exam"

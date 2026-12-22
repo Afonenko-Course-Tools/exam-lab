@@ -146,6 +146,9 @@ ALERT_TARGET_FIELDS = (*SESSION_FIELDS, "alertId")
 ALERT_ACK_TIMEOUT = 90
 
 
+SELECTED_SCOPE = "strict-selected"
+
+
 TEACHER_ACTIONS = {
     "start-exam": set(),
     "end-exam": set(),
@@ -168,10 +171,12 @@ DIAGNOSTICS_PATH = "/install/diagnostics"
 MAX_DIAGNOSTICS_BODY = 8 * 1024 * 1024
 
 
-MAX_DIAGNOSTICS_STORAGE = 128 * 1024 * 1024
+# Место для Check, Apply, Verify и повторов без вытеснения предыдущих отчётов.
+MAX_DIAGNOSTICS_STORAGE = 256 * 1024 * 1024
+DIAGNOSTICS_DISK_RESERVE = 128 * 1024 * 1024
 
 
-MAX_DIAGNOSTICS_REPORTS = 256
+MAX_DIAGNOSTICS_REPORTS = 512
 
 
 FILE_TRACE_PATH = "/exam/v1/file-trace"
@@ -196,3 +201,27 @@ FILE_TRACE_LENGTH = re.compile(r"[1-9][0-9]{0,19}")
 
 
 FILE_TRACE_REVISION = re.compile(r"[1-9][0-9]{0,9}")
+
+
+WPR_SUMMARY_PATH = "/exam/v1/wpr-summary"
+WPR_SUMMARY_MAX_BODY = 4096
+WPR_SUMMARY_BODY_SECONDS = 5
+WPR_SUMMARY_MAX_COUNTER = (1 << 63) - 1
+WPR_SUMMARY_RUN_ID = re.compile(r"[0-9a-f]{32}", re.ASCII)
+WPR_SUMMARY_DIGEST = re.compile(r"[0-9a-f]{64}", re.ASCII)
+WPR_SUMMARY_UTC = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
+    r"(?:\.[0-9]{1,7})?(?:Z|\+00:00)",
+    re.ASCII,
+)
+WPR_SUMMARY_STOP_REASONS = (
+    "guest-or-assignment-changed",
+    "time-limit",
+    "disk-reserve",
+    "error",
+    "completed",
+    "assignment-ended",
+    "opt-out",
+    "cancelled",
+    "context-unavailable",
+)

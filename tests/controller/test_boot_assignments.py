@@ -14,7 +14,8 @@ class BootAssignmentsTest(TestCase):
     def setUp(self):
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.db = connect(Path(temp.name) / 'test.db', create=True)
+        self.path = Path(temp.name) / 'test.db'
+        self.db = connect(self.path, create=True)
         self.addCleanup(self.db.close)
         self.db.executescript(SCHEMA)
         self.token = register(self.db, 'pc-01')
@@ -25,11 +26,12 @@ class BootAssignmentsTest(TestCase):
         patch('exam_controller.contracts.clock.utc_now', return_value=self.now).start()
         self.addCleanup(patch.stopall)
 
-    def report(self, revision=1, mode='normal', boot=None, guest='absent', version='test', cleanup=False, signed_out=True, install_completed=None):
+    def report(self, revision=1, mode='normal', boot=None, guest='absent', version='test', cleanup=False, signed_out=True, install_completed=None,
+               *, source_reason=None, report_observed=None, device='pc-01'):
         result = dict(revision=revision, mode=mode, examId=None if mode=='normal' else 'exam-a',
-                      outcome='overridden' if cleanup else 'applied',
-                      reason='local-normal-source-confirmed' if cleanup else '', fullReady=False,
-                      observedUtc=iso_utc(self.now))
+                      outcome='overridden' if cleanup else 'source-applied' if source_reason else 'applied',
+                      reason='local-normal-source-confirmed' if cleanup else source_reason, fullReady=False,
+                      observedUtc=report_observed or iso_utc(self.now))
         readiness = dict(revision=revision, bootUtc=boot or self.boot, observedUtc=iso_utc(self.now),
                          machineReady=False, guestSessionId=None if guest=='absent' else 'guest-a')
         client = dict(installation=dict(version=version, completedUtc=install_completed or self.boot), guestState=guest, alert=None,
@@ -37,12 +39,65 @@ class BootAssignmentsTest(TestCase):
         if signed_out is not None:
             client['support']['usersSignedOut'] = signed_out
         with self.db:
-            return poll(self.db, 'pc-01', self.token, result, readiness, client)
+            return poll(self.db, device, self.token, result, readiness, client)
 
     def group(self, selection='*'):
         with self.db:
             self.db.execute('BEGIN IMMEDIATE')
             return group_assign(self.db, 'exam-a', 'exam', selection, {}, self.now, automatic_lti=True, version='test')
+
+    def selected(self, action, scope='strict-selected', *, issuer=True, **fields):
+        from exam_controller.application.teacher import teacher_dispatch
+        request = dict(action=action, examId=scope, version='test', **fields)
+        return teacher_dispatch(self.path, 1, 'test', 1, request, selected_lti=issuer)
+
+    def test_selected_only_resumes_closes_and_preserves_history(self):
+        from exam_controller.devices.registry import current_assignment
+        from exam_controller.exams.assignments import selected_window
+
+        self.report()
+        token = register(self.db, 'pc-02')
+        self.db.commit()
+        start = self.selected('exam', devices=['pc-01', 'unknown'])
+        scope = start['selectedId']
+        self.assertRegex(scope, r'^strict-selected-[0-9a-f]{32}$')
+        self.assertTrue(selected_window(self.db, scope))
+        self.assertEqual(['pending', 'blocked'], [row['status'] for row in start['results']])
+        self.assertEqual(scope, self.selected('list')['selectedId'])
+        self.assertEqual(12000, self.selected('list')['examWindow']['remainingSeconds'])
+        self.assertEqual('unchanged', self.selected('exam', scope, devices=['pc-01'])[0]['status'])
+        self.assertEqual('blocked', self.selected('normal', scope, devices=['pc-01'])[0]['status'])
+        with self.assertRaises(ValueError):
+            self.selected('exam', devices=['pc-02'])
+        with self.assertRaises(ValueError):
+            self.selected('bind', scope, deviceId='pc-01', student='Студент')
+        with self.assertRaises(ValueError):
+            self.selected('start-exam', scope)
+        with self.assertRaises(ValueError):
+            self.selected('exam', scope, devices='*')
+        self.token = token
+        self.assertEqual('normal', self.report(device='pc-02')['mode'])
+        self.assertEqual('normal', current_assignment(self.db, 'pc-02')['mode'])
+        self.selected('end-exam', scope)
+        self.assertEqual(scope, self.selected('list')['selectedId'])
+        self.assertEqual('blocked', self.selected('exam', scope, devices=['pc-02'])[0]['status'])
+        with self.db:
+            assign(self.db, 'pc-01', None)
+        self.assertEqual('strict-selected', self.selected('list')['selectedId'])
+        new_scope = self.selected('exam', devices=['pc-02'])['selectedId']
+        self.assertNotEqual(scope, new_scope)
+        self.assertTrue(selected_window(self.db, scope))
+        with self.assertRaises(ValueError):
+            self.selected('end-exam', scope)
+
+    def test_selected_refusal_has_no_window(self):
+        with self.assertRaises(ValueError):
+            self.selected('exam', issuer=False, devices=['pc-01'])
+        self.assertEqual('blocked', self.selected('exam', devices=['pc-01'])['results'][0]['status'])
+        self.assertEqual(0, self.db.execute('SELECT count(*) FROM selected_exam_windows').fetchone()[0])
+        self.start_auto()
+        with self.assertRaises(ValueError):
+            self.selected('exam', devices=['pc-01'])
 
     def test_group_requires_current_ready_normal(self):
         self.assertEqual([], self.group())
@@ -57,6 +112,54 @@ class BootAssignmentsTest(TestCase):
 
     def test_unprepared_explicit_automatic_assignment_is_blocked(self):
         self.assertEqual('blocked', self.group(['pc-01'])[0]['status'])
+
+    def test_auto_admits_source_normal_with_fresh_support_in_same_boot(self):
+        from datetime import timedelta
+
+        self.start_auto()
+        self.now += timedelta(minutes=5)
+        with patch('exam_controller.contracts.clock.utc_now', return_value=self.now):
+            for reason in ('autologon-restore-pending', 'effective-readback-pending'):
+                self.assertEqual('normal', self.report(source_reason=reason)['mode'])
+        self.now += timedelta(seconds=1)
+        with patch('exam_controller.contracts.clock.utc_now', return_value=self.now):
+            self.assertEqual('normal', self.report(
+                source_reason='normal-sources-confirmed-usb-pending', signed_out=False,
+            )['mode'])
+            response = self.report(source_reason='normal-sources-confirmed-usb-pending')
+        self.assertEqual('exam', response['mode'])
+        self.assertEqual(self.boot, assignment_boot(self.db, 'pc-01', 2))
+
+    def test_source_normal_transition_does_not_expire_with_fresh_support(self):
+        from datetime import timedelta
+
+        observed = iso_utc(self.now)
+        self.start_auto()
+        self.now += timedelta(minutes=5)
+        with patch('exam_controller.contracts.clock.utc_now', return_value=self.now):
+            response = self.report(
+                source_reason='normal-sources-confirmed-usb-pending', report_observed=observed,
+            )
+        self.assertEqual('exam', response['mode'])
+
+    def test_source_normal_from_previous_boot_cannot_admit_same_revision(self):
+        new_boot = '2026-12-09T12:00:10.000Z'
+        self.report(
+            boot=new_boot, report_observed='2026-12-09T12:00:05.000Z',
+            source_reason='normal-sources-confirmed-usb-pending',
+        )
+        self.assertEqual('blocked', self.group(['pc-01'])[0]['status'])
+        self.report(boot=new_boot, source_reason='normal-sources-confirmed-usb-pending')
+        self.assertEqual('pending', self.group(['pc-01'])[0]['status'])
+        self.assertEqual(new_boot, assignment_boot(self.db, 'pc-01', 2))
+
+    def test_source_normal_ignores_delayed_signed_out_support_from_previous_boot(self):
+        new_boot = '2026-12-09T12:00:10.000Z'
+        self.report(boot=new_boot, source_reason='normal-sources-confirmed-usb-pending', signed_out=False)
+        self.report(boot=self.boot, source_reason='normal-sources-confirmed-usb-pending', signed_out=True)
+        self.assertEqual('blocked', self.group(['pc-01'])[0]['status'])
+        self.report(boot=new_boot, source_reason='normal-sources-confirmed-usb-pending', signed_out=True)
+        self.assertEqual('pending', self.group(['pc-01'])[0]['status'])
 
     def test_reboot_closes_unreceived_assignment_and_preserves_history(self):
         self.report()

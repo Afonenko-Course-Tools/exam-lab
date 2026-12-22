@@ -40,6 +40,9 @@ def record_campaign(db, device_id, client, result, readiness, active, now):
             **support,
             "revision": result["revision"] if result is not None else None,
         }
+        if readiness is not None:
+            scoped["bootUtc"] = readiness["bootUtc"]
+            scoped["observedUtc"] = readiness["observedUtc"]
         db.execute(
             """INSERT INTO device_support (device_id, snapshot, received_utc) VALUES (?, ?, ?)
                ON CONFLICT (device_id) DO UPDATE SET snapshot = excluded.snapshot, received_utc = excluded.received_utc""",
@@ -98,6 +101,17 @@ def record_campaign(db, device_id, client, result, readiness, active, now):
             student = previous.get("confirmedStudent") if same_guest else None
             previous_cert = previous.get("ltiCertId") if previous else None
             cert_id = previous_cert if same_guest else None
+            previous_binding = get_lti_binding(db, previous) if same_guest else None
+            work_started = bool(same_guest and previous.get("networkWorkStarted"))
+            if previous_binding and previous_binding["state"] == "verified":
+                # Совместимость с подтверждённым сеансом до обновления контроллера.
+                work_started |= (
+                    previous_binding["device_id"] == device_id
+                    and previous_binding["exam_id"] == active["examId"]
+                    and previous_binding["revision"] == accepted["revision"]
+                    and previous_binding["boot_utc"] == accepted["bootUtc"]
+                    and previous_binding["guest_session_id"] == last_session
+                )
             last_exit = (
                 previous.get("lastGuestExit")
                 if previous and previous.get("examId") == active["examId"]
@@ -115,6 +129,11 @@ def record_campaign(db, device_id, client, result, readiness, active, now):
                 "confirmedStudent": student,
                 "lastGuestExit": last_exit,
                 "ltiCertId": cert_id,
+                # После подтверждённого LTI тот же Guest больше не получает Moodle.
+                # Истечение/смена сертификата и временный unknown не сбрасывают фазу.
+                "networkWorkStarted": work_started,
+                # Подтверждение относится лишь к этому свежему readiness, не наследуется.
+                "networkPhase": client.get("networkPhase") if state == "present" else None,
             }
             if previous_cert and (not same_guest or state == "absent"):
                 db.execute(

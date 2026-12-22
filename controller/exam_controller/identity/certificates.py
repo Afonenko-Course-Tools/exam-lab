@@ -15,10 +15,11 @@ from exam_controller.contracts.constants import (
     LTI_CERTIFICATE_LIFETIME,
     LTI_CERT_ID,
     SESSION_FIELDS,
+    SELECTED_SCOPE,
 )
 from exam_controller.devices.registry import authenticated_device, current_assignment
 from exam_controller.contracts.errors import CertificateUnavailable, RequestError
-from exam_controller.exams.assignments import exam_window, require_exam_window
+from exam_controller.exams.assignments import exam_window, require_exam_window, selected_window
 from exam_controller.contracts.validation import (
     iso_utc,
     parse_guest_certificate_request,
@@ -26,7 +27,9 @@ from exam_controller.contracts.validation import (
     valid_lti_payload,
     valid_session_target,
 )
-from exam_controller.exams.sessions import lti_binding_target, selected_lti_guest
+from exam_controller.exams.sessions import (
+    lti_binding_target, selected_lti_guest, network_work_acknowledged,
+)
 
 
 def read_issuer_file(directory_fd, filename):
@@ -263,7 +266,7 @@ def issue_guest_certificate(db, issuer, exams, token, body):
     device_id, exam_id, target, csr = parse_guest_certificate_request(body)
     db.execute("BEGIN IMMEDIATE")
     authenticated_device(db, device_id, token)
-    if exam_id not in exams:
+    if exam_id not in exams and not selected_window(db, exam_id):
         raise PermissionError("certificate-issuance-not-enabled")
     now = clock.utc_now()
     observation = selected_lti_guest(db, device_id, exam_id, target, now)
@@ -357,7 +360,7 @@ def revoke_lti_certificate(db, cert_id):
 def record_lti_binding(db, payload, now=None, *, automatic_issuance_exams=()):
     if not valid_lti_payload(payload):
         raise RequestError("invalid-lti-binding")
-    cert_id, exam_id, uid = payload["certId"], payload["examId"], payload["uid"]
+    cert_id, gateway_exam, uid = payload["certId"], payload["examId"], payload["uid"]
     db.execute("BEGIN IMMEDIATE")
     now = now or clock.utc_now()
     alias = db.execute(
@@ -371,14 +374,22 @@ def record_lti_binding(db, payload, now=None, *, automatic_issuance_exams=()):
     ).fetchone()
     if (
         binding is None
-        or binding["exam_id"] != exam_id
         or binding["closed"]
         or binding["state"] not in ("pending", "verified")
         or binding["expires_utc"] <= iso_utc(now)
     ):
         return HTTPStatus.CONFLICT
+    # Шлюз знает постоянное имя режима. Конкретное окно определяет только
+    # выданный контроллером сертификат для текущего Guest.
+    exam_id = binding["exam_id"]
+    selected = selected_window(db, exam_id)
+    if selected:
+        if gateway_exam != SELECTED_SCOPE:
+            return HTTPStatus.CONFLICT
+    elif gateway_exam != exam_id or gateway_exam == SELECTED_SCOPE:
+        return HTTPStatus.CONFLICT
     if (
-        exam_id in automatic_issuance_exams
+        (exam_id in automatic_issuance_exams or selected)
         and not db.execute(
             "SELECT 1 FROM lti_issued_certificates WHERE cert_id = ?",
             (cert_id,),
@@ -395,7 +406,8 @@ def record_lti_binding(db, payload, now=None, *, automatic_issuance_exams=()):
     if observation.get("ltiCertId") != cert_id:
         return HTTPStatus.CONFLICT
     if (
-        exam_id in automatic_issuance_exams
+        selected
+        or exam_id in automatic_issuance_exams
         or db.execute(
             "SELECT 1 FROM exam_windows WHERE exam_id = ?", (exam_id,)
         ).fetchone()
@@ -403,7 +415,16 @@ def record_lti_binding(db, payload, now=None, *, automatic_issuance_exams=()):
         if exam_window(db, exam_id, now)["state"] != "active":
             return HTTPStatus.CONFLICT
     if binding["uid"] == uid:
-        return HTTPStatus.NO_CONTENT
+        if binding["state"] != "verified":
+            return HTTPStatus.CONFLICT
+        if not observation.get("networkWorkStarted"):
+            observation["networkWorkStarted"] = True
+            db.execute(
+                "UPDATE device_campaign SET guest_observation = ? WHERE device_id = ?",
+                (json.dumps(observation), device_id),
+            )
+        return (HTTPStatus.NO_CONTENT if network_work_acknowledged(db, device_id, observation, now)
+                else HTTPStatus.ACCEPTED)
     other_bindings = db.execute(
         """SELECT * FROM lti_guest_bindings
            WHERE exam_id = ? AND uid = ? AND cert_id != ? AND closed = 0 AND state IN ('verified', 'conflict')""",
@@ -442,9 +463,15 @@ def record_lti_binding(db, payload, now=None, *, automatic_issuance_exams=()):
         "UPDATE lti_guest_bindings SET uid = ?, student = ?, state = 'verified' WHERE cert_id = ?",
         (uid, payload["student"], cert_id),
     )
+    observation["networkWorkStarted"] = True
+    db.execute(
+        "UPDATE device_campaign SET guest_observation = ? WHERE device_id = ?",
+        (json.dumps(observation), device_id),
+    )
     # Сверка готовности, сделанная до привязки LTI, относилась к ручной записи.
     db.execute(
         "UPDATE device_readiness SET guest_confirmed = 0 WHERE device_id = ?",
         (device_id,),
     )
-    return HTTPStatus.NO_CONTENT
+    return (HTTPStatus.NO_CONTENT if network_work_acknowledged(db, device_id, observation, now)
+            else HTTPStatus.ACCEPTED)

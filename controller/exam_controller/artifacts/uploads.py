@@ -1,4 +1,4 @@
-"""Ограниченные хранилища трасс и диагностических архивов."""
+"""Закрытые хранилища итогов WPR, трасс и диагностических архивов."""
 
 from http import HTTPStatus
 from tempfile import NamedTemporaryFile
@@ -12,6 +12,7 @@ import os
 import secrets
 import stat
 from exam_controller.contracts.constants import (
+    DIAGNOSTICS_DISK_RESERVE,
     FILE_TRACE_CHUNK,
     FILE_TRACE_DISK_RESERVE,
     FILE_TRACE_EXAM_PREFIX,
@@ -36,6 +37,80 @@ def file_trace_authorized(db, device_id, token, revision):
     ).fetchone()
     exam_id = assigned["exam_id"] if assigned else None
     return exam_id is not None and exam_id.startswith(FILE_TRACE_EXAM_PREFIX)
+
+
+def wpr_summary_authorized(db, report, token):
+    authenticated_device(db, report["deviceId"], token)
+    return db.execute(
+        "SELECT 1 FROM assignments WHERE device_id = ? AND revision = ? AND exam_id = ?",
+        (report["deviceId"], report["revision"], report["examId"]),
+    ).fetchone() is not None
+
+
+class WprSummaryStore:
+    def __init__(self, path):
+        self.path = path
+
+    def available(self):
+        try:
+            return private_directory(self.path.lstat())
+        except FileNotFoundError:
+            return False
+
+    def _existing(self, directory, filename, body):
+        flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
+        try:
+            descriptor = os.open(filename, flags, dir_fd=directory)
+        except FileNotFoundError:
+            return False
+        except OSError as error:
+            if error.errno == errno.ELOOP:
+                raise FileExistsError("wpr-summary-conflict") from None
+            raise
+        with os.fdopen(descriptor, "rb") as source:
+            metadata = os.fstat(source.fileno())
+            if (
+                not stat.S_ISREG(metadata.st_mode)
+                or stat.S_IMODE(metadata.st_mode) != 0o600
+                or metadata.st_uid != os.geteuid()
+                or metadata.st_size != len(body)
+                or source.read(len(body)) != body
+            ):
+                raise FileExistsError("wpr-summary-conflict")
+        return True
+
+    def save(self, report, body):
+        identity = f'wpr-summary:v1:{report["deviceId"]}:{report["revision"]}:{report["runId"]}'
+        report_id = hashlib.sha256(identity.encode("ascii")).hexdigest()[:32]
+        receipt = {"reportId": report_id, "sha256": hashlib.sha256(body).hexdigest()}
+        filename = f"{report_id}.json"
+        with locked_private_directory(self.path) as directory:
+            if self._existing(directory, filename, body):
+                os.fsync(directory)
+                return HTTPStatus.OK, receipt
+            volume = os.fstatvfs(directory)
+            if volume.f_bavail * volume.f_frsize < len(body) + FILE_TRACE_DISK_RESERVE:
+                raise OSError(errno.ENOSPC, "wpr-summary-capacity")
+
+            pending = f".incoming-{secrets.token_hex(16)}"
+            descriptor = os.open(
+                pending,
+                os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW,
+                0o600,
+                dir_fd=directory,
+            )
+            try:
+                with os.fdopen(descriptor, "wb") as stream:
+                    os.fchmod(stream.fileno(), 0o600)
+                    stream.write(body)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                # The destination must be absent even if another writer ignores the lock.
+                os.link(pending, filename, src_dir_fd=directory, dst_dir_fd=directory)
+            finally:
+                os.unlink(pending, dir_fd=directory)
+            os.fsync(directory)
+            return HTTPStatus.CREATED, receipt
 
 
 class FileTraceStore:
@@ -169,7 +244,10 @@ class DiagnosticStore:
                 os.fsync(directory)
                 return report_id
 
-            archives = [entry.stat() for entry in self.path.glob("*.zip")]
+            volume = os.fstatvfs(directory)
+            if volume.f_bavail * volume.f_frsize < len(body) + DIAGNOSTICS_DISK_RESERVE:
+                return None
+            archives = [entry.lstat() for entry in self.path.glob("*.zip")]
             if (
                 len(archives) >= MAX_DIAGNOSTICS_REPORTS
                 or sum(entry.st_size for entry in archives) + len(body)

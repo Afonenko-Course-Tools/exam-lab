@@ -62,7 +62,7 @@ class CampaignTest(TestCase):
     def current(self):
         return self.action("details", deviceId="pc-01")
 
-    def send(self, result=None, *, guest="unknown", session=None, alert=None, install=None, boot=None, legacy=False, support=None):
+    def send(self, result=None, *, guest="unknown", session=None, alert=None, install=None, boot=None, legacy=False, support=None, network_phase="login"):
         readiness = None if result is None else {
             "revision": result["revision"], "bootUtc": boot or self.boot, "observedUtc": iso_utc(self.clock.return_value),
             "machineReady": result["outcome"] == "source-applied" and result["mode"] == "exam",
@@ -75,6 +75,8 @@ class CampaignTest(TestCase):
             body["client"] = {"guestState": guest, "alert": alert, "installation": install}
             if support is not None:
                 body["client"]["support"] = support
+            if network_phase is not None and guest == "present":
+                body["client"]["networkPhase"] = network_phase
         with closing(connect(self.path)) as db, db:
             device_id, result, readiness, client = parse_poll(json.dumps(body).encode())
             return poll(db, device_id, self.token, result, readiness, client)
@@ -219,9 +221,42 @@ class CampaignTest(TestCase):
         def dispatch(uid, request):
             if observe:
                 observe(request)
-            return teacher_dispatch(self.path, owner_uid, self.version, uid, request)
+            return teacher_dispatch(self.path, owner_uid, self.version, uid, request, selected_lti=True)
         with serve_teacher(socket_path, (self.owner,), dispatch):
             asyncio.run(scenario(ExamTUI(args)))
+
+    def test_selected_tui_opens_by_e_only_and_resumes(self):
+        self.exam = "strict-selected"
+        self.send(
+            {"revision": 1, "mode": "normal", "examId": None, "outcome": "applied",
+             "reason": None, "fullReady": False, "observedUtc": iso_utc(self.clock.return_value)},
+            guest="absent", install=self.installation,
+            support={"computerName": "PC-01", "autoLogon": "disabled",
+                     "console": "guest-absent", "usersSignedOut": True},
+        )
+        async def exercise(app):
+            async with app.run_test(size=(80, 24)) as pilot:
+                await app.workers.wait_for_complete()
+                self.assertFalse(app.query_one("#exam-ready", Button).display)
+                await pilot.press("s", "space", "e")
+                self.assertIsInstance(app.screen, ConfirmDialog)
+                self.assertIn("200 минут", app.screen.message)
+                self.assertTrue(await pilot.click("#confirm"))
+                await app.workers.wait_for_complete()
+                self.assertIsInstance(app.screen, GroupDialog)
+                self.assertEqual(["pc-01"], [row["deviceId"] for row in app.screen.results])
+                self.assertEqual("pending", app.screen.results[0]["status"])
+                self.assertTrue(app.scope.exam_id.startswith("strict-selected-"))
+
+        async def resume(app):
+            async with app.run_test(size=(80, 24)):
+                await app.workers.wait_for_complete()
+                self.assertTrue(app.connected)
+                self.assertEqual(app.scope.exam_id, app.rows["pc-01"]["examId"])
+                self.assertIsNone(app.rows["pc-02"]["examId"])
+
+        self.run_tui(exercise)
+        self.run_tui(resume)
 
     def test_tui_displays_computer_and_administrator_in_the_same_row(self):
         self.send(support={"computerName": "DESKTOP-13", "adminName": "PC-505-13", "autoLogon": "enabled",
@@ -416,13 +451,59 @@ class CampaignTest(TestCase):
 
         self.run_tui(exercise)
 
+    def test_network_phase_is_verified_sticky_and_scoped_to_current_guest(self):
+        from exam_controller.devices.polling import network_phase
+        from exam_controller.identity.certificates import bind_lti_certificate, record_lti_binding
+
+        active = self.assign()
+        report = self.applied(active)
+        self.send(report, guest="present", session=self.session)
+
+        def phase():
+            with closing(connect(self.path)) as db:
+                return network_phase(db, "pc-01", {"deviceId": "pc-01", **active}, self.clock.return_value)
+
+        self.assertEqual("login", phase()["phase"])
+        target = {"revision": active["revision"], "bootUtc": self.boot, "guestSessionId": self.session}
+        cert_id = "a" * 64 + ":01"
+        with closing(connect(self.path)) as db, db:
+            bind_lti_certificate(db, cert_id, self.exam, "pc-01", target, self.clock.return_value, minutes=1)
+        # Выданный сертификат сам по себе ещё не означает вход Moodle.
+        self.assertEqual("login", phase()["phase"])
+        with closing(connect(self.path)) as db, db:
+            result = record_lti_binding(db, {"examId": self.exam, "certId": cert_id,
+                "uid": "gw-" + "b" * 64 + "@example.invalid", "student": "Студент LTI"}, self.clock.return_value)
+            self.assertEqual(HTTPStatus.ACCEPTED, result)
+        self.assertEqual({"phase": "work", "bootUtc": self.boot, "guestSessionId": self.session}, phase())
+        self.advance(61)
+        self.send(report, guest="present", session=self.session)
+        self.assertEqual("work", phase()["phase"])
+        # Истечение, конфликт сертификата и перезапуск соединения не открывают Moodle.
+        with closing(connect(self.path)) as db, db:
+            db.execute("UPDATE lti_guest_bindings SET state='conflict', closed=1 WHERE cert_id=?", (cert_id,))
+        self.advance(1)
+        self.send(report, guest="unknown", session=None)
+        self.assertIsNone(phase())
+        self.advance(1)
+        self.send(report, guest="present", session=self.session)
+        self.assertEqual("work", phase()["phase"])
+        self.advance(1)
+        self.send(report, guest="absent", session=None)
+        self.assertIsNone(phase())
+        self.advance(1)
+        self.send(report, guest="present", session="c" * 64)
+        self.assertEqual("login", phase()["phase"])
+        self.assertEqual("c" * 64, phase()["guestSessionId"])
+        self.advance(READINESS_TIMEOUT)
+        self.assertIsNone(phase())
+
     def test_tui_lti_student_enables_guest_confirmation_without_manual_pilot(self):
         from exam_controller.identity.certificates import bind_lti_certificate, record_lti_binding
 
         active = self.assign()
         target = {"revision": active["revision"], "bootUtc": self.boot, "guestSessionId": self.session}
         report = self.applied(active)
-        self.send(report, guest="present", session=self.session)
+        self.send(report, guest="present", session=self.session, network_phase=None)
         student = "Студент LTI"
         cert_id = "a" * 64 + ":01"
         with closing(connect(self.path)) as db, db:
@@ -438,18 +519,37 @@ class CampaignTest(TestCase):
             app.POLL_SECONDS = 60
             async with app.run_test(size=(80, 24)) as pilot:
                 await app.workers.wait_for_complete()
+                self.assertEqual("Подготовка сети", app.table.get_cell("pc-01", "action").plain)
+                self.advance(1)
+                self.send(report, guest="present", session=self.session, network_phase="login")
+                app.action_reload()
+                await app.workers.wait_for_complete()
                 self.assertEqual("Открыть задание", app.table.get_cell("pc-01", "action").plain)
                 await pilot.press("enter")
                 await app.workers.wait_for_complete()
                 self.assertTrue(app.screen.query_one("#guest", Button).disabled)
                 await pilot.press("escape")
 
+                self.assertEqual(HTTPStatus.ACCEPTED, claim("gw-" + "b" * 64 + "@example.invalid", student))
+                app.action_reload()
+                await app.workers.wait_for_complete()
+                self.assertEqual("Закрытие Moodle", app.table.get_cell("pc-01", "action").plain)
+                await pilot.press("enter")
+                await app.workers.wait_for_complete()
+                self.assertTrue(app.screen.query_one("#guest", Button).disabled)
+                await pilot.press("escape")
+                with self.assertRaisesRegex(ValueError, "закрытия Moodle"):
+                    self.action("guest", deviceId="pc-01", target=target, checks=["file", "project", "wazuh"])
+                self.advance(1)
+                self.send(report, guest="present", session=self.session, network_phase="work")
                 self.assertEqual(HTTPStatus.NO_CONTENT, claim("gw-" + "b" * 64 + "@example.invalid", student))
                 app.action_reload()
                 await app.workers.wait_for_complete()
                 self.assertEqual(f"Без имени · {student}", app.table.get_cell("pc-01", "place").plain)
                 self.assertEqual("Сверить Guest", app.table.get_cell("pc-01", "action").plain)
-                self.assertNotIn("ФИО вручную", app.query_one("#selected", Static).content.plain)
+                selected = app.query_one("#selected", Static).content.plain
+                self.assertIn(f"\nПривязка Guest · {student}\n", selected)
+                self.assertNotIn("ФИО вручную", selected)
 
                 await pilot.press("enter")
                 await app.workers.wait_for_complete()

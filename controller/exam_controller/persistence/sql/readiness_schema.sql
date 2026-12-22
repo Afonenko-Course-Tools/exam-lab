@@ -6,6 +6,9 @@ CREATE TABLE IF NOT EXISTS exam_windows (
     exam_id TEXT PRIMARY KEY, started_utc TEXT NOT NULL, ends_utc TEXT NOT NULL, ended_utc TEXT,
     auto_version TEXT
 );
+CREATE TABLE IF NOT EXISTS selected_exam_windows (
+    exam_id TEXT PRIMARY KEY REFERENCES exam_windows(exam_id)
+);
 CREATE TABLE IF NOT EXISTS device_boots (
     device_id TEXT PRIMARY KEY REFERENCES devices(device_id),
     boot_utc TEXT NOT NULL, observed_utc TEXT NOT NULL, received_utc TEXT NOT NULL

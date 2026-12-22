@@ -106,3 +106,30 @@ Program Files\\ExamLabSetupReports\\iDeb-<идентификатор>, эксп�
 
 В тестах удаления используются временные каталоги и подмены системных API.
 Отдельно проверяйте повторный вход Guest и возврат в normal.
+
+## Обновление от 22 декабря с доставкой OpenSSH
+
+Для перехода с 88c90d4 используйте `classroom.py`. Требуются прежние пять файлов
+в каталоге выпуска, из них оба CMD и check-*.ps1 в подкаталоге bootstrap.
+Исходные адреса и закрытая конфигурация доставки остаются в локальной сборке.
+Для сборки нужны Python 3.11+, Git, PowerShell 7 и исходный пакет
+`OpenSSH-Server-Package~31bf3856ad364e35~amd64~~.cab` с диска 1
+[Windows 10 2004 Features on Demand](https://learn.microsoft.com/en-us/azure/virtual-desktop/language-packs).
+Имя в каталоге инструментов сервера — OpenSSH-Server-19041-amd64.cab.
+Не храните пакет, распакованные файлы выпуска или личные ключи в Git.
+
+```bash
+python3 scripts/repair_145fc2d/classroom.py /path/to/88c90d4 \
+  /path/to/tools/OpenSSH-Server-19041-amd64.cab "$(git rev-parse HEAD)" /path/to/new-release --test
+```
+
+Сборка проверяет пять исходных SHA-256 и CAB, обновляет обе копии модулей,
+пересчитывает длины и SHA-256 и заново извлекает вложенные архивы.
+Проверки PowerShell используют подмену API. Публикация через
+`vm/proxmox/publication/publish-windows-release.sh` требует всех инструментов
+из `vm/proxmox/windows-release-tools.tsv`. Одновременно обновите контроллер, TUI,
+режим шлюза и [правила Wazuh](wazuh.md). Перед переключением проверьте отсутствие
+действующих допусков и сохраните базу и конфигурацию. Проверяйте оба CMD,
+загрузку CAB и версию контроллера до снятия прежних файлов с публикации.
+
+[Порядок работы преподавателя и ограничения проверки](../../docs/guest-policy-2026-12-22.md).

@@ -24,6 +24,11 @@ from exam_controller.contracts.constants import (
     UTC_MILLIS,
     UUID,
     VERSION,
+    WPR_SUMMARY_DIGEST,
+    WPR_SUMMARY_MAX_COUNTER,
+    WPR_SUMMARY_RUN_ID,
+    WPR_SUMMARY_STOP_REASONS,
+    WPR_SUMMARY_UTC,
 )
 from exam_controller.contracts.errors import RequestError
 
@@ -70,6 +75,60 @@ def valid_utc(value):
     except ValueError:
         return False
     return True
+
+
+def valid_wpr_utc(value):
+    if not valid_code(WPR_SUMMARY_UTC, value):
+        return False
+    try:
+        datetime.fromisoformat(value[:19])
+    except ValueError:
+        return False
+    return True
+
+
+def parse_wpr_summary(payload):
+    try:
+        report = json.loads(payload.decode("utf-8"), object_pairs_hook=unique_keys)
+    except (ValueError, RecursionError) as error:
+        raise RequestError("invalid-json") from error
+    if not isinstance(report, dict) or report.keys() != {
+        "schemaVersion", "deviceId", "examId", "revision", "runId", "bootUtc",
+        "startedUtc", "status", "stopReason", "seconds", "etlBytes", "etlSha256",
+        "eventsLost", "eventsDropped",
+    }:
+        raise RequestError("invalid-wpr-summary")
+    if (
+        type(report["schemaVersion"]) is not int
+        or report["schemaVersion"] != 1
+        or not valid_code(IDENTIFIER, report["deviceId"])
+        or not valid_code(IDENTIFIER, report["examId"])
+        or type(report["revision"]) is not int
+        or not 1 <= report["revision"] <= MAX_REVISION
+        or not valid_code(WPR_SUMMARY_RUN_ID, report["runId"])
+        or not valid_wpr_utc(report["bootUtc"])
+        or report["status"] not in ("closed", "error")
+        or report["stopReason"] not in WPR_SUMMARY_STOP_REASONS
+    ):
+        raise RequestError("invalid-wpr-summary")
+    started = report["startedUtc"]
+    seconds = report["seconds"]
+    size = report["etlBytes"]
+    checksum = report["etlSha256"]
+    if (
+        (started is not None and not valid_wpr_utc(started))
+        or (seconds is not None and (type(seconds) is not int or not 0 <= seconds <= 86400))
+        or (size is not None and (type(size) is not int or not 1 <= size <= WPR_SUMMARY_MAX_COUNTER))
+        or (checksum is not None and not valid_code(WPR_SUMMARY_DIGEST, checksum))
+        or any(
+            value is not None
+            and (type(value) is not int or not 0 <= value <= WPR_SUMMARY_MAX_COUNTER)
+            for value in (report["eventsLost"], report["eventsDropped"])
+        )
+        or (report["status"] == "closed" and None in (started, seconds, size, checksum))
+    ):
+        raise RequestError("invalid-wpr-summary")
+    return report
 
 
 def parse_readiness(obj, revision):
@@ -143,7 +202,7 @@ def parse_alert(obj):
 def parse_client(obj, readiness):
     required = {"installation", "guestState", "alert"}
     if not isinstance(obj, dict) or not required <= obj.keys() <= required | {
-        "support"
+        "support", "networkPhase"
     }:
         raise RequestError("invalid-client-report")
     install = obj["installation"]
@@ -165,6 +224,12 @@ def parse_client(obj, readiness):
         raise RequestError("invalid-guest-observation")
     if obj["alert"] is not None:
         parse_alert(obj["alert"])
+    if "networkPhase" in obj and (
+        obj["networkPhase"] not in ("login", "work")
+        or state != "present"
+        or not readiness["machineReady"]
+    ):
+        raise RequestError("invalid-network-phase")
     if "support" in obj:
         support = obj["support"]
         status_fields = {"computerName", "autoLogon", "console"}

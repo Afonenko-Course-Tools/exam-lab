@@ -3,6 +3,7 @@
 from contextlib import closing
 import json
 import sqlite3
+from uuid import uuid4
 from datetime import timedelta
 from exam_controller.contracts import clock
 from exam_controller.exams.alerts import request_acknowledgement
@@ -17,6 +18,7 @@ from exam_controller.contracts.constants import (
     IDENTIFIER,
     READINESS_TIMEOUT,
     SESSION_FIELDS,
+    SELECTED_SCOPE,
     TEACHER_ACTIONS,
 )
 from exam_controller.devices.registry import (
@@ -26,6 +28,7 @@ from exam_controller.devices.registry import (
 )
 from exam_controller.exams.assignments import (
     auto_assign_ready_places,
+    current_selected_window,
     exam_window,
     group_assign,
 )
@@ -47,13 +50,14 @@ from exam_controller.exams.sessions import (
     selected_guest,
     submission_for_place,
     verified_lti,
+    network_work_acknowledged,
 )
 from exam_controller.persistence.database import connect
 from exam_controller.presentation.readiness import teacher_snapshot
 
 
 def teacher_dispatch(
-    db_path, owner_uid, expected_version, uid, request, *, automatic_lti_exams=()
+    db_path, owner_uid, expected_version, uid, request, *, automatic_lti_exams=(), selected_lti=False
 ):
     if not isinstance(request, dict):
         raise ValueError("Недопустимая команда TUI")
@@ -77,14 +81,43 @@ def teacher_dispatch(
     exam_id, version = request["examId"], request["version"]
     if exam_id.startswith(FILE_TRACE_EXAM_PREFIX) and uid != owner_uid:
         raise PermissionError("Файловая диагностика доступна владельцу")
-    automatic_lti = exam_id in automatic_lti_exams
+    selected = exam_id == SELECTED_SCOPE or exam_id.startswith(SELECTED_SCOPE + "-")
+    automatic_lti = selected or exam_id in automatic_lti_exams
     if automatic_lti and action in ("bind", "move"):
         raise ValueError("Для этого экзамена ФИО поступают из Moodle через LTI")
     read_only = action in ("list", "details")
     try:
         with closing(connect(db_path, read_only=read_only)) as db, db:
             db.execute("BEGIN" if read_only else "BEGIN IMMEDIATE")
-            return teacher_command(
+            now = clock.utc_now()
+            initial = exam_id == SELECTED_SCOPE
+            if selected:
+                current = current_selected_window(db, now)
+                if action == "list" and initial:
+                    exam_id = current or SELECTED_SCOPE
+                elif current != (None if initial else exam_id):
+                    raise ValueError("Назначения изменились. Обновите панель")
+                if action == "start-exam" or request.get("devices") == "*":
+                    raise ValueError("Отметьте нужные ПК и нажмите E")
+                if action == "exam":
+                    if not selected_lti:
+                        raise ValueError("На контроллере не настроена выдача сертификатов LTI")
+                    if initial:
+                        if any(
+                            exam_window(db, row["exam_id"], now)["state"] == "active"
+                            for row in db.execute(
+                                "SELECT exam_id FROM exam_windows WHERE auto_version IS NOT NULL"
+                            )
+                        ):
+                            raise ValueError("Закройте действующий автоматический допуск")
+                        exam_id = f"{SELECTED_SCOPE}-{uuid4().hex}"
+                        open_window(db, exam_id, now, None)
+                        db.execute("INSERT INTO selected_exam_windows VALUES (?)", (exam_id,))
+                elif initial and action not in ("list", "details"):
+                    raise ValueError("Сначала назначьте экзаменационный режим")
+            elif action == "start-exam" and automatic_lti and current_selected_window(db, now):
+                raise ValueError("Сначала завершите работу с выбранными ПК")
+            result = teacher_command(
                 db,
                 uid,
                 owner_uid,
@@ -92,11 +125,28 @@ def teacher_dispatch(
                 version,
                 action,
                 request,
-                clock.utc_now(),
+                now,
                 automatic_lti=automatic_lti,
             )
+            if initial and action == "list":
+                result["selectedId"] = exam_id
+            if initial and action == "exam":
+                if not any(row["status"] == "pending" for row in result):
+                    db.rollback()
+                    exam_id = SELECTED_SCOPE
+                return {"selectedId": exam_id, "results": result}
+            return result
     except sqlite3.Error:
         raise ValueError("База контроллера недоступна") from None
+
+
+def open_window(db, exam_id, now, auto_version):
+    db.execute(
+        """INSERT OR IGNORE INTO exam_windows
+           (exam_id, started_utc, ends_utc, ended_utc, auto_version)
+           VALUES (?, ?, ?, NULL, ?)""",
+        (exam_id, iso_utc(now), iso_utc(now + timedelta(minutes=200)), auto_version),
+    )
 
 
 def teacher_command(
@@ -104,15 +154,7 @@ def teacher_command(
 ):
     if action in ("start-exam", "end-exam"):
         if action == "start-exam":
-            db.execute(
-                "INSERT OR IGNORE INTO exam_windows (exam_id, started_utc, ends_utc, ended_utc, auto_version) VALUES (?, ?, ?, NULL, ?)",
-                (
-                    exam_id,
-                    iso_utc(now),
-                    iso_utc(now + timedelta(minutes=200)),
-                    version if automatic_lti else None,
-                ),
-            )
+            open_window(db, exam_id, now, version if automatic_lti else None)
             if automatic_lti:
                 db.execute(
                     "UPDATE exam_windows SET auto_version = COALESCE(auto_version, ?) WHERE exam_id = ?",
@@ -260,6 +302,8 @@ def teacher_command(
         raise ValueError("Сначала укажите студента на этом месте")
     if action == "guest":
         observation = selected_guest(db, device, exam_id, target, now)
+        if observation.get("networkWorkStarted") and not network_work_acknowledged(db, device_id, observation, now):
+            raise ValueError("Ожидается подтверждение закрытия Moodle на ПК")
         if binding is not None and binding["closed"]:
             raise ValueError("Сеанс Guest уже завершён")
         if request["checks"] != ["file", "project", "wazuh"]:
@@ -285,6 +329,8 @@ def teacher_command(
     )
     if not after_exit:
         selected_guest(db, device, exam_id, target, now)
+        if observation.get("networkWorkStarted") and not network_work_acknowledged(db, device_id, observation, now):
+            raise ValueError("Ожидается подтверждение закрытия Moodle на ПК")
         snapshot = device_status(db, device, now, READINESS_TIMEOUT)
         if (binding is not None and binding["closed"]) or not snapshot["readiness"][
             "guestReady"

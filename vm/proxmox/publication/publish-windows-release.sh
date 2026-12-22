@@ -13,7 +13,7 @@ fi
 
 release_dir=$1
 tools_dir=$2
-manifest=$(dirname -- "${BASH_SOURCE[0]}")/windows-release-tools.tsv
+manifest=$script_dir/../windows-release-tools.tsv
 destination=/srv/exam-lab-release
 umask 022
 

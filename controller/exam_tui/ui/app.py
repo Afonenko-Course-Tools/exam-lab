@@ -37,6 +37,8 @@ from exam_tui.presentation.labels import (
     RED,
     REGULAR_LABEL,
     SESSION_FIELDS,
+    SELECTED_SCOPE,
+    SELECTED_HELP,
     YELLOW,
 )
 from exam_tui.presentation.places import (
@@ -146,6 +148,10 @@ class ExamTUI(App):
         return self.scope.exam_id == self.file_trace_exam
 
     @property
+    def selected_mode(self):
+        return self.args.exam == SELECTED_SCOPE and not self.file_trace_active
+
+    @property
     def manual_placement(self):
         return self.owner and (self.file_trace_active or self.manual_pilot)
 
@@ -165,7 +171,9 @@ class ExamTUI(App):
     def update_layout(self):
         compact = self.terminal_width < 72
         self.screen_stack[0].set_class(compact, "compact")
-        if compact:
+        if self.selected_mode:
+            hints = "Пробел Выбор  E Экзамен  N Обычный  X Конец  F1 Справка"
+        elif compact:
             hints = "↑↓ Место  Enter Меню  S Старт  X Конец  F1 Справка  Q Выйти"
         else:
             hints = "↑↓ Место  Enter Действия  S Старт  X Конец допуска  R Обновить  Q Выйти"
@@ -190,7 +198,10 @@ class ExamTUI(App):
         self.refreshing = True
         scope = self.scope
         try:
-            summary = await self.request(scope, "list")
+            lookup = ExamScope(SELECTED_SCOPE) if self.selected_mode else scope
+            summary = await self.request(lookup, "list")
+            if lookup.exam_id == SELECTED_SCOPE and not summary.get("selectedId"):
+                raise ValueError("Обновите контроллер для назначения по выбору ПК")
         except (OSError, ValueError) as error:
             if scope != self.scope:
                 return
@@ -202,6 +213,11 @@ class ExamTUI(App):
         else:
             if scope != self.scope:
                 return
+            if self.selected_mode and summary["selectedId"] != scope.exam_id:
+                if isinstance(self.screen, Dialog):
+                    self.screen.dismiss(None)
+                self.select_exam(summary["selectedId"])
+                scope = self.scope
             self.owner = summary["owner"]
             self.exam_window = summary.get("examWindow")
             if self.file_trace_active and not self.owner:
@@ -235,8 +251,7 @@ class ExamTUI(App):
         self.updated = None
         self.connected = False
         self.notice("")
-        self.render_table()
-        self.update_summary()
+        self.update_layout()
         if not self.refreshing:
             self.reload()
 
@@ -263,7 +278,8 @@ class ExamTUI(App):
         banner = Text("Экзаменационные места", style=f"bold {HEADING}")
         if self.manual_placement:
             banner.append("  ·  Ручная проба", f"bold {YELLOW}")
-        banner.append(f"  {self.scope.exam_id} · {self.args.version[:12]}")
+        label = "Выбранные ПК" if self.selected_mode else self.scope.exam_id
+        banner.append(f"  {label} · {self.args.version[:12]}")
         if self.owner:
             banner.append("  ·  Владелец", f"bold {GREEN}")
         window = self.exam_window
@@ -282,8 +298,9 @@ class ExamTUI(App):
             elif window["state"] == "ended":
                 banner.append(" · Допуск завершён", YELLOW)
             else:
-                banner.append(" · S Начать 200 минут", CYAN)
+                banner.append(" · E Назначить на 200 минут" if self.selected_mode else " · S Начать 200 минут", CYAN)
         ready_button = self.query_one("#exam-ready", Button)
+        ready_button.display = not self.selected_mode
         ready_button.label = (
             "Старт 200 мин"
             if not window or window["state"] == "not-started"
@@ -537,12 +554,12 @@ class ExamTUI(App):
             if self.file_trace_exam and self.owner:
                 scope_help = (
                     "\n\nF2  Сменить список экзамена. После смены выберите ПК и отдельно подтвердите назначение."
-                    f"\nОткрытый экзамен {self.scope.exam_id}."
+                    + ("" if self.selected_mode else f"\nОткрытый экзамен {self.scope.exam_id}.")
                 )
             self.push_screen(
                 MessageDialog(
                     "Управление",
-                    f"{HELP}{scope_help}\n\nОжидаемый выпуск {self.args.version}",
+                    f"{SELECTED_HELP if self.selected_mode else HELP}{scope_help}\n\nОжидаемый выпуск {self.args.version}",
                 )
             )
 
@@ -571,6 +588,8 @@ class ExamTUI(App):
             if len(labels) == 1
             else f"Мест выбрано {len(labels)}\n{', '.join(labels)}"
         )
+        if mode == "exam" and self.scope.exam_id == SELECTED_SCOPE:
+            target += "\nОткрыть допуск на 200 минут только для выбранных ПК?"
         fields = {"devices": selection}
         if mode == "normal":
             fields["targets"] = {
@@ -769,6 +788,9 @@ class ExamTUI(App):
             self.notice(str(error), RED)
             self.push_screen(MessageDialog("Действие не подтверждено", str(error)))
         else:
+            if action == "exam" and scope.exam_id == SELECTED_SCOPE:
+                self.scope = scope = ExamScope(result["selectedId"], scope.generation + 1)
+                result = result["results"]
             if action in ("exam", "normal"):
                 group = GroupDialog(
                     action,
@@ -804,6 +826,8 @@ class ExamTUI(App):
         self.active_group = None
 
     def action_exam_window(self, action):
+        if self.selected_mode and (action == "start-exam" or self.scope.exam_id == SELECTED_SCOPE):
+            return
         if (
             self.screen is not self.screen_stack[0]
             or not self.connected
@@ -829,6 +853,8 @@ class ExamTUI(App):
     def on_button_pressed(self, event):
         action = event.button.id
         if action == "exam-ready":
+            if self.selected_mode:
+                return
             if not self.exam_window or self.exam_window["state"] == "not-started":
                 self.action_exam_window("start-exam")
                 return

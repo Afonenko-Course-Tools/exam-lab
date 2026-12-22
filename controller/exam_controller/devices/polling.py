@@ -13,8 +13,25 @@ from exam_controller.devices.registry import (
 )
 from exam_controller.contracts.errors import RequestError
 from exam_controller.exams.assignments import auto_assign_ready_places
+from exam_controller.exams.sessions import campaign_observation, read_campaign_guest
 from exam_controller.contracts.validation import iso_utc
-from exam_controller.devices.readiness import newer_report, record_readiness
+from exam_controller.devices.readiness import newer_report, record_readiness, read_readiness
+
+
+def network_phase(db, device_id, active, now):
+    """Только свежий текущий Guest получает команду сетевой фазы."""
+    observation = campaign_observation(
+        db, device_id, read_campaign_guest(db, device_id), active, now
+    )
+    ready = read_readiness(db, device_id)
+    if (not observation or observation["state"] != "present" or not observation["guestSessionId"]
+            or not ready or not json.loads(ready["observation"])["machineReady"]):
+        return None
+    return {
+        "phase": "work" if observation.get("networkWorkStarted") else "login",
+        "bootUtc": observation["bootUtc"],
+        "guestSessionId": observation["guestSessionId"],
+    }
 
 
 def poll(db, device_id, token, result, readiness=None, client=None):

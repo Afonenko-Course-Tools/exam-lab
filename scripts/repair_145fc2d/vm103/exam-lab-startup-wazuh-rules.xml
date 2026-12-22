@@ -1,0 +1,44 @@
+<group name="exam_lab,exam_lab_startup,">
+  <rule id="110612" level="5">
+    <if_sid>60600</if_sid>
+    <field name="win.system.channel" type="pcre2">^Application$</field>
+    <field name="win.system.providerName" type="pcre2">^ExamLab-Alert$</field>
+    <field name="win.system.eventID" type="pcre2">^6103$</field>
+    <description>Установлена служба во время экзамена ExamLab</description>
+  </rule>
+  <rule id="110613" level="4">
+    <if_sid>60600</if_sid>
+    <field name="win.system.channel" type="pcre2">^Application$</field>
+    <field name="win.system.providerName" type="pcre2">^ExamLab-Alert$</field>
+    <field name="win.system.eventID" type="pcre2">^6104$</field>
+    <description>Изменён тип запуска службы во время экзамена ExamLab</description>
+  </rule>
+  <rule id="110614" level="3">
+    <if_sid>60600</if_sid>
+    <field name="win.system.channel" type="pcre2">^Application$</field>
+    <field name="win.system.providerName" type="pcre2">^ExamLab-Alert$</field>
+    <field name="win.system.eventID" type="pcre2">^6105$</field>
+    <description>Создано задание планировщика во время экзамена ExamLab</description>
+  </rule>
+  <rule id="110615" level="3">
+    <if_sid>60600</if_sid>
+    <field name="win.system.channel" type="pcre2">^Application$</field>
+    <field name="win.system.providerName" type="pcre2">^ExamLab-Alert$</field>
+    <field name="win.system.eventID" type="pcre2">^6106$</field>
+    <description>Изменено задание планировщика во время экзамена ExamLab</description>
+  </rule>
+  <rule id="110616" level="5">
+    <if_sid>60600</if_sid>
+    <field name="win.system.channel" type="pcre2">^Application$</field>
+    <field name="win.system.providerName" type="pcre2">^ExamLab-Alert$</field>
+    <field name="win.system.eventID" type="pcre2">^6107$</field>
+    <description>AppLocker отклонил запуск программы Guest во время экзамена ExamLab</description>
+  </rule>
+  <rule id="110617" level="5">
+    <if_sid>60600</if_sid>
+    <field name="win.system.channel" type="pcre2">^Application$</field>
+    <field name="win.system.providerName" type="pcre2">^ExamLab-Alert$</field>
+    <field name="win.system.eventID" type="pcre2">^6108$</field>
+    <description>AppLocker отклонил запуск MSI или сценария Guest во время экзамена ExamLab</description>
+  </rule>
+</group>

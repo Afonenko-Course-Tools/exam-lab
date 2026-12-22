@@ -23,6 +23,8 @@ from exam_controller.exams.sessions import (
     read_campaign_guest,
     submission_for_place,
     verified_lti,
+    network_work_acknowledged,
+    network_phase_acknowledged,
 )
 
 
@@ -175,8 +177,14 @@ def teacher_snapshot(
         report_status = "offline"
     elif report:
         report_status = report["outcome"]
+    network_pending = bool(observation and observation.get("networkWorkStarted")
+        and not network_work_acknowledged(db, device_id, observation, now))
+    login_pending = bool(observation and observation["state"] == "present"
+        and not observation.get("networkWorkStarted")
+        and not network_phase_acknowledged(db, device_id, observation, now, "login"))
     guest_ready = bool(
         intended_exam
+        and not network_pending
         and (
             place
             if binding is None
@@ -212,6 +220,8 @@ def teacher_snapshot(
         "reportReason": report["reason"] if report else None,
         "machineReady": intended_exam and snapshot["readiness"]["machineReady"],
         "guestReady": guest_ready,
+        "networkPhasePending": network_pending,
+        "networkLoginPending": login_pending,
         "admissionsOpen": exam_window(db, exam_id, now)["state"] == "active"
         if automatic_lti
         or db.execute(

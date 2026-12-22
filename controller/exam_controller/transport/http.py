@@ -11,6 +11,7 @@ import json
 import re
 import secrets
 import sqlite3
+from time import monotonic
 from exam_controller.contracts import clock
 from exam_controller.identity.certificates import (
     issue_guest_certificate,
@@ -38,6 +39,9 @@ from exam_controller.contracts.constants import (
     TEACHER_PATH,
     TEACHER_PROXY_HEADER,
     TEACHER_PROXY_TOKEN,
+    WPR_SUMMARY_BODY_SECONDS,
+    WPR_SUMMARY_MAX_BODY,
+    WPR_SUMMARY_PATH,
 )
 from exam_controller.devices.registry import assignment_boot
 from exam_controller.identity.enrollment import EnrollmentSlot, WazuhEnrollmentError
@@ -46,17 +50,18 @@ from exam_controller.contracts.errors import (
     FileTraceError,
     RequestError,
 )
-from exam_controller.devices.polling import poll
+from exam_controller.devices.polling import poll, network_phase
 from exam_controller.contracts.validation import (
     enrollment_client_allowed,
     parse_poll,
+    parse_wpr_summary,
     unique_keys,
     valid_code,
 )
 from exam_controller.devices.readiness import readiness_snapshots
 from exam_controller.identity.recovery import save_recovery_key
 from exam_controller.persistence.database import connect
-from exam_controller.artifacts.uploads import file_trace_authorized
+from exam_controller.artifacts.uploads import file_trace_authorized, wpr_summary_authorized
 from exam_controller.presentation.readiness import readiness_html
 
 
@@ -73,7 +78,7 @@ class PollHandler(BaseHTTPRequestHandler):
     def log_message(self, _format, *_values):
         pass
 
-    def reply(self, status_code, obj, *, support=False, assignment_boot_utc=None):
+    def reply(self, status_code, obj, *, support=False, assignment_boot_utc=None, guest_network=None):
         body = json.dumps(obj, separators=(",", ":")).encode("utf-8")
         self.send_response(status_code)
         self.send_header("Content-Type", "application/json")
@@ -81,6 +86,10 @@ class PollHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         if assignment_boot_utc:
             self.send_header("X-ExamLab-Assignment-Boot", assignment_boot_utc)
+        if guest_network:
+            self.send_header("X-ExamLab-Network-Phase", guest_network["phase"])
+            self.send_header("X-ExamLab-Network-Boot", guest_network["bootUtc"])
+            self.send_header("X-ExamLab-Network-Guest", guest_network["guestSessionId"])
         if support:
             self.send_header("X-ExamLab-Support", "1")
             self.send_header("X-ExamLab-Admin-Label", "1")
@@ -144,6 +153,9 @@ class PollHandler(BaseHTTPRequestHandler):
         if self.path == FILE_TRACE_PATH:
             self.receive_file_trace()
             return
+        if self.path == WPR_SUMMARY_PATH:
+            self.receive_wpr_summary()
+            return
         if self.path != POLL_PATH:
             self.reply(HTTPStatus.NOT_FOUND, {"error": "not-found"})
             return
@@ -181,6 +193,7 @@ class PollHandler(BaseHTTPRequestHandler):
                     if response["mode"] == "exam"
                     else None
                 )
+                guest_network = network_phase(db, device_id, response, clock.utc_now())
         except RequestError as error:
             self.reply(HTTPStatus.BAD_REQUEST, {"error": str(error)})
         except PermissionError:
@@ -191,7 +204,8 @@ class PollHandler(BaseHTTPRequestHandler):
             )
         else:
             self.reply(
-                HTTPStatus.OK, response, support=True, assignment_boot_utc=bound_boot
+                HTTPStatus.OK, response, support=True, assignment_boot_utc=bound_boot,
+                guest_network=guest_network,
             )
 
     def receive_recovery_key(self):
@@ -374,6 +388,8 @@ class PollHandler(BaseHTTPRequestHandler):
                 self.send_response(result)
                 self.send_header("Cache-Control", "no-store")
                 self.end_headers()
+            elif result == HTTPStatus.ACCEPTED:
+                self.reply(result, {"state": "network-phase-pending"})
             else:
                 self.reply(result, {"error": "lti-binding-unavailable"})
 
@@ -522,6 +538,95 @@ class PollHandler(BaseHTTPRequestHandler):
                 status, answer = (
                     HTTPStatus.SERVICE_UNAVAILABLE,
                     {"error": "file-trace-unavailable"},
+                )
+        try:
+            self.connection.settimeout(5)
+            self.reply(status, answer)
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):
+            pass
+
+    def receive_wpr_summary(self):
+        auth = self.headers.get_all("Authorization", [])
+        bearer = BEARER.fullmatch(auth[0]) if len(auth) == 1 else None
+        if bearer is None:
+            self.reply(HTTPStatus.UNAUTHORIZED, {"error": "invalid-credentials"})
+            return
+        lengths = self.headers.get_all("Content-Length", [])
+        if (
+            len(lengths) != 1
+            or not re.fullmatch(r"[0-9]{1,12}", lengths[0])
+            or "Transfer-Encoding" in self.headers
+        ):
+            self.reply(HTTPStatus.BAD_REQUEST, {"error": "invalid-content-length"})
+            return
+        length = int(lengths[0])
+        if length > WPR_SUMMARY_MAX_BODY:
+            self.reply(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": "body-too-large"})
+            return
+        if (
+            len(self.headers.get_all("Content-Type", [])) != 1
+            or self.headers.get_content_type() != "application/json"
+        ):
+            self.reply(
+                HTTPStatus.UNSUPPORTED_MEDIA_TYPE, {"error": "invalid-content-type"}
+            )
+            return
+        try:
+            store = getattr(self.server, "wpr_summary_store", None)
+            if store is None or not store.available():
+                self.reply(HTTPStatus.NOT_FOUND, {"error": "not-found"})
+                return
+
+            deadline = monotonic() + WPR_SUMMARY_BODY_SECONDS
+            body = bytearray()
+            while len(body) < length:
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    raise TimeoutError
+                self.connection.settimeout(remaining)
+                chunk = self.rfile.read1(length - len(body))
+                if not chunk:
+                    raise RequestError("incomplete-body")
+                body.extend(chunk)
+            body = bytes(body)
+            report = parse_wpr_summary(body)
+            with closing(connect(self.server.db_path, read_only=True)) as db:
+                try:
+                    allowed = wpr_summary_authorized(db, report, bearer[1])
+                except PermissionError:
+                    self.connection.settimeout(5)
+                    self.reply(HTTPStatus.UNAUTHORIZED, {"error": "invalid-credentials"})
+                    return
+            if allowed:
+                status, answer = store.save(report, body)
+            else:
+                status, answer = (
+                    HTTPStatus.FORBIDDEN,
+                    {"error": "wpr-summary-assignment-required"},
+                )
+        except RequestError as error:
+            status, answer = HTTPStatus.BAD_REQUEST, {"error": str(error)}
+        except TimeoutError:
+            status, answer = HTTPStatus.REQUEST_TIMEOUT, {"error": "wpr-summary-timeout"}
+        except FileExistsError:
+            status, answer = HTTPStatus.CONFLICT, {"error": "wpr-summary-conflict"}
+        except sqlite3.Error:
+            status, answer = (
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                {"error": "database-unavailable"},
+            )
+        except (BrokenPipeError, ConnectionResetError):
+            return
+        except (OSError, ValueError) as error:
+            if isinstance(error, OSError) and error.errno in (errno.ENOSPC, errno.EDQUOT):
+                status, answer = (
+                    HTTPStatus.INSUFFICIENT_STORAGE,
+                    {"error": "wpr-summary-capacity"},
+                )
+            else:
+                status, answer = (
+                    HTTPStatus.SERVICE_UNAVAILABLE,
+                    {"error": "wpr-summary-unavailable"},
                 )
         try:
             self.connection.settimeout(5)

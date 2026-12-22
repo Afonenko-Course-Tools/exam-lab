@@ -24,6 +24,7 @@ from exam_controller.contracts.constants import (
     READINESS_TIMEOUT,
     RECOVERY_KEY_ID,
     VERSION,
+    SELECTED_SCOPE,
 )
 from exam_controller.devices.registry import assign, register
 from exam_controller.identity.enrollment import (
@@ -50,7 +51,7 @@ from exam_controller.persistence.database import (
     read_teacher_proxy_token,
 )
 from exam_controller.application.teacher import teacher_dispatch
-from exam_controller.artifacts.uploads import DiagnosticStore, FileTraceStore
+from exam_controller.artifacts.uploads import DiagnosticStore, FileTraceStore, WprSummaryStore
 from exam_controller.presentation.readiness import readiness_table
 
 
@@ -178,23 +179,19 @@ def main():
         )
     if (
         command == "serve"
-        and args.automatic_lti_exam
+        and (args.automatic_lti_exam or args.lti_issuer_directory)
         and (
             not args.teacher_socket
             or not args.lti_binding_token_file
             or any(
                 not valid_code(IDENTIFIER, exam_id)
-                or exam_id.startswith(FILE_TRACE_EXAM_PREFIX)
+                or exam_id.startswith((FILE_TRACE_EXAM_PREFIX, SELECTED_SCOPE))
                 for exam_id in args.automatic_lti_exam
             )
         )
     ):
         parser.error(
             "Для автоматического LTI задайте допустимый экзамен, сокет TUI и файл токена LTI"
-        )
-    if command == "serve" and args.lti_issuer_directory and not args.automatic_lti_exam:
-        parser.error(
-            "Выдачу сертификатов включают только для явно настроенного автоматического экзамена"
         )
     if hasattr(args, "device_id") and not valid_code(IDENTIFIER, args.device_id):
         parser.error("Недопустимый идентификатор устройства")
@@ -204,6 +201,7 @@ def main():
         parser.error("Требуется идентификатор тестового устройства")
     if command == "assign" and (
         (args.mode == "exam" and not valid_code(IDENTIFIER, args.exam_id))
+        or (args.exam_id and args.exam_id.startswith(SELECTED_SCOPE))
         or (args.mode == "normal" and args.exam_id is not None)
     ):
         parser.error(
@@ -336,6 +334,7 @@ def main():
                         uid,
                         request,
                         automatic_lti_exams=args.automatic_lti_exam,
+                        selected_lti=lti_issuer is not None,
                     ),
                 )
             with (
@@ -350,6 +349,7 @@ def main():
                 server.recovery_key_id = args.recovery_key_id
                 server.diagnostics_store = DiagnosticStore(path.parent / "diagnostics")
                 server.file_trace_store = FileTraceStore(path.parent / "file-traces")
+                server.wpr_summary_store = WprSummaryStore(path.parent / "wpr-summaries")
                 server.teacher_proxy_token = teacher_proxy_token
                 server.serve_forever()
         else:

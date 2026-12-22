@@ -59,8 +59,8 @@ def place_title(row, *, manual=False):
     student = place_student(row, manual=manual)
     if not student:
         return device
-    source = f" · {MANUAL_STUDENT}" if row.get("sessionStudentSource") != "lti" else ""
-    return f"{device}{source} · {student}"
+    label = "Привязка Guest" if row.get("sessionStudentSource") == "lti" else MANUAL_STUDENT
+    return f"{device}\n{label} · {student}"
 
 
 def visible_report(value):
@@ -148,6 +148,10 @@ def place_guidance(row, exam_id, *, brief=False, owner=False, manual=False):
             "Дождаться выхода", "Дождитесь подтверждения выхода Guest.", YELLOW
         )
     student = place_student(row, manual=manual)
+    if row.get("networkPhasePending") and row["guestState"] == "present":
+        return label("Закрытие Moodle", "ПК закрывает Moodle и подтверждает доступ только к PrairieLearn.", YELLOW)
+    if row.get("networkLoginPending"):
+        return label("Подготовка сети", "ПК подтверждает доступ к Moodle для текущего Guest.", YELLOW)
     if row.get("admissionsOpen") is False and row["machineReady"]:
         if (
             row["guestState"] == "present"

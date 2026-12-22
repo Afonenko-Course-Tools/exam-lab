@@ -64,6 +64,26 @@ def ended_guest_matches(observation, target):
     )
 
 
+def network_phase_acknowledged(db, device_id, observation, now, phase):
+    """Свежий ActiveStore readback того же назначения, загрузки и Guest."""
+    active = current_assignment(db, device_id)
+    current = campaign_observation(db, device_id, observation, active, now)
+    row = read_readiness(db, device_id)
+    latest = json.loads(row["observation"]) if row else None
+    return bool(
+        current
+        and current["examId"] == active["examId"]
+        and current["state"] == "present"
+        and current["guestSessionId"]
+        and current.get("networkPhase") == phase
+        and latest and latest["machineReady"]
+    )
+
+
+def network_work_acknowledged(db, device_id, observation, now):
+    return network_phase_acknowledged(db, device_id, observation, now, "work")
+
+
 def get_lti_binding(db, observation):
     cert_id = observation.get("ltiCertId") if observation else None
     if cert_id:

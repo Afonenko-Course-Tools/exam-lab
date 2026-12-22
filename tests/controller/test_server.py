@@ -189,11 +189,15 @@ class ControllerTest(unittest.TestCase):
             "action": action, "examId": exam_id, "version": "test-release", **fields,
         }, automatic_lti_exams=automatic_lti_exams)
 
-    def observe_guest(self, clock, report, target, guest_state, *, device_id="pc-01", token=None):
+    def observe_guest(self, clock, report, target, guest_state, *, device_id="pc-01", token=None, network_phase="work"):
+        # Эта фикстура подтверждает эффективную фазу Windows; pending проверяется отдельно.
+        client = {"guestState": guest_state, "installation": None, "alert": None}
+        if guest_state == "present" and network_phase is not None:
+            client["networkPhase"] = network_phase
         response = self.poll(report, device_id=device_id, token=token, readiness={
             **target, "guestSessionId": None if guest_state == "absent" else target["guestSessionId"],
             "machineReady": True, "observedUtc": iso_utc(clock.return_value),
-        }, client={"guestState": guest_state, "installation": None, "alert": None})
+        }, client=client)
         self.assertEqual(200, response[0])
 
     def test_owner_support_and_recovery_use_authenticated_fresh_status(self):
@@ -305,14 +309,32 @@ class ControllerTest(unittest.TestCase):
     def post_lti(self, payload, token="d" * 64):
         return self.send(json.dumps(payload), token, path=LTI_BINDING_PATH)[0]
 
-    @unittest.skipUnless(find_spec("cryptography") is not None, "Optional Guest CA requires cryptography")
-    def test_guest_certificate_is_scoped_idempotent_and_client_only(self):
+    def test_lti_handoff_waits_for_fresh_same_guest_work_ack(self):
+        self.server.lti_binding_token = "d" * 64
+        clock = self.clock("2026-11-24T17:00:15.000Z")
+        report, first, second, token = self.lti_seats(clock)
+        clock.return_value += timedelta(seconds=1)
+        self.observe_guest(clock, report, first, "present", network_phase="login")
+        cert_id = self.lti_certificate(first, "01")
+        payload = self.lti_payload(cert_id, "a", "Студент Moodle")
+        self.assertEqual(202, self.post_lti(payload))
+        status, body = self.send(json.dumps(payload), "d" * 64, path=LTI_BINDING_PATH)
+        self.assertEqual((202, {"state": "network-phase-pending"}), (status, body))
+        self.assertTrue(self.teacher("details", deviceId="pc-01")["networkPhasePending"])
+        # Работа другого места и повтор старого timestamp не подтверждают этот Guest.
+        self.observe_guest(clock, report, second, "present", device_id="pc-02", token=token)
+        self.observe_guest(clock, report, first, "present")
+        self.assertEqual(202, self.post_lti(payload))
+        clock.return_value += timedelta(seconds=1)
+        self.observe_guest(clock, report, first, "present")
+        self.assertEqual(204, self.post_lti(payload))
+        self.assertFalse(self.teacher("details", deviceId="pc-01")["networkPhasePending"])
+
+    def guest_issuer_fixture(self, clock):
         from cryptography import x509
         from cryptography.hazmat.primitives import hashes, serialization
         from cryptography.hazmat.primitives.asymmetric import rsa
 
-        clock = self.clock("2026-11-24T17:00:15.000Z")
-        report, first, second, second_token = self.lti_seats(clock)
         ca_path = self.path.parent / "issuer"
         ca_path.mkdir(mode=0o700)
         ca_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
@@ -341,6 +363,61 @@ class ControllerTest(unittest.TestCase):
                     .sign(key, hashes.SHA256()).public_bytes(serialization.Encoding.PEM).decode("ascii"))
 
         guest_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        return ca_path, ca, make_csr, guest_key
+
+    @unittest.skipUnless(find_spec("cryptography") is not None, "Optional Guest CA requires cryptography")
+    def test_selected_gateway_uses_only_alias_and_controller_issued_certificate(self):
+        clock = self.clock("2026-11-24T17:00:15.000Z")
+        now = iso_utc(clock.return_value)
+        boot = "2026-11-24T17:00:00.000Z"
+        report = {"revision": 1, "examId": None, "mode": "normal", "outcome": "applied",
+                  "reason": None, "fullReady": False, "observedUtc": now}
+        readiness = {"revision": 1, "bootUtc": boot, "guestSessionId": None,
+                     "observedUtc": now, "machineReady": False}
+        client = {"installation": {"version": "test-release", "completedUtc": boot},
+                  "guestState": "absent", "alert": None, "support": {
+                      "computerName": "PC-01", "console": "guest-absent",
+                      "autoLogon": "disabled", "usersSignedOut": True}}
+        self.assertEqual(200, self.poll(report, readiness=readiness, client=client)[0])
+        alias = "strict-selected"
+        start = teacher_dispatch(self.path, 10, "test-release", 20, {
+            "action": "exam", "examId": alias, "version": "test-release", "devices": ["pc-01"],
+        }, selected_lti=True)
+        scope = start["selectedId"]
+        self.assertNotEqual(alias, scope)
+        target = {"revision": 2, "bootUtc": boot, "guestSessionId": "guest-a"}
+        current = {**report, "examId": scope, "revision": 2, "mode": "exam",
+                   "outcome": "source-applied", "reason": "machine-policies-only"}
+        clock.return_value += timedelta(seconds=1)
+        self.observe_guest(clock, current, target, "present")
+        ca_path, _, make_csr, guest_key = self.guest_issuer_fixture(clock)
+        self.server.lti_issuer = GuestCertificateIssuer(ca_path)
+        self.server.automatic_lti_exams = set()
+        self.server.lti_binding_token = "d" * 64
+        request = {"deviceId": "pc-01", "examId": scope, **target, "csr": make_csr(guest_key)}
+        self.assertEqual(200, self.send(json.dumps(request), self.token, path=LTI_CERTIFICATE_PATH)[0])
+        with closing(connect(self.path)) as db, db:
+            issued = db.execute("SELECT * FROM lti_issued_certificates").fetchone()
+            db.execute("DELETE FROM lti_issued_certificates")
+        claim = {**self.lti_payload(issued["cert_id"], "a", "Студент Moodle"), "examId": alias}
+        self.assertEqual(409, self.post_lti(claim))
+        with closing(connect(self.path)) as db, db:
+            db.execute("INSERT INTO lti_issued_certificates VALUES (?, ?, ?, ?)", tuple(issued))
+        for wrong in (scope, "strict-selected-other", "exam-a"):
+            self.assertEqual(409, self.post_lti({**claim, "examId": wrong}))
+        self.assertEqual(204, self.post_lti(claim))
+        self.assertEqual("Студент Moodle", self.teacher("details", exam_id=scope, deviceId="pc-01")["sessionStudent"])
+        self.teacher("end-exam", exam_id=scope)
+        self.assertEqual(409, self.post_lti(claim))
+
+    @unittest.skipUnless(find_spec("cryptography") is not None, "Optional Guest CA requires cryptography")
+    def test_guest_certificate_is_scoped_idempotent_and_client_only(self):
+        from cryptography import x509
+        from cryptography.hazmat.primitives.asymmetric import rsa
+
+        clock = self.clock("2026-11-24T17:00:15.000Z")
+        report, first, second, second_token = self.lti_seats(clock)
+        ca_path, ca, make_csr, guest_key = self.guest_issuer_fixture(clock)
         request = {"deviceId": "pc-01", "examId": "exam-a", **first, "csr": make_csr(guest_key)}
 
         def send(request_body, token=self.token):
@@ -423,6 +500,7 @@ class ControllerTest(unittest.TestCase):
         self.assertEqual(401, self.post_lti(a, self.token))
         self.assertEqual(400, self.post_lti({**a, "deviceId": "pc-02"}))
         self.assertEqual(409, self.post_lti({**a, "examId": "exam-b"}))
+        self.assertEqual(409, self.post_lti({**a, "examId": "strict-selected"}))
         self.assertEqual(409, self.post_lti({**a, "certId": "b" * 64 + ":01"}))
         self.assertEqual(204, self.post_lti(a))
         self.assertEqual(204, self.post_lti({**a, "student": "Повтор не меняет имя"}))

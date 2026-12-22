@@ -1,0 +1,1450 @@
+diff --git a/bootstrap/setup/ExamLabInventory.ps1 b/bootstrap/setup/ExamLabInventory.ps1
+index bc3fba7..cd311da 100644
+--- a/bootstrap/setup/ExamLabInventory.ps1
++++ b/bootstrap/setup/ExamLabInventory.ps1
+@@ -550,14 +550,21 @@ $apps = Get-GuestApplicationInventory
+ $apps | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $report 'guest-applications.json') -Encoding UTF8
+-$policySource = if ($apps.profile -eq 'seat') { 'профиль места' } else { 'типовой список, требуется сверка' }
+-$lines += '', '[Программы Guest]',
+-    "Прогноз по путям для Guest ($policySource). Процессы не останавливались.",
+-    "Разрешено $($apps.counts.allow), служебных $($apps.counts.helper), ожидаем завершения входа $($apps.counts.wait), кандидатов на закрытие $($apps.counts.close), требуют разбора $($apps.counts.review).",
+-    "Обследование неполное — $(YesNo $apps.incomplete). Сеансы и системный автозапуск в guest-applications.json."
+-foreach ($group in 'close','review') {
+-    $names=@($apps.applications | Where-Object decision -eq $group | Select-Object -ExpandProperty image -Unique -First 12)
+-    if ($names.Count) {
+-        $action=if ($group -eq 'close') { 'К закрытию' } else { 'Для разбора' }
+-        $lines += "$action — $($names -join ', ')."
+-    }
++$lines += '', '[Автозапуск и службы]',
++    "Общих записей и элементов шаблона для проверки — $($apps.sharedReview). Системных кандидатов по пути — $($apps.counts.systemCandidate).",
++    "Служб с автоматическим запуском — $($apps.services.auto), работающих — $($apps.services.running), для разбора — $($apps.services.review).",
++    "Записей для разбора по всем источникам без процессов — $($apps.startupReview). Неполное обследование — $(YesNo $apps.incomplete).",
++    'Проверены Run, RunOnce и Policies для машины и загруженных профилей, стандартные папки автозапуска, действия задач при загрузке, входе и смене сеанса.',
++    'Реестры незагруженных пользователей не подключались. Ярлыки не открывались. Подробности в guest-applications.json.'
++foreach ($source in $apps.sources.Keys) {
++    $rows=@($apps.applications | Where-Object { $_.source -eq $source -and $_.decision -eq 'review' })
++    $optional=@($apps.applications | Where-Object { $_.source -eq $source -and $_.decision -eq 'close' } | Select-Object -ExpandProperty image -Unique)
++    $labels=@($rows | Select-Object -ExpandProperty image -Unique -First 12)
++    $lines += "$source — записей $($apps.sources[$source])."
++    if ($optional.Count) { $lines += "Автоматическая проверка подписи и закрытие только у Guest при подготовке — $($optional -join ', ')." }
++    if ($labels.Count) { $lines += "Для разбора — $($labels -join ', ')." }
+ }
++if ($apps.issues.Count) { $lines += "Замечания — $($apps.issues -join ', ')." }
++$lines += '', '[Программы Guest]',
++    'Прогноз по текущим рабочим столам. Процессы и службы не останавливались. Проверка не подтверждает вход Guest.',
++    "Совпадений со списком EXE — $($apps.counts.allow), вспомогательных — $($apps.counts.helper), ожидаем завершения входа — $($apps.counts.wait).",
++    'Приложение из списка разрешённых EXE не получает автоматического разрешения на запуск с параметрами при входе.'
+ $sourceStatus | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $raw 'source-status.json') -Encoding UTF8
+diff --git a/bootstrap/setup/bootstrap/modules/Cache.ps1 b/bootstrap/setup/bootstrap/modules/Cache.ps1
+index 4e0496b..ae5898e 100644
+--- a/bootstrap/setup/bootstrap/modules/Cache.ps1
++++ b/bootstrap/setup/bootstrap/modules/Cache.ps1
+@@ -105,2 +105,5 @@ function Get-ReleasePlan($Check, [bool]$RuntimeReady) {
+         'gradle-9.8.2-bin.zip', 'gradle-exam-cache.zip') + $plannedFiles
++    if ([Environment]::OSVersion.Version.Build -in (19041..19045) -and [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString() -eq 'X64') {
++        $requiredTools += 'OpenSSH-Server-19041-amd64.cab'
++    }
+     $artifacts = @($installer, $bundle)
+diff --git a/bootstrap/setup/bootstrap/modules/Diagnostics.ps1 b/bootstrap/setup/bootstrap/modules/Diagnostics.ps1
+index ef844b1..cfd7378 100644
+--- a/bootstrap/setup/bootstrap/modules/Diagnostics.ps1
++++ b/bootstrap/setup/bootstrap/modules/Diagnostics.ps1
+@@ -76,2 +76,17 @@ function Get-ExamLabApplyIssues([string]$Report, [int]$ExitCode, [ref]$RepairPla
+
++function Get-ExamLabStartupSummary([string]$Report) {
++    try {
++        $file = Join-Path $Report 'guest-applications.json'
++        $data = [IO.File]::ReadAllText($file) | ConvertFrom-Json -ErrorAction Stop
++        if ($data.schema -ne 2 -or $data.requiresReview -isnot [bool]) { throw 'schema' }
++        if ($data.requiresReview) {
++            $status = if ($data.incomplete) { 'источники прочитаны не полностью' } else { 'требуется разбор' }
++            $extra = if ($data.PSObject.Properties['sharedReview'] -and $data.sharedReview -gt 0) {
++                " Общих записей вне белого списка — $($data.sharedReview). До разбора строгий допуск не подтверждён."
++            } else { '' }
++            "Автозапуск и службы — $status. Записей для разбора — $($data.startupReview).$extra См. inventory.txt и guest-applications.json. Вход Guest не проверялся."
++        }
++    } catch { 'Отчёт автозапуска отсутствует или повреждён. Готовность Guest не подтверждена.' }
++}
++
+ function Write-ExamLabFinalResult([string]$Action, [int]$ExitCode, [string]$Release,
+@@ -99,13 +114,3 @@ function Write-ExamLabFinalResult([string]$Action, [int]$ExitCode, [string]$Rele
+             $color = 'Yellow'
+-            $detail = 'Готовность к строгому экзамену не подтверждена.'
+-            try {
+-                $verification = [IO.File]::ReadAllText((Join-Path $Directory 'report/verification.json')) | ConvertFrom-Json
+-                $detail = switch ($verification.StrictSeatProfile) {
+-                    'Absent' { 'Нет strict-seat.json. Для строгого экзамена нужен профиль этого ПК.' }
+-                    'AllowsSideIdea' { 'Профиль Guest разрешает запуск из каталога iDeb. Проверьте AllowedExe до экзамена.' }
+-                    'PresentNotTested' { 'Профиль strict-seat.json найден. Его применение в Guest ещё не проверено.' }
+-                    default { $detail }
+-                }
+-            } catch { }
+-            $next += " $detail"
++            $next += ' План Guest рассчитан автоматически. Вход не проверялся.'
+         }
+@@ -170,2 +175,13 @@ function Write-ExamLabFinalResult([string]$Action, [int]$ExitCode, [string]$Rele
+     }
++    if ($Action -eq 'Check') {
++        $startup = Get-ExamLabStartupSummary (Join-Path $Directory 'report')
++        if ($startup) {
++            $details += $startup
++            if ($ExitCode -eq 0) {
++                $color = 'Yellow'
++                if ($title -like '*УСПЕШНО') { $title = "$label — ПРОВЕРЬТЕ АВТОЗАПУСК И СЛУЖБЫ" }
++                else { $title += ' · ПРОВЕРЬТЕ АВТОЗАПУСК И СЛУЖБЫ' }
++            }
++        }
++    }
+     if ($ExitCode -eq 0 -and -not $Offline -and -not $Receipt) {
+diff --git a/bootstrap/setup/inventory/modules/GuestApplications.ps1 b/bootstrap/setup/inventory/modules/GuestApplications.ps1
+index fcdfdd6..eb10139 100644
+--- a/bootstrap/setup/inventory/modules/GuestApplications.ps1
++++ b/bootstrap/setup/inventory/modules/GuestApplications.ps1
+@@ -2,40 +2,73 @@
+ # идентификаторы входа и владельцев. Здесь нет управления процессами.
+-function Get-GuestStartupImage([string]$Command) {
+-    $text = $Command.Trim()
+-    if ($text -match '^"([^"]+\.exe)"(?:\s|\z)' -or $text -match '^([^\s"]+\.exe)(?:\s|\z)') {
+-        return [Environment]::ExpandEnvironmentVariables($Matches[1])
++function Get-GuestLoadedStartup {
++    foreach ($hive in Get-ChildItem 'Registry::HKEY_USERS' -ErrorAction Stop) {
++        if ($hive.PSChildName -match '^S-1-(5-21|12-1)-[0-9-]+\z') {
++            Get-GuestRunEntries $hive.PSPath
++        }
++    }
++}
++
++function Get-GuestProfileStartup([switch]$Default) {
++    $sub='AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup'
++    if ($Default) { Get-GuestStartupFolder 'C:\Users\Default' $sub; return }
++    foreach ($profile in Get-CimInstance Win32_UserProfile -Filter 'Special=False' -ErrorAction Stop) {
++        try { Get-GuestStartupFolder $profile.LocalPath $sub }
++        catch { [pscustomobject]@{ExecutablePath=$null;Issue='profile-startup-unavailable'} }
+     }
+-    # Не угадывать границу пути с пробелами без кавычек.
+-    return $null
+ }
+
+-function Get-GuestCheckProfile {
+-    $root = Join-Path $env:ProgramData 'ExamLab'
+-    $file = Join-Path $root 'strict-seat.json'
+-    foreach ($path in $env:ProgramData,$root,$file) {
+-        try { $item = Get-Item -LiteralPath $path -Force -ErrorAction Stop }
+-        catch [System.Management.Automation.ItemNotFoundException] { return }
+-        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'reparse' }
++# Списки автозапуска и приложений разделены. Даже разрешённые для экзамена
++# консоль, браузер и Java не получают разрешения на произвольную команду при входе.
++function Get-GuestStartupDecision($Source,$Item,[string[]]$Allowed) {
++    $path=[string]$Item.ExecutablePath
++    if ($Source -eq 'interactive') { return Get-GuestAppDecision $path $Allowed }
++    if ($Source -in 'task','service') {
++        # Учётная запись запуска может отличаться от Guest. Observe не даёт
++        # разрешения на исполнение. Особо выделяем неизвестные пути и скрипты.
++        if ($Source -eq 'service' -and $Item.Scope -notmatch '^Auto/|/Running$') { return 'observe' }
++        if ($path -notmatch '^C:\\(?:Windows\\(?:System32|SysWOW64)|Program Files(?: \(x86\))?)\\[^:*?"<>|%~/\x00-\x1f]+\.exe\z' -or
++            $path -match '[. ]\\|\\\\|\\(?:cmd|powershell|pwsh|wscript|cscript|mshta|rundll32|regsvr32|java|javaw|python)\.exe\z') {
++            return 'review'
++        }
++        if ($path -match '^C:\\Program Files' -or
++            ($Source -eq 'task' -and $Item.Scope -ne 'system')) { return 'review' }
++        return 'observe'
++    }
++    if ($Source -eq 'machine-run' -and $Item.Scope -eq 'Run') {
++        if ($Item.PSObject.Properties['Optional'] -and $Item.Optional) { return 'close' }
++        if (Test-GuestSystemStartup $Item) { return 'systemCandidate' }
+     }
+-    if ($item -isnot [IO.FileInfo] -or $item.Length -gt 65536) { throw 'seat' }
+-    $seat = [IO.File]::ReadAllText($file) | ConvertFrom-Json
+-    if ($seat.ComputerName -ine $env:COMPUTERNAME -or !$seat.DeviceId) { throw 'seat' }
+-    if ($seat.PSObject.Properties['AllowedExe']) {
+-        if ($seat.AllowedExe -isnot [array] -or !$seat.AllowedExe.Count -or $seat.AllowedExe.Count -gt 256) { throw 'seat' }
+-        $seat.AllowedExe
+-    } else { Get-GuestExamExecutables }
++    'review'
+ }
+
+-function Get-GuestMachineStartup {
+-    foreach ($key in 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run',
+-                     'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run') {
+-        if (!(Test-Path -LiteralPath $key -ErrorAction Stop)) { continue }
+-        $run = Get-Item -LiteralPath $key -ErrorAction Stop
+-        foreach ($name in $run.GetValueNames()) {
+-            $command = [string]$run.GetValue($name)
+-            $image = Get-GuestStartupImage $command
+-            $reason = if (!$image -and $command.Trim() -match '^[A-Za-z]:\\[^"]+\s[^"]+\.exe\z') {
+-                'unquoted-path'
+-            } elseif (!$image) { 'unknown-startup-image' }
+-            [pscustomobject]@{ExecutablePath=$image;Issue=$reason}
++function Get-GuestStartupTasks {
++    foreach ($task in Get-ScheduledTask -ErrorAction Stop) {
++        if ($task.State -eq 'Disabled') { continue }
++        $triggers=@($task.Triggers | Where-Object {
++            $_ -and $_.Enabled -and $_.CimClass.CimClassName -in
++                'MSFT_TaskBootTrigger','MSFT_TaskLogonTrigger','MSFT_TaskSessionStateChangeTrigger'
++        })
++        if (!$triggers.Count) { continue }
++        $scope=switch ([string]$task.Principal.LogonType) {
++            'ServiceAccount' {'system'}
++            'Group' {'group'}
++            'Interactive' {'account'}
++            default {'other'}
++        }
++        foreach ($action in $task.Actions) {
++            $image=$null
++            if ($action.PSObject.Properties['Execute'] -and $action.Execute) {
++                $image=$action.Execute.Trim('"') -ireplace '%(SystemRoot|windir)%',$env:SystemRoot
++                if ($image.Contains('%')) { $image=$null }
++            }
++            [pscustomobject]@{ExecutablePath=$image;Scope=$scope}
++        }
++    }
++}
++
++function Get-GuestServices {
++    foreach ($service in Get-CimInstance Win32_Service -Property PathName,State,StartMode -ErrorAction Stop) {
++        [pscustomobject]@{
++            ExecutablePath=Get-GuestStartupImage ([string]$service.PathName)
++            Scope="$($service.StartMode)/$($service.State)"
+         }
+@@ -67,18 +100,24 @@ function Get-GuestApplicationInventory {
+     $report=[ordered]@{
+-        schema=1; computer=$env:COMPUTERNAME; profile='template'; simulation=$true
++        schema=2; coverage='loaded-hives-and-local-startup-folders'; computer=$env:COMPUTERNAME; profile='automatic'; simulation=$true
++        sources=[ordered]@{}; services=[ordered]@{auto=0;running=0;review=0}
+         incomplete=$false; issues=@(); elapsedMs=0; observed=0
+-        counts=[ordered]@{allow=0;helper=0;wait=0;close=0;review=0}; applications=@()
++        counts=[ordered]@{allow=0;helper=0;wait=0;close=0;review=0;observe=0;systemCandidate=0}; applications=@()
+     }
+-    try { $allowed=@(Get-GuestCheckProfile) }
+-    catch { $allowed=@(); $report.issues+='profile-unreadable' }
+-    if ($allowed.Count) { $report.profile='seat' }
+-    else { $allowed=@(Get-GuestExamExecutables); $report.issues+='using-template' }
+-    foreach ($source in 'interactive','machine-run') {
++    $allowed=@(Get-GuestExamExecutables)
++    foreach ($source in 'interactive','machine-run','common-startup','default-startup','task','service','user-run','user-startup') {
+         try {
+-            $items = @(if ($source -eq 'interactive') {
+-                Get-GuestDesktopImages
+-            } else { Get-GuestMachineStartup })
++            $items = @(switch ($source) {
++                'interactive' { Get-GuestDesktopImages }
++                'machine-run' { Get-GuestMachineStartup }
++                'common-startup' { Get-GuestCommonStartup }
++                'default-startup' { Get-GuestProfileStartup -Default }
++                'user-run' { Get-GuestLoadedStartup }
++                'user-startup' { Get-GuestProfileStartup }
++                'task' { Get-GuestStartupTasks }
++                'service' { Get-GuestServices }
++            })
++            $report.sources[$source]=$items.Count
+             if (!$items.Count -and $source -eq 'interactive') { $report.issues+='no-interactive-sample' }
+             foreach ($item in $items) {
+-                if ($report.observed -ge 1024 -or $clock.Elapsed.TotalSeconds -ge 10) {
++                if ($report.observed -ge 4096 -or $clock.Elapsed.TotalSeconds -ge 30) {
+                     $report.issues+='limit'; break
+@@ -90,3 +129,9 @@ function Get-GuestApplicationInventory {
+                 }
+-                $decision=Get-GuestAppDecision $path $allowed
++                $scope=if ($item.PSObject.Properties['Scope']) { $item.Scope } else { '' }
++                $decision=Get-GuestStartupDecision $source $item $allowed
++                if ($source -eq 'service') {
++                    if ($scope -like 'Auto/*') { $report.services.auto++ }
++                    if ($scope -like '*/Running') { $report.services.running++ }
++                    if ($decision -eq 'review') { $report.services.review++ }
++                }
+                 $report.counts[$decision]++
+@@ -99,5 +144,6 @@ function Get-GuestApplicationInventory {
+                     $path -notmatch '[. ]\\') { $image=$Matches[2] }
+-                $key="$source/$decision/$image"
++                if ($source -like 'user-*') { $image='[профиль]' }
++                $key="$source/$scope/$decision/$image"
+                 if (!$rows.ContainsKey($key)) {
+-                    $rows[$key]=[pscustomobject]@{source=$source;decision=$decision;image=$image;count=0}
++                    $rows[$key]=[pscustomobject]@{source=$source;scope=$scope;decision=$decision;image=$image;count=0}
+                 }
+@@ -107,4 +153,14 @@ function Get-GuestApplicationInventory {
+     }
+-    $report.applications=@($rows.Values | Sort-Object source,decision,image)
+-    $report.incomplete=[bool]($report.issues.Count -or $report.counts.review)
++    $report.applications=@($rows.Values | Sort-Object source,scope,decision,image)
++    $report.incomplete=[bool]@($report.issues | Where-Object { $_ -match 'unavailable$|^limit$' }).Count
++    $report.startupReview=0
++    $report.sharedReview=0
++    foreach ($row in $report.applications) {
++        if ($row.source -ne 'interactive' -and $row.decision -in 'review','close') {
++            if ($row.decision -eq 'close') { continue }
++            $report.startupReview += $row.count
++            if ($row.source -in 'machine-run','common-startup','default-startup') { $report.sharedReview += $row.count }
++        }
++    }
++    $report.requiresReview=[bool]($report.incomplete -or $report.startupReview -or $report.issues.Count)
+     $report.elapsedMs=$clock.ElapsedMilliseconds
+diff --git a/bootstrap/windows/runtime/modules/StrictPrograms.ps1 b/bootstrap/windows/runtime/modules/StrictPrograms.ps1
+index 67cbcca..32a1765 100644
+--- a/bootstrap/windows/runtime/modules/StrictPrograms.ps1
++++ b/bootstrap/windows/runtime/modules/StrictPrograms.ps1
+@@ -38,12 +38,4 @@ function Get-StrictSharedFolders([string]$Base, [string[]]$AllowedExe) {
+ function Get-StrictNestedProgramRoots([string]$Base, [string[]]$AllowedExe) {
+-    # При отсутствии разрешённой IDE закрывается весь каталог JetBrains.
+-    # Вложенный корень нужен только при отдельном доступе к экзаменационной IDEA.
+-    $ide = @()
+-    if ($Base -ieq 'C:\Program Files' -and @($AllowedExe | Where-Object {
+-        $_.StartsWith("$Base\JetBrains\", [StringComparison]::OrdinalIgnoreCase)
+-    }).Count) {
+-        $ide = @('JetBrains\IntelliJIdea2026.2')
+-    }
+-    foreach ($relative in $ide + @('Common Files\VMware','Common Files\ThinPrint',
+-        'Git\mingw64\share\doc','Git\usr\share\doc','Git\ReleaseNotes.html')) {
++    foreach ($relative in 'Common Files\VMware','Common Files\ThinPrint',
++        'Git\mingw64\share\doc','Git\usr\share\doc','Git\ReleaseNotes.html') {
+         $root = "$Base\$relative"
+@@ -66,13 +58,15 @@ function Get-GuestAppDecision([string]$Path, [string[]]$AllowedExe) {
+         'C:\Windows\SystemApps\MicrosoftWindows.Client.CBS_cw5n1h2txyewy\InputApp\TextInputHost.exe',
++        'C:\Windows\SystemApps\MicrosoftWindows.Client.CBS_cw5n1h2txyewy\TextInputHost.exe',
++        'C:\Windows\System32\ApplicationFrameHost.exe',
++        'C:\Windows\System32\oobe\UserOOBEBroker.exe',
+         'C:\Program Files\Boot Camp\Bootcamp.exe') { return 'helper' }
+
+-    # Завершаем только приложения из тех же сторонних каталогов, что закрывает
+-    # NTFS. Системные и общие каталоги, неизвестные и короткие пути требуют разбора.
+-    if ($Path -notmatch '^(C:\\Program Files(?: \(x86\))?)\\([^\\]+)\\.+\.exe\z' -or
+-        $Path.Substring(3) -match '[:*?"<>|/%~\x00-\x1f]|[. ]\\|\\\\') { return 'review' }
+-    $base = $Matches[1]
+-    $folder = $Matches[2]
+-    if ($folder -notin @(Get-StrictSharedFolders $base $AllowedExe)) { return 'close' }
+-    foreach ($root in Get-StrictNestedProgramRoots $base $AllowedExe) {
+-        if ($Path.StartsWith($root+'\',[StringComparison]::OrdinalIgnoreCase)) { return 'close' }
++    # Запрет чтения каталога не означает разрешения завершать все его процессы.
++    # Только известные приложения автозапуска. Проверка SID, службы, сеанса,
++    # защищённости файла и стадии подготовки обязательна в Close-StrictGuestApp.
++    if ($Path -in 'C:\Program Files (x86)\ABBYY Lingvo x6\LvAgent.exe',
++        'C:\Program Files (x86)\ABBYY Lingvo x6\LvAgent64.exe',
++        'C:\Program Files (x86)\Skillbrains\lightshot\Lightshot.exe' -or
++        $Path -match '^C:\\Program Files \(x86\)\\Skillbrains\\lightshot\\[0-9]+(?:\.[0-9]+){3}\\Lightshot\.exe\z') {
++        return 'close'
+     }
+@@ -90,2 +84,19 @@ function Get-StrictProgramRoots([string[]]$AllowedExe) {
+         }
++        # Общее имя производителя не даёт доступ ко всем IDE.
++        if ('JetBrains' -in $keep) {
++            $vendor = "$base\JetBrains"
++            if (Test-Path -LiteralPath $vendor -ErrorAction Stop) {
++                $dir = Get-Item -LiteralPath $vendor -Force -ErrorAction Stop
++                if (!$dir.PSIsContainer -or $dir.Attributes -band 1024) { throw 'Подмена каталога JetBrains.' }
++                $needed = @(foreach ($path in $AllowedExe) {
++                    if ($path.StartsWith("$vendor\",'OrdinalIgnoreCase')) {
++                        $path.Substring($vendor.Length+1).Split('\')[0]
++                    }
++                })
++                foreach ($entry in Get-ChildItem -LiteralPath $vendor -Force -ErrorAction Stop | Sort-Object Name) {
++                    if ($entry.Attributes -band 1024) { throw 'Неизвестная ссылка в каталоге JetBrains.' }
++                    if (!$entry.PSIsContainer -or $entry.Name -notin $needed) { $entry.FullName }
++                }
++            }
++        }
+         :nested foreach ($path in Get-StrictNestedProgramRoots $base $AllowedExe) {
+@@ -108 +119,109 @@ function Get-StrictProgramRoots([string[]]$AllowedExe) {
+ }
++
++# Общие источники проверяем до включения режима и ещё раз при входе.
++function Get-GuestStartupImage([string]$Command) {
++    $text = $Command.Trim()
++    if ($text -match '^"([^"]+\.exe)"(?:\s|\z)' -or $text -match '^([^\s"]+\.exe)(?:\s|\z)') {
++        $image=$Matches[1] -ireplace '%(SystemRoot|windir)%',$env:SystemRoot
++        if (!$image.Contains('%')) { return $image }
++    }
++    # Не угадывать границу пути с пробелами без кавычек.
++    return $null
++}
++
++# Запись не разрешает запуск в AppLocker. Узнаём только обычную
++# команду для программы, которую можно закрыть при подготовке Guest.
++function Get-GuestOptionalStartup([string]$Command) {
++    $text=$Command.Trim()
++    if ($text -match '^"(C:\\Program Files \(x86\)\\ABBYY Lingvo x6\\LvAgent\.exe)"(?: +/STARTUP)?\z') {
++        return $Matches[1]
++    }
++    $light='C:\Program Files (x86)\Skillbrains\lightshot\Lightshot.exe'
++    if ($text -ieq ('"'+$light+'"')) { return $light }
++    if ($text -ine $light) { return }
++    # Для некавыченной строки исключаем любую подмену более коротким путём.
++    foreach ($prefix in 'C:\Program','C:\Program.exe','C:\Program Files.exe') {
++        if (Test-Path -LiteralPath $prefix -ErrorAction Stop) { return }
++    }
++    $light
++}
++
++function Assert-GuestOptionalPublisher([string]$Path) {
++    Assert-StrictTrustedFiles @($Path)
++    $signature=Get-AuthenticodeSignature -LiteralPath $Path -ErrorAction Stop
++    $expected=if ($Path -like '*\ABBYY Lingvo x6\*') { 'ABBYY Production LLC' } else { 'Kilonova LLC' }
++    if ($signature.Status -ne 'Valid' -or !$signature.SignerCertificate -or
++        $signature.SignerCertificate.GetNameInfo('SimpleName',$false) -ine $expected) {
++        throw 'Не подтверждена подпись приложения автозапуска.'
++    }
++}
++
++function Get-GuestRunEntries([string]$Hive) {
++    foreach ($branch in 'SOFTWARE','SOFTWARE\WOW6432Node') {
++        foreach ($kind in 'Run','RunOnce','Policies\Explorer\Run') {
++            $key="$Hive\$branch\Microsoft\Windows\CurrentVersion\$kind"
++            if (!(Test-Path -LiteralPath $key -ErrorAction Stop)) { continue }
++            $run=Get-Item -LiteralPath $key -ErrorAction Stop
++            foreach ($name in $run.GetValueNames()) {
++                # Не разворачиваем переменные профиля другого пользователя от имени оператора.
++                $command=[string]$run.GetValue($name,$null,[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
++                $command=$command -ireplace '%(SystemRoot|windir)%',$env:SystemRoot
++                $optional=if ($Hive -eq 'HKLM:' -and $kind -eq 'Run') { Get-GuestOptionalStartup $command }
++                $image=if ($optional) { $optional } elseif (!$command.Contains('%')) { Get-GuestStartupImage $command }
++                $issue=if (!$image -and $command.Trim() -match '^[A-Za-z]:\\[^"]+\s[^"]+\.exe(?:\s|\z)') {
++                    'unquoted-path'
++                } elseif (!$image) { 'unknown-startup-image' }
++                [pscustomobject]@{
++                    ExecutablePath=$image;Issue=$issue;Scope=$kind
++                    Optional=[bool]$optional
++                    Direct=($command.Trim() -ieq $image -or $command.Trim() -ieq ('"'+$image+'"'))
++                }
++            }
++        }
++    }
++}
++
++function Get-GuestMachineStartup { Get-GuestRunEntries 'HKLM:' }
++
++function Get-GuestStartupFolder([string]$Base,[string]$Relative) {
++    # Не разрешаем ярлыки от имени администратора и не переходим на сетевые ресурсы.
++    if ($Base -notmatch '^C:\\(?:ProgramData|Users\\[^\\/:*?"<>|]+)\z' -or $Base -match '[. ]\z') { throw 'startup' }
++    $current='C:\'
++    foreach ($part in ($Base.Substring(3)+'\'+$Relative).Split('\')) {
++        $current=Join-Path $current $part
++        if (!(Test-Path -LiteralPath $current -ErrorAction Stop)) { return }
++        if ((Get-Item -LiteralPath $current -Force -ErrorAction Stop).Attributes -band 1024) { throw 'startup' }
++    }
++    foreach ($entry in Get-ChildItem -LiteralPath $current -Force -ErrorAction Stop) {
++        if ($entry.Name -ieq 'desktop.ini' -and !$entry.PSIsContainer) { continue }
++        [pscustomobject]@{ExecutablePath=$null;Issue='startup-entry-review'}
++    }
++}
++
++function Get-GuestCommonStartup {
++    $sub='Microsoft\Windows\Start Menu\Programs\Startup'
++    if ([Environment]::GetFolderPath('CommonStartup','DoNotVerify') -ine "$env:ProgramData\$sub") { throw 'startup' }
++    Get-GuestStartupFolder $env:ProgramData $sub
++}
++
++
++function Test-GuestSystemStartup($Item) {
++    $Item.Scope -eq 'Run' -and $Item.Direct -and
++        $Item.ExecutablePath -ieq 'C:\Windows\System32\SecurityHealthSystray.exe'
++}
++
++function Assert-StrictStartup {
++    $ErrorActionPreference='Stop'
++    foreach ($item in Get-GuestMachineStartup) {
++        if ($item.PSObject.Properties['Optional'] -and $item.Optional) {
++            Assert-GuestOptionalPublisher $item.ExecutablePath
++            continue
++        }
++        if (!(Test-GuestSystemStartup $item)) { throw 'Посторонняя или неоднозначная запись общего автозапуска. Выполните Check.' }
++        Assert-StrictTrustedFiles @($item.ExecutablePath)
++    }
++    if (@(Get-GuestCommonStartup).Count -or
++        @(Get-GuestStartupFolder 'C:\Users\Default' 'AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup').Count) {
++        throw 'Обнаружены элементы автозапуска для всех пользователей или в шаблоне профиля. Выполните Check.'
++    }
++}
+diff --git a/bundle/setup/Install-ExamLabWazuh.ps1 b/bundle/setup/Install-ExamLabWazuh.ps1
+index 80c22e6..2fcb1fb 100644
+--- a/bundle/setup/Install-ExamLabWazuh.ps1
++++ b/bundle/setup/Install-ExamLabWazuh.ps1
+@@ -301,3 +301,3 @@ try {
+     <only-future-events>yes</only-future-events>
+-    <query>*[System[Provider[@Name='ExamLab-Alert'] and ((EventID=6101 and Level=3) or (EventID=6102 and Level=4))]]</query>
++    <query>*[System[Provider[@Name='ExamLab-Alert'] and ((EventID=6101 and Level=3) or ((EventID=6102 or EventID=6103 or EventID=6104 or EventID=6105 or EventID=6106 or EventID=6107 or EventID=6108) and Level=4))]]</query>
+   </localfile>
+diff --git a/bundle/setup/Install-FromHttps.ps1 b/bundle/setup/Install-FromHttps.ps1
+index 8719cc9..0eebc39 100644
+--- a/bundle/setup/Install-FromHttps.ps1
++++ b/bundle/setup/Install-FromHttps.ps1
+@@ -6,3 +6,4 @@
+     $ProgressPreference = 'SilentlyContinue'
+-    $toolHashes = @{'ideaIC-2025.2.6.4.exe' = '57301793b57b9f2b87a5c79fd06b619e6bbd881501d793ecd78482b20525ea34';
++    $toolHashes = @{'OpenSSH-Server-19041-amd64.cab' = '7ffe2768a7f61a883bff825f82c729a6cbb077434687905f728d34630044e599';
++        'ideaIC-2025.2.6.4.exe' = '57301793b57b9f2b87a5c79fd06b619e6bbd881501d793ecd78482b20525ea34';
+         'OpenJDK25U-jdk_x64_windows_hotspot_25.0.5_8.msi' = 'e1d3c94032579dc16af9abb311f4552ba271466b74c8767e8ce39585a4c64d40';
+@@ -54,2 +55,3 @@
+         Get-SideIdeaCheck
++        Get-GuestPolicyCheck $runtimeModule
+         Get-PilotInitialPolicyCheck $runtimeModule $machinePolicy (Join-Path $examLabStatePath 'mode.json')
+@@ -147,2 +149,5 @@
+         }
++        if ($Action -in 'Check','Verify','Apply','Cleanup') {
++            $runtimeModule = Import-Module (Join-Path $package 'windows/ExamLab.psm1') -PassThru -Function Get-ExamLabSetupAccountIssue, Get-ExamLabGuestRosterEvidence -Scope Local -ErrorAction Stop
++        }
+         if ($Action -in 'Check', 'Apply', 'Cleanup') {
+@@ -153,3 +158,2 @@
+             }
+-            $runtimeModule = Import-Module (Join-Path $package 'windows/ExamLab.psm1') -PassThru -Function Get-ExamLabSetupAccountIssue, Get-ExamLabGuestRosterEvidence -Scope Local -ErrorAction Stop
+             $administrator = & (Get-Module ExamLab) { Get-ExamLabPrimaryAdministratorName }
+@@ -492,3 +496,6 @@
+         Add-ExamLabInstallResidual 'Managed SSH' 'Проверьте управляемые службу, правила и ключи OpenSSH после прерывания.'
+-        $ssh = & (Join-Path $setup 'Prepare-ExamLabOpenSSH.ps1') -PublicKey $operatorKey -AdministratorName $administrator
++        $serverCab = if ([Environment]::OSVersion.Version.Build -in (19041..19045) -and [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString() -eq 'X64') {
++            Get-PublishedTool 'OpenSSH-Server-19041-amd64.cab'
++        }
++        $ssh = & (Join-Path $setup 'Prepare-ExamLabOpenSSH.ps1') -PublicKey $operatorKey -AdministratorName $administrator -ServerCab $serverCab
+         if ($ssh.Status -eq 'NeedsRestart') {
+@@ -546,2 +553,3 @@
+         Install-PilotMoodleShortcut $ownership
++        Assert-InstalledGuestPolicy $runtimeModule
+         Save-ExamLabOwnedTree $ownership $examLabCodePath $verifiedCode
+diff --git a/bundle/setup/Prepare-ExamLabOpenSSH.ps1 b/bundle/setup/Prepare-ExamLabOpenSSH.ps1
+index 7068f6c..c0ec493 100644
+--- a/bundle/setup/Prepare-ExamLabOpenSSH.ps1
++++ b/bundle/setup/Prepare-ExamLabOpenSSH.ps1
+@@ -3,3 +3,3 @@
+ [CmdletBinding()]
+-param([string]$PublicKey, [string]$AdministratorName,
++param([string]$PublicKey, [string]$AdministratorName, [string]$ServerCab,
+     [ValidateSet('Check','Prepare','Uninstall')][string]$Action='Prepare')
+@@ -28,3 +28,3 @@ try {
+     if (-not $PublicKey -or -not $AdministratorName) { throw 'Для подготовки нужны открытый ключ оператора и имя администратора.' }
+-    try { $fingerprint = Invoke-ExamLabOpenSshPreparation $PublicKey $AdministratorName }
++    try { $fingerprint = Invoke-ExamLabOpenSshPreparation $PublicKey $AdministratorName -ServerCab $ServerCab }
+     catch {
+diff --git a/bundle/setup/installer/modules/Verify.ps1 b/bundle/setup/installer/modules/Verify.ps1
+index b5130af..c8c1516 100644
+--- a/bundle/setup/installer/modules/Verify.ps1
++++ b/bundle/setup/installer/modules/Verify.ps1
+@@ -3,18 +3,2 @@
+
+-# Это подсказка для оператора. Сам профиль проверяется при входе в строгий режим.
+-function Get-StrictSeatObservation {
+-    $seatPath = Join-Path $examLabStatePath 'strict-seat.json'
+-    try {
+-        if (-not (Test-Path -LiteralPath $seatPath -ErrorAction Stop)) { return 'Absent' }
+-        $seat = Read-ExamLabProtectedJson $seatPath
+-        if ($seat.ComputerName -ine $env:COMPUTERNAME -or -not $seat.DeviceId -or
+-            -not $seat.VolumeId -or $seat.DeniedPaths -isnot [array] -or -not $seat.DeniedPaths.Count) { return 'Review' }
+-        if ($seat.PSObject.Properties['AllowedExe']) {
+-            if ($seat.AllowedExe -isnot [array] -or -not $seat.AllowedExe.Count) { return 'Review' }
+-            if (@($seat.AllowedExe -like 'C:\Program Files\JetBrains\IntelliJIdea2026.2\*').Count) { return 'AllowsSideIdea' }
+-        }
+-        return 'PresentNotTested'
+-    } catch { return 'Review' }
+-}
+-
+ function Test-LocalInstallation($TaskChecks, [string]$ExpectedVersion = $release) {
+@@ -27,2 +11,3 @@ function Test-LocalInstallation($TaskChecks, [string]$ExpectedVersion = $release
+         Invoke-Setup 'Install-ExamLabIdea.ps1' @('-Verify', '-SoftwareReportPath', $reportFile)
++        Assert-InstalledGuestPolicy $runtimeModule
+     }
+@@ -55,4 +40,3 @@ function Test-LocalInstallation($TaskChecks, [string]$ExpectedVersion = $release
+         Release=$ExpectedVersion; Completion=$final; Tasks=$TaskChecks; Errors=$errors.ToArray()
+-        WazuhVerified=$wazuhVerified; StrictSeatProfile=(Get-StrictSeatObservation)
+-        WazuhService=$(if ($wazuh) { [string]$wazuh.Status }); NetworkProbed=$false; GuestProbed=$false
++        WazuhVerified=$wazuhVerified; WazuhService=$(if ($wazuh) { [string]$wazuh.Status }); NetworkProbed=$false; GuestProbed=$false
+         SignInPolicy=(Get-ExamLabSignInPolicy); GuestAuditPolicy=$guestAudit
+@@ -62 +46,32 @@ function Test-LocalInstallation($TaskChecks, [string]$ExpectedVersion = $release
+ }
++
++# Check не требует уже установленных инструментов. Verify и завершение
++# Apply сверяют те же защищённые EXE и скрипты, что и при реальном входе.
++function Get-GuestPolicyCheck($Module, [switch]$Installed) {
++    try {
++        $summary = & $Module {
++            param($verify)
++            $policy = Get-ExamLabGuestPolicyPlan
++            $files = @($policy.AllowedExe) + @(Get-StrictGuestScripts)
++            $missing = @($files | Where-Object { !(Test-Path -LiteralPath $_ -PathType Leaf -ErrorAction Stop) })
++            if ($verify) { Assert-StrictBinaries $policy.AllowedExe }
++            elseif (@($missing | Where-Object { $_ -like 'C:\Windows\*' }).Count) {
++                throw 'Отсутствуют системные приложения из списка Guest.'
++            }
++            $data = if ($policy.DataRoot) { $policy.DataRoot } else { 'нет' }
++            [pscustomobject]@{Missing=$missing.Count; Text="Том данных — $data, корней на C — $($policy.DeniedPaths.Count), EXE — $($policy.AllowedExe.Count), отсутствует файлов — $($missing.Count)."}
++        } ([bool]$Installed)
++        $status = if ($summary.Missing) { 'Repair' } else { 'Ready' }
++        $actionText = if ($summary.Missing) { 'После подготовки проверить наличие программ и скриптов по точным путям.' } else { '' }
++        New-ExamLabPreflightCheck 'Guest' $status $summary.Text "План рассчитан. $($summary.Text)" $actionText 'Полный обход NTFS и фактический запуск проверяются при входе Guest.'
++    } catch {
++        New-ExamLabPreflightCheck 'Guest' 'Incomplete' $null 'План Guest не подтверждён.' '' $_.Exception.Message
++    }
++}
++
++function Assert-InstalledGuestPolicy($Module) {
++    $result = Get-GuestPolicyCheck $Module -Installed
++    Save-InstallReport 'guest-policy.json' $result
++    if ($result.Status -ne 'Ready') { throw "$($result.Reason) $($result.Limitation)" }
++    Write-Host $result.Reason
++}
+diff --git a/bundle/setup/remote/ssh/modules/Ownership.ps1 b/bundle/setup/remote/ssh/modules/Ownership.ps1
+index 73d05f9..3f66917 100644
+--- a/bundle/setup/remote/ssh/modules/Ownership.ps1
++++ b/bundle/setup/remote/ssh/modules/Ownership.ps1
+@@ -189,2 +189,10 @@ function Read-ExamLabSshResources([string]$Path) {
+         $fields = @('Id','Registered','ExitCode','RunUtc')
++        foreach ($source in 'LocalFoD','ServerFoD') {
++            if ($receipt -is [pscustomobject] -and $receipt.PSObject.Properties[$source]) {
++                if ($fields.Count -ne 4 -or $receipt.$source -isnot [bool] -or -not $receipt.$source) {
++                    Stop-ExamLabSshPlan 'Не распознан источник DISM в журнале SSH.' 'Incomplete'
++                }
++                $fields += $source
++            }
++        }
+         if ($receipt -isnot [pscustomobject] -or @($receipt.PSObject.Properties).Count -ne $fields.Count -or
+diff --git a/bundle/setup/remote/ssh/modules/Preparation.ps1 b/bundle/setup/remote/ssh/modules/Preparation.ps1
+index 9b00b44..b2e580e 100644
+--- a/bundle/setup/remote/ssh/modules/Preparation.ps1
++++ b/bundle/setup/remote/ssh/modules/Preparation.ps1
+@@ -250,6 +250,12 @@ function Get-ExamLabSshPreparationPlan([string]$PublicKey, [string]$Administrato
+     [pscustomobject]@{
+-        Status = $(if ($ready -or (-not $managed -and -not $retained -and -not $residuals.Count)) { 'Ready' } else { 'Repair' })
++        Status = $(if ($ready) { 'Ready' } else { 'Repair' })
+         Observation = $observation
+         Reason = $(if ($capability -eq 'NotPresent') {
+-            'Потребуется установка OpenSSH Server через DISM. Доступность источника Windows Features on Demand не проверена.'
++            if (Test-ExamLabSshServerPlatform) {
++                'Apply получит с сервера ExamLab пакет Microsoft OpenSSH Server для Windows 10 x64 (19041–19045), проверит SHA-256 и установит через DISM без Windows Update.'
++            } elseif (Test-ExamLabSshLocalFoD) {
++                "DISM установит OpenSSH Server из локального каталога Features on Demand $(Get-ExamLabSshFoDDirectory) без Windows Update. Совместимость пакета проверит DISM."
++            } else {
++                "DISM запросит OpenSSH Server из штатного источника Windows Features on Demand. Доступность не проверена. Для автономной установки поместите подходящий CAB в $(Get-ExamLabSshFoDDirectory)."
++            }
+         } else { '' })
+@@ -305,3 +311,3 @@ function New-ExamLabSshHostKey($Plan) {
+
+-function Invoke-ExamLabOpenSshPreparation([string]$Key, [string]$AccountName) {
++function Invoke-ExamLabOpenSshPreparation([string]$Key, [string]$AccountName, [string]$ServerCab) {
+     Write-Host '[SSH] Проверка учётной записи, брандмауэра и состояния OpenSSH...'
+@@ -309,2 +315,5 @@ function Invoke-ExamLabOpenSshPreparation([string]$Key, [string]$AccountName) {
+     if ($plan.Prepared) { return $plan.Fingerprint }
++    if ($plan.Capability -eq 'NotPresent' -and (Test-ExamLabSshServerPlatform)) {
++        Save-ExamLabSshServerFoD $ServerCab
++    }
+
+@@ -339,3 +348,4 @@ function Invoke-ExamLabOpenSshPreparation([string]$Key, [string]$AccountName) {
+             Write-Host '[SSH] Установка компонента OpenSSH Server средствами Windows (Features on Demand).'
+-            Write-Host '[SSH] DISM работает в локальном задании SYSTEM. Windows может загружать компонент несколько минут.'
++            if ($plan.Reason) { Write-Host "[SSH] $($plan.Reason)" }
++            Write-Host '[SSH] DISM работает в локальном задании SYSTEM.'
+             Invoke-ExamLabSshCapabilityInstall $plan.Journal
+diff --git a/bundle/setup/remote/ssh/modules/Service.ps1 b/bundle/setup/remote/ssh/modules/Service.ps1
+index def0bdc..78fd709 100644
+--- a/bundle/setup/remote/ssh/modules/Service.ps1
++++ b/bundle/setup/remote/ssh/modules/Service.ps1
+@@ -112,4 +112,124 @@ function Get-ExamLabSshHostPublicKey([string]$Keygen, [string]$Directory) {
+
+-function Get-ExamLabSshCapabilityRecipe {
+-    $system = [Environment]::GetFolderPath('System')
++function Get-ExamLabSshSystemDirectory {
++    [Environment]::GetFolderPath('System')
++}
++
++function Get-ExamLabSshFoDDirectory {
++    Join-Path (Split-Path -Parent (Get-ExamLabSshSystemDirectory)) 'ExamLab-FoD'
++}
++
++function Test-ExamLabSshLocalFoD {
++    $path = Get-ExamLabSshFoDDirectory
++    if (-not (Get-ExamLabSshItem $path)) { return $false }
++    Assert-ExamLabSshDirectoryChain $path
++    $arch = switch ([Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()) {
++        'X64' { 'amd64' }
++        'Arm64' { 'arm64' }
++        'X86' { 'x86' }
++        default { Stop-ExamLabSshPlan 'Неизвестная архитектура локального пакета OpenSSH Server.' }
++    }
++    $cab = "OpenSSH-Server-Package~31bf3856ad364e35~$arch~~.cab"
++    $files = @(Get-ChildItem -LiteralPath $path -Force -ErrorAction Stop)
++    if ($files.Count -ne 1 -or $files[0].Name -notin @($cab, "Microsoft-Windows-$cab") -or
++        $files[0].PSIsContainer -or ($files[0].Attributes -band [IO.FileAttributes]::ReparsePoint) -or
++        $files[0].Length -le 0) {
++        Stop-ExamLabSshPlan "В $path нужен только оригинальный пакет $cab с носителя Features on Demand для этой версии Windows."
++    }
++    # Та же проверка владельца и прав на запись для каталога и пакета, что для sshd.
++    # Подлинность и применимость системного пакета проверяет DISM.
++    Get-ExamLabSshTrustedBinary $files[0].FullName
++    return $true
++}
++
++function Test-ExamLabSshServerPlatform {
++    [Environment]::OSVersion.Version.Build -in (19041..19045) -and
++        [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString() -eq 'X64'
++}
++
++function Get-ExamLabSshServerFoDDirectory {
++    Join-Path (Split-Path -Parent (Get-ExamLabSshSystemDirectory)) 'ExamLab-FoD-19041-amd64/source'
++}
++
++function Get-ExamLabSshServerCabHash {
++    # Microsoft Windows 10 2004 Features on Demand, диск 1, OpenSSH Server 10.0.19041.1 amd64.
++    '7FFE2768A7F61A883BFF825F82C729A6CBB077434687905F728D34630044E599'
++}
++
++function Assert-ExamLabSshServerCab([string]$Path) {
++    $file = Get-ExamLabSshItem $Path
++    if (-not $file -or $file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
++        $file.Length -ne 1290075 -or
++        (Get-FileHash -LiteralPath $Path -Algorithm SHA256 -ErrorAction Stop).Hash -ine (Get-ExamLabSshServerCabHash)) {
++        Stop-ExamLabSshPlan 'Не подтверждены размер и SHA-256 пакета Microsoft OpenSSH Server 19041 amd64.'
++    }
++}
++
++function Assert-ExamLabSshServerFoD {
++    $directory = Get-ExamLabSshServerFoDDirectory
++    Assert-ExamLabSshDirectoryChain $directory
++    Assert-ExamLabSshPrivatePath (Split-Path -Parent $directory) -Directory
++    Assert-ExamLabSshPrivatePath $directory -Directory
++    $files = @(Get-ChildItem -LiteralPath $directory -Force -ErrorAction Stop)
++    if ($files.Count -ne 1 -or $files[0].Name -cne 'OpenSSH-Server-Package~31bf3856ad364e35~amd64~~.cab') {
++        Stop-ExamLabSshPlan 'Изменён состав локального источника Microsoft OpenSSH Server 19041.'
++    }
++    Assert-ExamLabSshPrivatePath $files[0].FullName
++    Assert-ExamLabSshServerCab $files[0].FullName
++}
++
++function Save-ExamLabSshServerFoD([string]$ServerCab) {
++    if ($ServerCab) {
++        if (-not [IO.Path]::IsPathFullyQualified($ServerCab)) { Stop-ExamLabSshPlan 'Нужен полный путь к CAB OpenSSH.' }
++        Assert-ExamLabSshDirectoryChain (Split-Path -Parent $ServerCab)
++        Assert-ExamLabSshServerCab $ServerCab
++    }
++    $directory = Get-ExamLabSshServerFoDDirectory
++    $root = Split-Path -Parent $directory
++    foreach ($path in $root,$directory) {
++        if (-not (Get-ExamLabSshItem $path)) {
++            if (-not $ServerCab) { Stop-ExamLabSshPlan 'Не получен CAB OpenSSH Server 19041. Повторите Apply с доступом к серверу ExamLab.' }
++            Assert-ExamLabSshDirectoryChain (Split-Path -Parent $path)
++            New-ExamLabSshPrivateDirectory $path
++        }
++        Assert-ExamLabSshDirectoryChain $path
++        Assert-ExamLabSshPrivatePath $path -Directory
++    }
++    if ($ServerCab -and -not @(Get-ChildItem -LiteralPath $directory -Force -ErrorAction Stop).Count) {
++        # Незавершённая копия остаётся вне каталога DISM. Публикуем только проверенный файл.
++        $temporary = Join-Path $root ([guid]::NewGuid().ToString('N') + '.part')
++        $target = Join-Path $directory 'OpenSSH-Server-Package~31bf3856ad364e35~amd64~~.cab'
++        $output = [IO.File]::Open($temporary,'CreateNew','Write','None')
++        try {
++            try {
++                $inputFile = [IO.File]::OpenRead($ServerCab)
++                try { $inputFile.CopyTo($output); $output.Flush($true) }
++                finally { $inputFile.Dispose() }
++            } finally { $output.Dispose() }
++            Set-Acl -LiteralPath $temporary -AclObject (Get-ExamLabSshSecurity $false) -ErrorAction Stop
++            Assert-ExamLabSshPrivatePath $temporary
++            Assert-ExamLabSshServerCab $temporary
++            [IO.File]::Move($temporary,$target)
++        } finally { [IO.File]::Delete($temporary) }
++    }
++    Assert-ExamLabSshServerFoD
++}
++
++function Get-ExamLabSshFoDSource {
++    if (Test-ExamLabSshServerPlatform) {
++        Assert-ExamLabSshServerFoD
++        return 'ServerFoD'
++    }
++    if (Test-ExamLabSshLocalFoD) { return 'LocalFoD' }
++    'Online'
++}
++
++function Get-ExamLabSshCapabilityRecipe([string]$Source = 'Online') {
++    $system = Get-ExamLabSshSystemDirectory
++    $arguments = '/Online /Add-Capability /CapabilityName:OpenSSH.Server~~~~0.0.1.0 /NoRestart'
++    switch ($Source) {
++        'ServerFoD' { $arguments += ' /Source:"' + (Get-ExamLabSshServerFoDDirectory) + '" /LimitAccess' }
++        'LocalFoD' { $arguments += ' /Source:"' + (Get-ExamLabSshFoDDirectory) + '" /LimitAccess' }
++        'Online' { }
++        default { Stop-ExamLabSshPlan 'Неизвестный источник установки OpenSSH.' }
++    }
+     [pscustomobject]@{
+@@ -118,3 +238,4 @@ function Get-ExamLabSshCapabilityRecipe {
+         WorkingDirectory = $system
+-        Arguments = '/Online /Add-Capability /CapabilityName:OpenSSH.Server~~~~0.0.1.0 /NoRestart'
++        Source = $Source
++        Arguments = $arguments
+         Dacl = 'O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)'
+@@ -200,3 +321,7 @@ function Stop-ExamLabSshWhileServicing([string]$Reason) {
+ function Get-ExamLabSshCapabilityTaskState($Receipt,$Service) {
+-    $recipe = Get-ExamLabSshCapabilityRecipe
++    # Исходная команда определяется журналом, даже если носитель после запуска убрали.
++    $source = if ($Receipt -and $Receipt.PSObject.Properties['ServerFoD']?.Value) { 'ServerFoD' }
++        elseif ($Receipt -and $Receipt.PSObject.Properties['LocalFoD']?.Value) { 'LocalFoD' }
++        else { 'Online' }
++    $recipe = Get-ExamLabSshCapabilityRecipe $source
+     try {
+@@ -356,5 +481,15 @@ function Invoke-ExamLabSshCapabilityInstall([string]$Journal,[int]$TimeoutSecond
+         }
++        $source = Get-ExamLabSshFoDSource
++        if ($receipt -and $source -cne $state.Recipe.Source) {
++            # Только для задания, которое ещё не запускалось. Снятие повторно проверяет журнал и планировщик.
++            Remove-ExamLabSshUnstartedCapabilityTask $Journal $service
++            $prior = Get-ExamLabSshFileHash $Journal
++            $record = Read-ExamLabSshResources $Journal
++            $receipt = $null
++        }
+         if (-not $receipt) {
+             $receipt = [pscustomobject]@{Id=[Guid]::NewGuid().ToString('N'); Registered=$false; ExitCode=$null; RunUtc=$null}
++            if ($source -ne 'Online') { Add-Member -InputObject $receipt -NotePropertyName $source -NotePropertyValue $true }
+             Save-ExamLabSshCapabilityReceipt $Journal $prior $record $receipt
++            $state = Get-ExamLabSshCapabilityTaskState $receipt $service
+         }
+@@ -378,2 +513,5 @@ function Invoke-ExamLabSshCapabilityInstall([string]$Journal,[int]$TimeoutSecond
+             if ($state.Stage -cne 'Ready') { Stop-ExamLabSshPlan 'Задание DISM изменило состояние перед запуском.' }
++            if ($state.Recipe.Source -cne (Get-ExamLabSshFoDSource)) {
++                Stop-ExamLabSshPlan 'Источник Features on Demand изменился перед запуском. Повторите Check.'
++            }
+             $null = $state.Task.Run($null)
+@@ -396,3 +534,10 @@ function Invoke-ExamLabSshCapabilityInstall([string]$Journal,[int]$TimeoutSecond
+     if ($code -notin @(0,3010)) {
+-        Stop-ExamLabSshPlan ('Установка OpenSSH Server через DISM завершилась с кодом {0} (0x{1:X8}). См. журнал Windows Logs\DISM\dism.log.' -f $code, ($code -band 4294967295L))
++        $hint = if ($receipt.PSObject.Properties['ServerFoD']?.Value) {
++            'Пакет Microsoft OpenSSH Server 19041 получен и проверен. Проверьте состояние хранилища компонентов Windows.'
++        } elseif (($code -band 4294967295L) -eq 0x80240438L) {
++            "Служба обновлений Windows недоступна. Проверьте доступ к источнику обновлений или поместите оригинальный CAB OpenSSH Server из Features on Demand для этой версии Windows в $(Get-ExamLabSshFoDDirectory) и повторите Check и Apply."
++        } elseif ($receipt.PSObject.Properties['LocalFoD']?.Value) {
++            'Проверьте соответствие пакета OpenSSH Server версии и архитектуре Windows.'
++        } else { '' }
++        Stop-ExamLabSshPlan ('Установка OpenSSH Server через DISM завершилась с кодом {0} (0x{1:X8}). См. журнал Windows Logs\DISM\dism.log. {2}' -f $code, ($code -band 4294967295L), $hint)
+     }
+diff --git a/bundle/windows/alert/modules/FileReadCollector.ps1 b/bundle/windows/alert/modules/FileReadCollector.ps1
+index 5af986f..b8178a2 100644
+--- a/bundle/windows/alert/modules/FileReadCollector.ps1
++++ b/bundle/windows/alert/modules/FileReadCollector.ps1
+@@ -93 +93,119 @@ function Write-ExamLabReadSignal($Binding, $Spot, [string]$Evidence) {
+ }
++
++# Диагностика Wazuh. Только метаданные событий, без текста, имён,
++# XML, путей и SID. Граница чтения живёт в процессе контроллера.
++$script:ExamLabStartupWatch = $null
++$script:ExamLabAppWatch = $null
++
++function Write-ExamLabStartupSignal([int]$SourceId, [int]$Count, [long]$LastRecord) {
++    $target = @{7045=6103;7040=6104;106=6105;140=6106;8004=6107;8007=6108}[$SourceId]
++    if (!$target -or $Count -lt 1 -or $Count -gt 64 -or $LastRecord -le 0) { throw 'Некорректный агрегат Wazuh.' }
++    $payload = "EventID=$SourceId Count=$Count LastRecordID=$LastRecord"
++    [Diagnostics.EventLog]::WriteEntry('ExamLab-Alert',$payload,'Information',$target)
++}
++
++function Read-ExamLabStartupEvents($Stream) {
++    $log = Get-WinEvent -ListLog $Stream.Channel -ErrorAction Stop
++    if (!$log.IsEnabled) { throw 'Журнал отключён.' }
++    $ids = $Stream.Ids -join ' or EventID='
++    $since = $Stream.Since.UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ss.fff'Z'",[Globalization.CultureInfo]::InvariantCulture)
++    $query = "*[System[Provider[@Name='$($Stream.Provider)'] and (EventID=$ids) and EventRecordID > $($Stream.Cursor) and TimeCreated[@SystemTime >= '$since']]]"
++    try {
++        Get-WinEvent -LogName $Stream.Channel -FilterXPath $query -Oldest -MaxEvents 64 -ErrorAction Stop
++    } catch { if ($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound,*') { throw } }
++}
++
++# Сигнал только о фактическом отказе собственного правила текущему Guest.
++# Штатная проба whoami предшествует записи подтверждённого журнала.
++function Test-ExamLabAppDenial($Event, $Guest, $Journal) {
++    if ($Event.Id -notin 8004,8007 -or !$Journal.Verified -or $Journal.GuestSid -cne $Guest.GuestSid) { return $false }
++    $doc = [xml]$Event.ToXml()
++    $users = $doc.SelectNodes('//*[local-name()="TargetUser"]')
++    $rules = $doc.SelectNodes('//*[local-name()="RuleId"]')
++    if ($users.Count -ne 1 -or $rules.Count -ne 1 -or $users[0].InnerText -cne $Guest.GuestSid) { return $false }
++    $guid = [guid]::Empty
++    if (![guid]::TryParse($rules[0].InnerText,[ref]$guid) -or $guid -eq [guid]::Empty) { return $false }
++    if ($Event.Id -eq 8004) { return $guid -eq [guid]$Journal.RuleIds[1] }
++    $guid -eq [guid]$Journal.RuleIds[3] -or $guid -eq [guid]$Journal.RuleIds[5]
++}
++
++function Update-ExamLabStartupWatch($State, [string]$BootUtc, $Guest) {
++    if (!(Test-ControllerActiveExam $State)) { return }
++    $now = [DateTimeOffset]::UtcNow
++    $key = "$BootUtc/$($State.LocalGeneration)/$($State.Result.revision)"
++    if (!$script:ExamLabStartupWatch -or $script:ExamLabStartupWatch.Key -cne $key) {
++        $start = [DateTimeOffset]$State.Result.observedUtc
++        if ($start -lt [DateTimeOffset]$BootUtc -or $start -gt $now) { return }
++        # При перезапуске процесса не переотправлять историю всего экзамена.
++        if ($start -lt $now.AddMinutes(-2)) { $start = $now.AddMinutes(-2) }
++        $script:ExamLabStartupWatch = @{
++            Key=$key; Start=$start
++            Streams=@(
++                @{Channel='System'; Provider='Service Control Manager'; Ids=@(7045,7040)}
++                @{Channel='Microsoft-Windows-TaskScheduler/Operational'; Provider='Microsoft-Windows-TaskScheduler'; Ids=@(106,140)}
++            )
++        }
++        foreach ($stream in $script:ExamLabStartupWatch.Streams) {
++            $stream.Since=$start; $stream.Cursor=0L; $stream.Next=$now; $stream.Failed=$false
++        }
++    }
++    $streams = $script:ExamLabStartupWatch.Streams
++    if ($Guest -and $Guest.GuestSid -and $Guest.GuestSessionId -and
++        $Guest.Revision -eq $State.Result.revision -and $Guest.BootUtc -ceq $BootUtc) {
++        $binding = "$key/$($Guest.GuestSessionId)"
++        if (!$script:ExamLabAppWatch -or $script:ExamLabAppWatch.Key -cne $binding) {
++            $script:ExamLabAppWatch = @{Key=$binding; Streams=@(
++                @{Channel='Microsoft-Windows-AppLocker/EXE and DLL'; Provider='Microsoft-Windows-AppLocker'; Ids=@(8004)}
++                @{Channel='Microsoft-Windows-AppLocker/MSI and Script'; Provider='Microsoft-Windows-AppLocker'; Ids=@(8007)}
++            )}
++            foreach ($stream in $script:ExamLabAppWatch.Streams) {
++                $stream.Since=$script:ExamLabStartupWatch.Start; $stream.Cursor=0L; $stream.Next=$now; $stream.Failed=$false
++            }
++        }
++        $streams += $script:ExamLabAppWatch.Streams
++    }
++    foreach ($stream in $streams) {
++        if ($stream.Next -gt $now) { continue }
++        try {
++            $apps = $stream.Provider -ceq 'Microsoft-Windows-AppLocker'
++            if ($apps) {
++                $path = Join-Path $script:DataRoot 'strict-apps.json'
++                $journal = Read-StrictAppsState $path
++                if (!$journal -or !$journal.Verified -or $journal.GuestSid -cne $Guest.GuestSid -or
++                    $journal.RuleIds.Count -ne 8) { throw 'Нет подтверждения AppLocker.' }
++                $verified = [DateTimeOffset](Get-Item -LiteralPath $path -Force -ErrorAction Stop).LastWriteTimeUtc
++                if ($verified -lt [DateTimeOffset]$journal.Start) { throw 'Изменено время журнала.' }
++                if ($verified -gt $stream.Since) { $stream.Since=$verified }
++            }
++            $events = @(Read-ExamLabStartupEvents $stream)
++            $counts = @{}
++            $last = @{}
++            $cursor = $stream.Cursor
++            foreach ($event in $events) {
++                if ($event.LogName -ine $stream.Channel -or $event.ProviderName -ine $stream.Provider -or
++                    $event.Id -notin $stream.Ids -or $event.RecordId -le $cursor -or
++                    !$event.TimeCreated -or [DateTimeOffset]$event.TimeCreated -lt $stream.Since) { continue }
++                $cursor = [long]$event.RecordId
++                if ($apps -and !(Test-ExamLabAppDenial $event $Guest $journal)) { continue }
++                $counts[$event.Id] = 1 + [int]$counts[$event.Id]
++                $last[$event.Id] = $cursor
++            }
++            if ($apps -and $counts.Count) {
++                $console = Get-ControllerConsoleLogon
++                if (!$console -or $console.Sid -cne $Guest.GuestSid -or $console.SessionId -ne $Guest.SessionId -or
++                    $console.AuthenticationId -ne $Guest.AuthenticationId) { continue }
++            }
++            foreach ($id in $stream.Ids) {
++                if ($counts[$id]) { Write-ExamLabStartupSignal $id $counts[$id] $last[$id] }
++            }
++            $stream.Cursor=$cursor
++            if ($events.Count -lt 64 -and $now.AddSeconds(-2) -gt $stream.Since) { $stream.Since=$now.AddSeconds(-2) }
++            $stream.Next=$now.AddSeconds(15)
++            $stream.Failed=$false
++        } catch {
++            if (!$stream.Failed) { Write-Warning "Диагностика Wazuh недоступна для журнала $($stream.Channel)." }
++            $stream.Failed=$true
++            $stream.Next=$now.AddMinutes(5)
++        }
++    }
++}
+diff --git a/bundle/windows/policies/files/StrictGuestFiles.ps1 b/bundle/windows/policies/files/StrictGuestFiles.ps1
+index d6c5d16..71e4e6a 100644
+--- a/bundle/windows/policies/files/StrictGuestFiles.ps1
++++ b/bundle/windows/policies/files/StrictGuestFiles.ps1
+@@ -3,4 +3,5 @@
+ function Get-StrictFileRoots([string]$VolumeId, [string[]]$DeniedPaths) {
+-    $data = Get-ExamLabApprovedDataVolumeRoot $VolumeId
+-    $roots = @($data)
++    $roots = @()
++    if ($VolumeId) { $roots += Get-ExamLabApprovedDataVolumeRoot $VolumeId }
++    elseif (!$DeniedPaths.Count) { throw 'Пустая область файловой политики.' }
+     foreach ($path in $DeniedPaths) {
+@@ -60,3 +61,3 @@ function Get-StrictFileCoverage($Acl, [string]$GuestSid, [bool]$Root, [string]$P
+ # же обход через обычные каталоги. Ссылку и её ACL никогда не изменяем.
+-function Test-StrictInternalJunction($Item,[string]$Root) {
++function Test-StrictInternalJunction($Item,[string]$Root,[string[]]$Roots) {
+     if (!$IsWindows -or $Item -isnot [IO.DirectoryInfo] -or
+@@ -65,2 +66,9 @@ function Test-StrictInternalJunction($Item,[string]$Root) {
+     if (!$target -or !$target.Exists -or $target -isnot [IO.DirectoryInfo]) { return $false }
++    # Локализованные junction из общих документов ведут к отдельным
++    # корням той же политики. Проверяем цель, а не перевод имени ссылки.
++    if ($Root -ieq 'C:\Users\Public\Documents' -and $Item.Parent.FullName -ieq $Root -and
++        $target.FullName -in 'C:\Users\Public\Music','C:\Users\Public\Pictures','C:\Users\Public\Videos' -and
++        $target.FullName -in $Roots -and !($target.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
++        return $true
++    }
+     $prefix = $Root.TrimEnd('\') + '\'
+@@ -135,4 +143,2 @@ function Test-StrictOfficeLink($Item, [string]$Root) {
+ function Get-StrictFileTree([string[]]$Roots, [string]$GuestSid) {
+-    $bin = 'D:\$RECYCLE.BIN'
+-    $own = $bin + '\' + $GuestSid
+     $timer = [Diagnostics.Stopwatch]::StartNew()
+@@ -140,2 +146,4 @@ function Get-StrictFileTree([string[]]$Roots, [string]$GuestSid) {
+     foreach ($root in $Roots) {
++        $bin = $root + '$RECYCLE.BIN'
++        $own = $bin + '\' + $GuestSid
+         $stack = [Collections.Generic.Stack[IO.FileSystemInfo]]::new()
+@@ -145,3 +153,3 @@ function Get-StrictFileTree([string[]]$Roots, [string]$GuestSid) {
+             $skip = $false
+-            if ($GuestSid -and $root -ieq 'D:\' -and ($item.FullName -ieq $bin -or $item.FullName -ieq $own)) {
++            if ($GuestSid -and $root -match '^[a-z]:\\\z' -and ($item.FullName -ieq $bin -or $item.FullName -ieq $own)) {
+                 $ownFolder = $item.FullName -ieq $own
+@@ -152,3 +160,3 @@ function Get-StrictFileTree([string[]]$Roots, [string]$GuestSid) {
+             if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+-                if (Test-StrictInternalJunction $item $root) { continue }
++                if (Test-StrictInternalJunction $item $root $Roots) { continue }
+                 if (Test-StrictOfficeLink $item $root) { continue }
+@@ -173,7 +181,13 @@ function Read-StrictFileState([string]$StatePath) {
+     $record = [IO.File]::ReadAllText($StatePath) | ConvertFrom-Json -DateKind String
+-    if ($record.Schema -cne 'GuestFileDeny-1' -or $record.GuestSid -cnotmatch '^S-1-5-21(?:-[0-9]{1,10}){4}$' -or
+-        $record.Entries -isnot [array] -or $record.Roots -isnot [array] -or -not $record.Roots.Count -or
+-        $record.Roots[0] -ine (Get-ExamLabApprovedDataVolumeRoot $record.VolumeId)) {
+-        throw 'Повреждён журнал файловой политики или изменился том.'
++    if ($record.GuestSid -cnotmatch '^S-1-5-21(?:-[0-9]{1,10}){4}$' -or
++        $record.Entries -isnot [array] -or $record.Roots -isnot [array] -or -not $record.Roots.Count) {
++        throw 'Повреждён журнал файловой политики.'
+     }
++    if ($record.Schema -ceq 'GuestFileDeny-1') {
++        if ($record.Roots[0] -ine (Get-ExamLabApprovedDataVolumeRoot $record.VolumeId)) { throw 'Изменился том.' }
++    } elseif ($record.Schema -ceq 'GuestFileDeny-System-1' -and $record.VolumeId -ceq '') {
++        # В журнале для ПК без отдельного диска не допускаем корень тома
++        # или пути вне системного диска даже при восстановлении normal.
++        $null = Get-StrictFileRoots '' $record.Roots
++    } else { throw 'Неизвестный формат журнала файловой политики.' }
+     $record
+@@ -187,3 +201,9 @@ function Get-StrictReadbackItems($Roots, $Record, [bool]$Repeat) {
+     if (!$Repeat) { Get-StrictFileTree $Roots $Record.GuestSid; return }
++    # Дочерний файл может получить явную Allow при переносе. Проверяем
++    # общие данные заново и не добавляем исключения в действующий журнал.
++    $shared = '^C:\\(?:Users\\Public\\|ProgramData\\(?!Package Cache(?:\\|\z)))'
++    $sharedRoots = @($Roots | Where-Object { $_ -match $shared })
++    if ($sharedRoots.Count) { Get-StrictFileTree $sharedRoots $Record.GuestSid }
+     foreach ($entry in $Record.Entries) {
++        if ($entry.Path -match $shared) { continue }
+         Get-Item -LiteralPath $entry.Path -Force -ErrorAction Stop
+@@ -293,4 +313,5 @@ function Enable-StrictGuestFiles([string]$GuestSid, [string]$VolumeId, [string[]
+     $record = [ordered]@{Schema='GuestFileDeny-1'; GuestSid=$GuestSid; VolumeId=$VolumeId; Roots=$roots; Entries=@()}
++    if (!$VolumeId) { $record.Schema = 'GuestFileDeny-System-1' }
+     try {
+-        if ($roots[0] -ine (Get-ExamLabApprovedDataVolumeRoot $VolumeId)) { throw 'Изменился том.' }
++        if ($VolumeId -and $roots[0] -ine (Get-ExamLabApprovedDataVolumeRoot $VolumeId)) { throw 'Изменился том.' }
+         foreach ($entry in $targets) {
+diff --git a/bundle/windows/runtime/modules/Mode.ps1 b/bundle/windows/runtime/modules/Mode.ps1
+index 6f53902..937156c 100644
+--- a/bundle/windows/runtime/modules/Mode.ps1
++++ b/bundle/windows/runtime/modules/Mode.ps1
+@@ -156,3 +156,5 @@ function Invoke-ExamLabControllerPolicyProbe {
+         if (Test-StrictAssignment $Assignment) {
+-            $plan = Get-StrictGuestPlan $Assignment
++            if ($Assignment.examId -clike 'file-trace-*') { throw 'Диагностическая трассировка не авторизована на этом ПК.' }
++            Assert-StrictStartup
++            $plan = Get-ExamLabGuestPolicyPlan
+             Assert-StrictBinaries $plan.AllowedExe
+diff --git a/bundle/windows/runtime/modules/Observation.ps1 b/bundle/windows/runtime/modules/Observation.ps1
+index 2d9d5b8..91319e5 100644
+--- a/bundle/windows/runtime/modules/Observation.ps1
++++ b/bundle/windows/runtime/modules/Observation.ps1
+@@ -173,2 +173,9 @@ function Get-ExamLabControllerObservation($Configuration, $Snapshot, [DateTime]$
+
++        # Диагностика изменений служб и заданий не влияет на допуск.
++        try {
++            $confirmedGuest = if ($guest -and (Test-StrictAssignment $state.Assignment)) { $browserGuest }
++            Update-ExamLabStartupWatch $state $BootUtc $confirmedGuest
++        }
++        catch { Write-Verbose 'Не удалось обновить диагностику Wazuh.' }
++
+         $guestSessionId = $null
+diff --git a/bundle/windows/runtime/modules/StrictGuest.ps1 b/bundle/windows/runtime/modules/StrictGuest.ps1
+index 753b42a..ecd9308 100644
+--- a/bundle/windows/runtime/modules/StrictGuest.ps1
++++ b/bundle/windows/runtime/modules/StrictGuest.ps1
+@@ -1,36 +1,172 @@
+-﻿# Только под operation.lock. Повторный запуск с изменённой политикой требует normal.
++﻿# Предварительный расчёт только читает сведения с ПК. При входе SID берётся
++# из подтверждённого сеанса Shared PC, а не из имени папки или локальной учётки.
+ function Test-StrictAssignment($Assignment) {
+-    $Assignment.mode -ceq 'exam' -and (
+-        $Assignment.examId -match '^(java-physical-exam-|strict-)' -or
+-        (Test-ExistingFile (Join-Path $script:DataRoot 'strict-seat.json')))
++    if ($Assignment.mode -cne 'exam') { return $false }
++    # Отдельная диагностическая трассировка не получает LTI. Одного имени
++    # для исключения мало, требуется разрешение на конкретный запуск в CodeRoot.
++    if ($Assignment.examId -clike 'file-trace-*' -and $script:FileTraceLoaded) {
++        try {
++            if (Test-ExamLabFileTraceAuthorization $Assignment.examId $script:FileTraceAuthorization) { return $false }
++        } catch { return $true }
++    }
++    return $true
+ }
+
+-function Get-StrictGuestPlan($Assignment, [string]$GuestSid) {
+-    $path = Join-Path $script:DataRoot 'strict-seat.json'
+-    Assert-SafePath $script:DataRoot
+-    Assert-SafePath $path
+-    $seat = [IO.File]::ReadAllText($path) | ConvertFrom-Json -DateKind String
+-    if (!$seat.PSObject.Properties['AllowedExe']) {
+-        $seat | Add-Member -NotePropertyName AllowedExe -NotePropertyValue @(Get-GuestExamExecutables)
+-    }
+-    if ($seat.DeviceId -cne $Assignment.deviceId -or $seat.ComputerName -ine $env:COMPUTERNAME -or
+-        !$seat.VolumeId -or $seat.AllowedExe -isnot [array] -or !$seat.AllowedExe.Count -or
+-        $seat.DeniedPaths -isnot [array] -or !$seat.DeniedPaths.Count) {
+-        throw 'Не подтверждён профиль строгих ограничений этого места.'
+-    }
+-    $root = Get-ExamLabApprovedDataVolumeRoot $seat.VolumeId
+-    if ($root -ine 'D:\') { throw 'Изменилась буква тома данных.' }
+-    $profiles = @(Get-CimInstance Win32_UserProfile -ErrorAction Stop | Where-Object {
+-        !$_.Special -and $_.SID -cne $GuestSid
+-    } | Sort-Object SID)
+-    if (!$profiles.Count) { throw 'Не подтверждены обычные профили.' }
++function Get-StrictGuestStorage {
++    $volumes = @(Get-CimInstance Win32_Volume -Filter 'DriveType=3' -ErrorAction Stop)
++    $system = @($volumes | Where-Object DriveLetter -ieq 'C:')
++    if ($env:SystemDrive -ine 'C:' -or $system.Count -ne 1 -or
++        $system[0].BootVolume -ne $true -or $system[0].FileSystem -ine 'NTFS') {
++        throw 'Для экзамена требуется системный том C: NTFS.'
++    }
++    # Скрытые разделы EFI и восстановления без путей в файловой системе
++    # не затрагиваем. Дополнительную точку подключения нельзя пройти как каталог.
++    $partitions = @(Get-Partition -ErrorAction Stop)
++    if (@($partitions | Where-Object { 'C:\' -in $_.AccessPaths }).Count -ne 1) {
++        throw 'Не подтверждён системный раздел C:.'
++    }
++    foreach ($part in $partitions) {
++        foreach ($mount in $part.AccessPaths) {
++            if ($mount -and $mount -notmatch '^(?:[a-z]:\\|\\\\\?\\Volume\{[a-f0-9-]+\}\\)\z') {
++                throw 'Обнаружена вложенная точка подключения тома.'
++            }
++        }
++    }
++    $data = @($volumes | Where-Object { $_.DriveLetter -and $_.DriveLetter -ine 'C:' })
++    if ($data.Count -gt 1) { throw 'Несколько томов данных. Одна файловая политика не покроет их все.' }
++    $volumeId = $root = ''
++    if ($data.Count) {
++        $volumeId = [string]$data[0].DeviceID
++        $root = Get-ExamLabApprovedDataVolumeRoot $volumeId
++        $part = @($partitions | Where-Object { $volumeId -in $_.AccessPaths })
++        if ($part.Count -ne 1 -or $root -notin $part[0].AccessPaths -or
++            $root -ine ($data[0].DriveLetter + '\') -or $part[0].IsHidden -ne $false -or
++            $part[0].IsReadOnly -ne $false -or $part[0].IsOffline -ne $false) {
++            throw 'Не подтверждён раздел тома данных.'
++        }
++        $disk = Get-Disk -Number $part[0].DiskNumber -ErrorAction Stop
++        if ([string]$disk.BusType -notin 'ATA','SATA','SAS','SCSI','NVMe','RAID','Virtual','File Backed Virtual') {
++            throw 'Не подтверждён тип диска данных. Внешние накопители не изменяются.'
++        }
++    }
++    [pscustomobject]@{VolumeId=$volumeId; DataRoot=$root}
++}
++
++function Get-StrictUserRoots([string]$GuestSid) {
++    $profiles = @(Get-CimInstance Win32_UserProfile -ErrorAction Stop | Where-Object { !$_.Special })
++    $owners = @{}
+     foreach ($profile in $profiles) {
+-        if ($profile.LocalPath -notmatch '^C:\\Users\\[^\\]+$' -or $profile.LocalPath -ieq 'C:\Users\Public') {
+-            throw 'Путь профиля требует проверки.'
++        if (!$profile.SID -or $profile.LocalPath -notmatch '^C:\\Users\\([^\\/:*?"<>|\x00-\x1f]+)\z' -or
++            $Matches[1] -in 'Public','Default','Default User','All Users' -or
++            $profile.LocalPath -match '[. ]\z' -or $owners.ContainsKey($profile.LocalPath)) {
++            throw 'Не подтверждён уникальный путь обычного профиля Windows.'
++        }
++        $owners.Add($profile.LocalPath,$profile.SID)
++    }
++    if (!$owners.Count -or ($GuestSid -and @($profiles | Where-Object SID -ceq $GuestSid).Count -ne 1)) {
++        throw 'Не подтверждены профили пользователей или текущего Guest.'
++    }
++    $users = 'C:\Users'
++    $public = "$users\Public"
++    if ($env:PUBLIC -ine $public -or
++        ((Get-Item -LiteralPath $users -Force -ErrorAction Stop).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
++        throw 'Не подтверждено стандартное расположение общих папок.'
++    }
++    $foundPublic = $false
++    foreach ($item in (Get-ChildItem -LiteralPath $users -Force -ErrorAction Stop | Sort-Object Name)) {
++        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
++            # Локализованные псевдонимы Windows различаются именами.
++            # Проверяем только точное назначение, не следуем по ссылке.
++            if ($item.LinkType -in 'Junction','SymbolicLink' -and
++                $item.LinkTarget -in 'C:\ProgramData',"$users\Default") { continue }
++            throw 'Неизвестная ссылка в каталоге профилей.'
+         }
+-        $seat.DeniedPaths += $profile.LocalPath
++        if ($item.FullName -ieq $public -and $item.PSIsContainer) { $foundPublic = $true; continue }
++        if ($item.Name -in 'Default','desktop.ini') { continue }
++        if ($owners.ContainsKey($item.FullName)) {
++            if (!$item.PSIsContainer) { throw 'Вместо профиля обнаружен файл.' }
++            $own = $owners[$item.FullName] -ceq $GuestSid
++            $owners.Remove($item.FullName)
++            if ($own) { continue }
++        }
++        # В том числе остатки удалённых профилей без записи в Win32_UserProfile.
++        $item.FullName
++    }
++    if ($owners.Count -or !$foundPublic) { throw 'Не найдены каталоги профилей или общая папка.' }
++    foreach ($item in (Get-ChildItem -LiteralPath $public -Force -ErrorAction Stop | Sort-Object Name)) {
++        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Ссылка в общей папке.' }
++        if ($item.Name -ieq 'desktop.ini' -and !$item.PSIsContainer) { continue }
++        if ($item.Name -ieq 'Desktop' -and $item.PSIsContainer) {
++            foreach ($entry in (Get-ChildItem -LiteralPath $item.FullName -Force -ErrorAction Stop | Sort-Object Name)) {
++                if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Ссылка на общем рабочем столе.' }
++                if (!$entry.PSIsContainer -and $entry.Name -in 'desktop.ini','ExamLab - IDEA.lnk','ExamLab - Moodle.lnk') { continue }
++                $entry.FullName
++            }
++        } else { $item.FullName }
++    }
++}
++
++# Данные в корне системного диска не требуют настройки по имени ПК.
++# Каталоги профилей и программ рассматриваются отдельно. Служебные каталоги
++# Windows и файлы загрузки, подкачки, восстановления не затрагиваем.
++function Get-StrictSystemDataRoots {
++    $reserved = @('Windows','Users','Program Files','Program Files (x86)','ProgramData',
++        '$RECYCLE.BIN','Recovery','System Volume Information','Boot','EFI','PerfLogs',
++        '$WinREAgent','$WINDOWS.~BT','$WINDOWS.~WS','Config.Msi')
++    foreach ($item in (Get-ChildItem -LiteralPath 'C:\' -Force -ErrorAction Stop | Sort-Object Name)) {
++        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
++            if ($item.Name -ieq 'Documents and Settings' -and $item.LinkType -eq 'Junction' -and
++                $item.LinkTarget -ieq 'C:\Users') { continue }
++            throw 'Неизвестная ссылка в корне системного диска.'
++        }
++        if ($item.PSIsContainer -and $item.Name -in $reserved) { continue }
++        if (!$item.PSIsContainer -and $item.Name -in 'DumpStack.log.tmp','DumpStack.log','bootmgr','BOOTNXT',
++            'swapfile.sys','pagefile.sys','hiberfil.sys','appverifUI.dll','vfcompat.dll') { continue }
++        $item.FullName
++    }
++}
++
++# Консервативный признак обмена через данные программ. Проверяем SID групп,
++# а не локализованные имена, включая права, выдаваемые только дочерним файлам.
++function Get-StrictWritableProgramData([string[]]$KnownRoots) {
++    $base = 'C:\ProgramData'
++    if ($env:ProgramData -ine $base) { throw 'Изменено расположение ProgramData.' }
++    $reserved = @('Microsoft','Microsoft OneDrive','USOShared','USOPrivate','Windows','WindowsHolographicDevices',
++        'Windows Defender','Microsoft Defender','Intel','NVIDIA Corporation','Realtek','Boot Camp',
++        'ssh','ossec-agent','Wazuh','ExamLab','ExamLabIdea','ExamLabBrowser','ExamLabAlert','ExamLabWazuh',
++        'ExamLabGradleCache','Git')
++    $groups = @('S-1-1-0','S-1-5-11','S-1-5-4','S-1-5-32-545','S-1-5-32-546')
++    $write = [Security.AccessControl.FileSystemRights]'WriteData,AppendData,DeleteSubdirectoriesAndFiles,Delete,ChangePermissions,TakeOwnership'
++    foreach ($item in (Get-ChildItem -LiteralPath $base -Force -ErrorAction Stop | Sort-Object Name)) {
++        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
++            if ($item.LinkType -in 'Junction','SymbolicLink' -and (
++                $item.LinkTarget -ieq $base -or
++                $item.LinkTarget -match '^C:\\(?:Users\\Public|ProgramData\\Microsoft\\Windows)\\[^.]+\z')) { continue }
++            throw 'Неизвестная ссылка в ProgramData.'
++        }
++        if ($item.FullName -in $KnownRoots -or ($item.PSIsContainer -and $item.Name -in $reserved)) { continue }
++        $acl = Get-Acl -LiteralPath $item.FullName -ErrorAction Stop
++        foreach ($rule in $acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])) {
++            if ($rule.AccessControlType -eq 'Allow' -and $rule.IdentityReference.Value -in $groups -and
++                ($rule.FileSystemRights -band $write)) {
++                $item.FullName
++                break
++            }
++        }
++    }
++}
++
++function Get-ExamLabGuestPolicyPlan([string]$GuestSid) {
++    $storage = Get-StrictGuestStorage
++    $allowed = @(Get-GuestExamExecutables)
++    Assert-StrictExeList $allowed
++    $paths = @(Get-StrictSystemDataRoots) + @(Get-StrictUserRoots $GuestSid)
++    $programs = @(Get-StrictProgramRoots $allowed)
++    $programs += @(Get-StrictWritableProgramData $programs)
++    $paths += $programs
++    if (!$paths.Count) { throw 'Не определены корни файловой политики.' }
++    [pscustomobject]@{
++        VolumeId=$storage.VolumeId; DataRoot=$storage.DataRoot; AllowedExe=$allowed
++        ProgramRoots=$programs; DeniedPaths=$paths
+     }
+-    Assert-StrictExeList $seat.AllowedExe
+-    $seat.DeniedPaths += @(Get-StrictProgramRoots $seat.AllowedExe)
+-    $seat
+ }
+@@ -58,3 +194,3 @@ function Close-StrictGuestApp($Row, $Guest, [string[]]$AllowedExe, [scriptblock]
+     }
+-    Assert-StrictTrustedFiles @($path)
++    Assert-GuestOptionalPublisher $path
+     $process = Get-Process -Id $Row.ProcessId -ErrorAction Stop
+@@ -73,2 +209,6 @@ function Close-StrictGuestApp($Row, $Guest, [string[]]$AllowedExe, [scriptblock]
+         }
++        $processId = [int]$Row.ProcessId
++        if (Get-CimInstance Win32_Service -Filter "ProcessId=$processId" -ErrorAction Stop) {
++            throw 'Процесс обслуживает службу Windows. Завершение запрещено.'
++        }
+         Assert-StrictAppsGuest $ValidateGuest
+@@ -150,3 +290,4 @@ function Assert-StrictGuest($Assignment, $Target, [switch]$Apply) {
+         $sid = $Target.GuestSid
+-        $seat = Get-StrictGuestPlan $Assignment $sid
++        Assert-StrictStartup
++        $seat = Get-ExamLabGuestPolicyPlan $sid
+         if (!(& $validate)) { throw 'Guest сменился.' }
+@@ -176,2 +317,9 @@ function Assert-StrictGuest($Assignment, $Target, [switch]$Apply) {
+             Enable-StrictGuestFiles @files -ValidateGuest $sameConsole
++            # Первый обход может быть длительным. Перед допуском нужно
++            # повторно обнаружить новые тома, каталоги и смену буквы.
++            $currentPlan = Get-ExamLabGuestPolicyPlan $sid
++            if ($currentPlan.VolumeId -ine $seat.VolumeId -or $currentPlan.DataRoot -ine $seat.DataRoot -or
++                ($currentPlan.DeniedPaths -join '|') -ine ($seat.DeniedPaths -join '|')) {
++                throw 'Область файловой политики изменилась во время подготовки Guest.'
++            }
+         }
+diff --git a/bundle/windows/runtime/modules/StrictPrograms.ps1 b/bundle/windows/runtime/modules/StrictPrograms.ps1
+index 67cbcca..32a1765 100644
+--- a/bundle/windows/runtime/modules/StrictPrograms.ps1
++++ b/bundle/windows/runtime/modules/StrictPrograms.ps1
+@@ -38,12 +38,4 @@ function Get-StrictSharedFolders([string]$Base, [string[]]$AllowedExe) {
+ function Get-StrictNestedProgramRoots([string]$Base, [string[]]$AllowedExe) {
+-    # При отсутствии разрешённой IDE закрывается весь каталог JetBrains.
+-    # Вложенный корень нужен только при отдельном доступе к экзаменационной IDEA.
+-    $ide = @()
+-    if ($Base -ieq 'C:\Program Files' -and @($AllowedExe | Where-Object {
+-        $_.StartsWith("$Base\JetBrains\", [StringComparison]::OrdinalIgnoreCase)
+-    }).Count) {
+-        $ide = @('JetBrains\IntelliJIdea2026.2')
+-    }
+-    foreach ($relative in $ide + @('Common Files\VMware','Common Files\ThinPrint',
+-        'Git\mingw64\share\doc','Git\usr\share\doc','Git\ReleaseNotes.html')) {
++    foreach ($relative in 'Common Files\VMware','Common Files\ThinPrint',
++        'Git\mingw64\share\doc','Git\usr\share\doc','Git\ReleaseNotes.html') {
+         $root = "$Base\$relative"
+@@ -66,13 +58,15 @@ function Get-GuestAppDecision([string]$Path, [string[]]$AllowedExe) {
+         'C:\Windows\SystemApps\MicrosoftWindows.Client.CBS_cw5n1h2txyewy\InputApp\TextInputHost.exe',
++        'C:\Windows\SystemApps\MicrosoftWindows.Client.CBS_cw5n1h2txyewy\TextInputHost.exe',
++        'C:\Windows\System32\ApplicationFrameHost.exe',
++        'C:\Windows\System32\oobe\UserOOBEBroker.exe',
+         'C:\Program Files\Boot Camp\Bootcamp.exe') { return 'helper' }
+
+-    # Завершаем только приложения из тех же сторонних каталогов, что закрывает
+-    # NTFS. Системные и общие каталоги, неизвестные и короткие пути требуют разбора.
+-    if ($Path -notmatch '^(C:\\Program Files(?: \(x86\))?)\\([^\\]+)\\.+\.exe\z' -or
+-        $Path.Substring(3) -match '[:*?"<>|/%~\x00-\x1f]|[. ]\\|\\\\') { return 'review' }
+-    $base = $Matches[1]
+-    $folder = $Matches[2]
+-    if ($folder -notin @(Get-StrictSharedFolders $base $AllowedExe)) { return 'close' }
+-    foreach ($root in Get-StrictNestedProgramRoots $base $AllowedExe) {
+-        if ($Path.StartsWith($root+'\',[StringComparison]::OrdinalIgnoreCase)) { return 'close' }
++    # Запрет чтения каталога не означает разрешения завершать все его процессы.
++    # Только известные приложения автозапуска. Проверка SID, службы, сеанса,
++    # защищённости файла и стадии подготовки обязательна в Close-StrictGuestApp.
++    if ($Path -in 'C:\Program Files (x86)\ABBYY Lingvo x6\LvAgent.exe',
++        'C:\Program Files (x86)\ABBYY Lingvo x6\LvAgent64.exe',
++        'C:\Program Files (x86)\Skillbrains\lightshot\Lightshot.exe' -or
++        $Path -match '^C:\\Program Files \(x86\)\\Skillbrains\\lightshot\\[0-9]+(?:\.[0-9]+){3}\\Lightshot\.exe\z') {
++        return 'close'
+     }
+@@ -90,2 +84,19 @@ function Get-StrictProgramRoots([string[]]$AllowedExe) {
+         }
++        # Общее имя производителя не даёт доступ ко всем IDE.
++        if ('JetBrains' -in $keep) {
++            $vendor = "$base\JetBrains"
++            if (Test-Path -LiteralPath $vendor -ErrorAction Stop) {
++                $dir = Get-Item -LiteralPath $vendor -Force -ErrorAction Stop
++                if (!$dir.PSIsContainer -or $dir.Attributes -band 1024) { throw 'Подмена каталога JetBrains.' }
++                $needed = @(foreach ($path in $AllowedExe) {
++                    if ($path.StartsWith("$vendor\",'OrdinalIgnoreCase')) {
++                        $path.Substring($vendor.Length+1).Split('\')[0]
++                    }
++                })
++                foreach ($entry in Get-ChildItem -LiteralPath $vendor -Force -ErrorAction Stop | Sort-Object Name) {
++                    if ($entry.Attributes -band 1024) { throw 'Неизвестная ссылка в каталоге JetBrains.' }
++                    if (!$entry.PSIsContainer -or $entry.Name -notin $needed) { $entry.FullName }
++                }
++            }
++        }
+         :nested foreach ($path in Get-StrictNestedProgramRoots $base $AllowedExe) {
+@@ -108 +119,109 @@ function Get-StrictProgramRoots([string[]]$AllowedExe) {
+ }
++
++# Общие источники проверяем до включения режима и ещё раз при входе.
++function Get-GuestStartupImage([string]$Command) {
++    $text = $Command.Trim()
++    if ($text -match '^"([^"]+\.exe)"(?:\s|\z)' -or $text -match '^([^\s"]+\.exe)(?:\s|\z)') {
++        $image=$Matches[1] -ireplace '%(SystemRoot|windir)%',$env:SystemRoot
++        if (!$image.Contains('%')) { return $image }
++    }
++    # Не угадывать границу пути с пробелами без кавычек.
++    return $null
++}
++
++# Запись не разрешает запуск в AppLocker. Узнаём только обычную
++# команду для программы, которую можно закрыть при подготовке Guest.
++function Get-GuestOptionalStartup([string]$Command) {
++    $text=$Command.Trim()
++    if ($text -match '^"(C:\\Program Files \(x86\)\\ABBYY Lingvo x6\\LvAgent\.exe)"(?: +/STARTUP)?\z') {
++        return $Matches[1]
++    }
++    $light='C:\Program Files (x86)\Skillbrains\lightshot\Lightshot.exe'
++    if ($text -ieq ('"'+$light+'"')) { return $light }
++    if ($text -ine $light) { return }
++    # Для некавыченной строки исключаем любую подмену более коротким путём.
++    foreach ($prefix in 'C:\Program','C:\Program.exe','C:\Program Files.exe') {
++        if (Test-Path -LiteralPath $prefix -ErrorAction Stop) { return }
++    }
++    $light
++}
++
++function Assert-GuestOptionalPublisher([string]$Path) {
++    Assert-StrictTrustedFiles @($Path)
++    $signature=Get-AuthenticodeSignature -LiteralPath $Path -ErrorAction Stop
++    $expected=if ($Path -like '*\ABBYY Lingvo x6\*') { 'ABBYY Production LLC' } else { 'Kilonova LLC' }
++    if ($signature.Status -ne 'Valid' -or !$signature.SignerCertificate -or
++        $signature.SignerCertificate.GetNameInfo('SimpleName',$false) -ine $expected) {
++        throw 'Не подтверждена подпись приложения автозапуска.'
++    }
++}
++
++function Get-GuestRunEntries([string]$Hive) {
++    foreach ($branch in 'SOFTWARE','SOFTWARE\WOW6432Node') {
++        foreach ($kind in 'Run','RunOnce','Policies\Explorer\Run') {
++            $key="$Hive\$branch\Microsoft\Windows\CurrentVersion\$kind"
++            if (!(Test-Path -LiteralPath $key -ErrorAction Stop)) { continue }
++            $run=Get-Item -LiteralPath $key -ErrorAction Stop
++            foreach ($name in $run.GetValueNames()) {
++                # Не разворачиваем переменные профиля другого пользователя от имени оператора.
++                $command=[string]$run.GetValue($name,$null,[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
++                $command=$command -ireplace '%(SystemRoot|windir)%',$env:SystemRoot
++                $optional=if ($Hive -eq 'HKLM:' -and $kind -eq 'Run') { Get-GuestOptionalStartup $command }
++                $image=if ($optional) { $optional } elseif (!$command.Contains('%')) { Get-GuestStartupImage $command }
++                $issue=if (!$image -and $command.Trim() -match '^[A-Za-z]:\\[^"]+\s[^"]+\.exe(?:\s|\z)') {
++                    'unquoted-path'
++                } elseif (!$image) { 'unknown-startup-image' }
++                [pscustomobject]@{
++                    ExecutablePath=$image;Issue=$issue;Scope=$kind
++                    Optional=[bool]$optional
++                    Direct=($command.Trim() -ieq $image -or $command.Trim() -ieq ('"'+$image+'"'))
++                }
++            }
++        }
++    }
++}
++
++function Get-GuestMachineStartup { Get-GuestRunEntries 'HKLM:' }
++
++function Get-GuestStartupFolder([string]$Base,[string]$Relative) {
++    # Не разрешаем ярлыки от имени администратора и не переходим на сетевые ресурсы.
++    if ($Base -notmatch '^C:\\(?:ProgramData|Users\\[^\\/:*?"<>|]+)\z' -or $Base -match '[. ]\z') { throw 'startup' }
++    $current='C:\'
++    foreach ($part in ($Base.Substring(3)+'\'+$Relative).Split('\')) {
++        $current=Join-Path $current $part
++        if (!(Test-Path -LiteralPath $current -ErrorAction Stop)) { return }
++        if ((Get-Item -LiteralPath $current -Force -ErrorAction Stop).Attributes -band 1024) { throw 'startup' }
++    }
++    foreach ($entry in Get-ChildItem -LiteralPath $current -Force -ErrorAction Stop) {
++        if ($entry.Name -ieq 'desktop.ini' -and !$entry.PSIsContainer) { continue }
++        [pscustomobject]@{ExecutablePath=$null;Issue='startup-entry-review'}
++    }
++}
++
++function Get-GuestCommonStartup {
++    $sub='Microsoft\Windows\Start Menu\Programs\Startup'
++    if ([Environment]::GetFolderPath('CommonStartup','DoNotVerify') -ine "$env:ProgramData\$sub") { throw 'startup' }
++    Get-GuestStartupFolder $env:ProgramData $sub
++}
++
++
++function Test-GuestSystemStartup($Item) {
++    $Item.Scope -eq 'Run' -and $Item.Direct -and
++        $Item.ExecutablePath -ieq 'C:\Windows\System32\SecurityHealthSystray.exe'
++}
++
++function Assert-StrictStartup {
++    $ErrorActionPreference='Stop'
++    foreach ($item in Get-GuestMachineStartup) {
++        if ($item.PSObject.Properties['Optional'] -and $item.Optional) {
++            Assert-GuestOptionalPublisher $item.ExecutablePath
++            continue
++        }
++        if (!(Test-GuestSystemStartup $item)) { throw 'Посторонняя или неоднозначная запись общего автозапуска. Выполните Check.' }
++        Assert-StrictTrustedFiles @($item.ExecutablePath)
++    }
++    if (@(Get-GuestCommonStartup).Count -or
++        @(Get-GuestStartupFolder 'C:\Users\Default' 'AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup').Count) {
++        throw 'Обнаружены элементы автозапуска для всех пользователей или в шаблоне профиля. Выполните Check.'
++    }
++}

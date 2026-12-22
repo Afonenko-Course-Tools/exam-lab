@@ -50,6 +50,30 @@ def exam_window(db, exam_id, now):
     }
 
 
+def selected_window(db, exam_id):
+    return db.execute(
+        "SELECT 1 FROM selected_exam_windows WHERE exam_id = ?", (exam_id,)
+    ).fetchone() is not None
+
+
+def current_selected_window(db, now):
+    # После закрытия допуска сохраняем контекст до возврата последнего ПК.
+    row = db.execute(
+        """SELECT exam_id FROM selected_exam_windows
+           ORDER BY rowid DESC LIMIT 1"""
+    ).fetchone()
+    if row:
+        exam_id = row["exam_id"]
+        if exam_window(db, exam_id, now)["state"] == "active" or db.execute(
+            """SELECT 1 FROM assignments a WHERE a.exam_id = ?
+               AND a.revision = (SELECT MAX(revision) FROM assignments
+                                 WHERE device_id = a.device_id) LIMIT 1""",
+            (exam_id,),
+        ).fetchone():
+            return exam_id
+    return None
+
+
 def require_exam_window(db, exam_id, now):
     if exam_window(db, exam_id, now)["state"] != "active":
         raise ValueError("Приём новых участников закрыт: экзамен не начат или завершён")
@@ -65,8 +89,16 @@ def ready_for_assignment(db, device_id, version, now):
         json.loads(device["latest_report"]) if device["latest_report"] else None,
         now,
     )
+    source_normal = (
+        report
+        and active["mode"] == "normal"
+        and report["mode"] == "normal"
+        and report["outcome"] == "source-applied"
+        and report["reason"] == "normal-sources-confirmed-usb-pending"
+    )
     normal = report and (
         (active["mode"] == "normal" and report["outcome"] == "applied")
+        or source_normal
         or is_local_cleanup(report)
     )
     boot = db.execute(
@@ -92,6 +124,15 @@ def ready_for_assignment(db, device_id, version, now):
         and support["revision"] == active["revision"]
         and support["console"] == "guest-absent"
         and support.get("usersSignedOut") is True
+        and (
+            not source_normal
+            or (
+                support.get("bootUtc") == boot["boot_utc"]
+                and support.get("observedUtc")
+                and report["observedUtc"] <= support["observedUtc"]
+                and fresh_observation(support, now)
+            )
+        )
         and installation["status"] == "installed"
     )
 
