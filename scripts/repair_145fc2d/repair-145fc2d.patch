@@ -625,3 +625,178 @@ new file mode 100644
 +    Remove-Item -LiteralPath $pol
 +    'PASS Registry.pol: обе политики Cortana сохраняются, изменённые файлы отклоняются.'
 +} finally { Remove-Item -LiteralPath $temporary -Recurse -Force }
+diff --git a/setup/installer/Install-FromHttps.ps1.in b/setup/installer/Install-FromHttps.ps1.in
+index 16e1dc3..d3b5468 100644
+--- a/setup/installer/Install-FromHttps.ps1.in
++++ b/setup/installer/Install-FromHttps.ps1.in
+@@ -403,3 +403,3 @@
+         Set-UpAlert
+-        Save-ExamLabOwnedTree $ownership (Join-Path $programFiles 'ExamLabAlert')
++        Save-ExamLabAlertTree $ownership
+         Save-ExamLabAlertRegistration $ownership
+@@ -480,3 +480,3 @@
+         Save-ExamLabOwnedTree $ownership $examLabCodePath $verifiedCode
+-        Save-ExamLabOwnedTree $ownership (Join-Path $programFiles 'ExamLabAlert')
++        Save-ExamLabAlertTree $ownership
+         Save-ExamLabOwnedFile $ownership (Join-Path ([Environment]::GetFolderPath('CommonDesktopDirectory')) 'ExamLab - Moodle.lnk')
+diff --git a/windows/alert/ExamLabAlert.ps1 b/windows/alert/ExamLabAlert.ps1
+index 2b56a08..fe1c40e 100644
+--- a/windows/alert/ExamLabAlert.ps1
++++ b/windows/alert/ExamLabAlert.ps1
+@@ -53,3 +53,3 @@ if ($Action -eq 'Initialize') {
+     }
+-    if (-not $init.HasPrivate) { [IO.FileSystemAclExtensions]::CreateDirectory($init.PrivatePath, $init.PrivateAcl) | Out-Null }
++    if (-not $init.HasPrivate) { [IO.FileSystemAclExtensions]::CreateDirectory($init.PrivateAcl, $init.PrivatePath) | Out-Null }
+     if (-not $init.HasStatus) {
+diff --git a/setup/installer/modules/Alert.ps1 b/setup/installer/modules/Alert.ps1
+index 5168a3e..617ef6e 100644
+--- a/setup/installer/modules/Alert.ps1
++++ b/setup/installer/modules/Alert.ps1
+@@ -28,9 +28,8 @@ function Read-ExamLabAlertIntent {
+         $intent.Files -isnot [pscustomobject]) { throw 'Некорректный защищённый intent Alert.' }
+-    $payload = @(Get-ExamLabAlertPayload)
+-    if (@($intent.Files.PSObject.Properties).Count -ne $payload.Count) { throw 'Состав intent Alert изменён.' }
+-    foreach ($entry in $payload) {
+-        $pin = $intent.Files.PSObject.Properties[$entry.Relative]
+-        if (-not $pin -or $pin.Value -cnotmatch '\A[A-F0-9]{64}\z' -or
+-            $pin.Value -cne (Get-FileHash -LiteralPath $entry.Source -Algorithm SHA256).Hash) {
+-            throw 'Текущий комплект Alert не совпадает с незавершённым intent.'
++    # Журнал описывает попытку предыдущего выпуска. Пути назначения из него не строим.
++    if (-not $intent.Files.PSObject.Properties['ExamLabAlert.ps1']) { throw 'Нет основной записи Alert.' }
++    foreach ($pin in $intent.Files.PSObject.Properties) {
++        if ($pin.Name -cnotmatch '\A(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*\.(?:ps1|psm1|cs)\z' -or
++            $pin.Name -match '^Private/' -or $pin.Value -isnot [string] -or $pin.Value -cnotmatch '\A[A-F0-9]{64}\z') {
++            throw 'Недопустимая запись в журнале Alert.'
+         }
+@@ -66,2 +65,6 @@ function Inspect-ExamLabAlert($Ownership) {
+     $root = Join-Path $programFiles 'ExamLabAlert'
++    $observed = @{}
++    $retired = @{}
++    $emptyCandidates = @()
++    $repair = $null -ne $intent
+     $rootExists = Test-Path -LiteralPath $root
+@@ -70,3 +73,3 @@ function Inspect-ExamLabAlert($Ownership) {
+         if (-not (Test-Path -LiteralPath $root -PathType Container)) { throw 'Путь ExamLabAlert занят файлом.' }
+-        $null = @(Get-ExamLabProtectedTreeItems $root)
++        $items = @(Get-ExamLabProtectedTreeItems $root)
+     }
+@@ -98,22 +101,37 @@ function Inspect-ExamLabAlert($Ownership) {
+     if ($rootExists) {
+-        if (-not (Test-ExamLabOwnedResource $Ownership $root)) {
+-            $allowed = @{}
+-            foreach ($entry in Get-ExamLabAlertPayload) {
+-                $relative = $entry.Relative.Replace('\','/')
++        $established = (Test-ExamLabOwnedResource $Ownership $root) -and -not ($intent -and $intent.Root)
++        $allowed = @{}
++        foreach ($entry in Get-ExamLabAlertPayload) {
++            $relative = $entry.Relative
++            $allowed[$relative] = $true
++            while ($relative.Contains('/')) {
++                $relative = $relative.Substring(0,$relative.LastIndexOf('/'))
+                 $allowed[$relative] = $true
+-                while ($relative.Contains('/')) { $relative = $relative.Substring(0,$relative.LastIndexOf('/')); $allowed[$relative] = $true }
+-            }
+-            foreach ($item in Get-ExamLabProtectedTreeItems $root) {
+-                $relative = [IO.Path]::GetRelativePath($root,$item.FullName).Replace('\','/')
+-                if ($relative -ceq 'Private' -or $relative.StartsWith('Private/',[StringComparison]::Ordinal)) { continue }
+-                if (-not $allowed.ContainsKey($relative)) { throw "Неизвестный элемент в Alert: $relative." }
+             }
++            $hash = Get-ExamLabProtectedFileHash (Join-Path $root $entry.Relative) $true
++            $observed[$entry.Relative] = $hash
++            if ($hash -ceq (Get-FileHash -LiteralPath $entry.Source).Hash) { continue }
++            $repair = $true
++            if (-not $hash -or $established) { continue }
++            $pin = $intent.Files.PSObject.Properties[$entry.Relative]
++            if (-not $pin -or $hash -cne $pin.Value) { throw "Содержимое Alert изменено: $($entry.Relative)." }
+         }
+-        foreach ($entry in Get-ExamLabAlertPayload) {
+-            $target = Join-Path $root $entry.Relative
+-            $hash = Get-ExamLabProtectedFileHash $target $true
+-            if (-not $hash) { continue }
+-            $currentHash = (Get-FileHash -LiteralPath $entry.Source -Algorithm SHA256).Hash
+-            $establishedRoot = (Test-ExamLabOwnedResource $Ownership $root) -and -not ($intent -and $intent.Root)
+-            if ($hash -cne $currentHash -and -not $establishedRoot) { throw "Содержимое Alert изменено: $target." }
++        foreach ($item in $items) {
++            $relative = [IO.Path]::GetRelativePath($root,$item.FullName).Replace('\','/')
++            if ($allowed.ContainsKey($relative) -or $relative -match '^Private(/|$)') { continue }
++            if ($item.PSIsContainer -and $intent -and @($intent.Files.PSObject.Properties.Name | Where-Object {
++                $_.StartsWith("$relative/", [StringComparison]::OrdinalIgnoreCase)
++            }).Count) {
++                $emptyCandidates += $item.FullName
++                continue
++            }
++            $pin = if ($intent) { $intent.Files.PSObject.Properties[$relative] }
++            if ($pin -and -not $item.PSIsContainer) {
++                if ((Get-ExamLabProtectedFileHash $item.FullName $true) -cne $pin.Value) {
++                    throw "Изменён устаревший файл Alert: $relative."
++                }
++                $retired[$item.FullName] = $pin.Value
++            } elseif (-not $established) {
++                throw "Неизвестный элемент в Alert: $relative."
++            }
+         }
+@@ -121,2 +139,3 @@ function Inspect-ExamLabAlert($Ownership) {
+     [pscustomobject]@{
++        EmptyCandidates = $emptyCandidates; Observed = $observed; Retired = $retired; Repair = $repair
+         Root = $root; RootExists = $rootExists; Initialized = ($init.HasPrivate -and $init.HasStatus -and $init.HasSource)
+@@ -129,5 +148,5 @@ function Get-ExamLabAlertPlan($Ownership) {
+         $observation = Inspect-ExamLabAlert $Ownership
+-        $status = if ($observation.RootExists -and $observation.Initialized) { 'Ready' } else { 'Repair' }
++        $status = if ($observation.RootExists -and $observation.Initialized -and -not $observation.Repair) { 'Ready' } else { 'Repair' }
+         [pscustomobject]@{
+-            Status = $status; Observation = $observation; Reason = 'Подтверждена конфигурация Alert.'
++            Status = $status; Observation = $observation; Reason = $(if ($status -eq 'Ready') { 'Подтверждена конфигурация Alert.' } else { 'Требуется установка или восстановление Alert.' })
+             Action = 'Доставить текущий код и восстановить отсутствующие собственные компоненты.'; Limitation = ''
+@@ -142,2 +161,14 @@ function Get-ExamLabAlertPlan($Ownership) {
+
++function Save-ExamLabAlertTree($Ownership) {
++    $root = Join-Path $programFiles 'ExamLabAlert'
++    $verified = foreach ($entry in Get-ExamLabAlertPayload) {
++        $path = Join-Path $root $entry.Relative
++        if ((Get-ExamLabProtectedFileHash $path $true) -cne (Get-FileHash -LiteralPath $entry.Source).Hash) {
++            throw "Файл Alert изменился до сохранения сведений о владении: $path."
++        }
++        $path
++    }
++    Save-ExamLabOwnedTree $Ownership $root -VerifiedFiles @($verified)
++}
++
+ function Set-UpAlert([switch]$ExistingForNormal) {
+@@ -149,5 +180,5 @@ function Set-UpAlert([switch]$ExistingForNormal) {
+     $intent = Read-ExamLabAlertIntent
++    $files = [ordered]@{}
++    foreach ($entry in Get-ExamLabAlertPayload) { $files[$entry.Relative] = (Get-FileHash -LiteralPath $entry.Source).Hash }
+     if (-not $intent) {
+-        $files = [ordered]@{}
+-        foreach ($entry in Get-ExamLabAlertPayload) { $files[$entry.Relative] = (Get-FileHash -LiteralPath $entry.Source -Algorithm SHA256).Hash }
+         $intent = [pscustomobject]@{Schema=1;Root=(-not $observation.RootExists);Status=(-not $observation.HasStatus);
+@@ -180,3 +211,4 @@ function Set-UpAlert([switch]$ExistingForNormal) {
+         $prior = Get-ExamLabProtectedFileHash $target $true
+-        $expected = (Get-FileHash -LiteralPath $entry.Source).Hash
++        if ("$prior" -cne "$($observation.Observed[$entry.Relative])") { throw "Файл Alert изменился после проверки: $target." }
++        $expected = $files[$entry.Relative]
+         if ($prior -ceq $expected) { continue }
+@@ -188,2 +220,23 @@ function Set-UpAlert([switch]$ExistingForNormal) {
+
++    # Убираем лишь выведенный из поставки код из защищённого журнала.
++    foreach ($path in $observation.Retired.Keys) {
++        if ((Get-ExamLabProtectedFileHash $path $true) -cne $observation.Retired[$path]) {
++            throw "Файл Alert изменился перед очисткой: $path."
++        }
++        [IO.File]::Delete($path)
++    }
++    foreach ($path in ($observation.EmptyCandidates | Sort-Object Length -Descending)) {
++        Assert-ExamLabProtectedPath $path -Readable
++        if (-not @(Get-ChildItem -LiteralPath $path -Force -ErrorAction Stop).Count) {
++            [IO.Directory]::Delete($path)
++        }
++    }
++    foreach ($entry in Get-ExamLabAlertPayload) {
++        if ((Get-ExamLabProtectedFileHash (Join-Path $alertRoot $entry.Relative) $true) -cne $files[$entry.Relative]) {
++            throw "Проверка комплекта Alert перед запуском не пройдена: $($entry.Relative)."
++        }
++    }
++    $intent.Files = [pscustomobject]$files
++    Write-ExamLabAlertIntent $intent
++
+     $beforeInitialize = Get-ExamLabAlertInitialization $alertRoot

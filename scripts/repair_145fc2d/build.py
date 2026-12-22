@@ -20,6 +20,8 @@ INSTALL = "setup/Install-FromHttps.ps1"
 ENTRY = "setup/bootstrap/Start-ExamLab.ps1.in"
 NATIVE = "setup/bootstrap/Start-ExamLab.Native.ps1.in"
 BUNDLE = {
+    "windows/alert/ExamLabAlert.ps1": "windows/alert/ExamLabAlert.ps1",
+    "setup/installer/modules/Alert.ps1": "setup/installer/modules/Alert.ps1",
     INSTALL: "setup/installer/Install-FromHttps.ps1.in",
     "setup/Prepare-ExamLab.ps1": "setup/software/Prepare-ExamLab.ps1",
     **{
@@ -99,7 +101,10 @@ def test(tree, files):
     )
     for name, data in files.items():
         if (
-            name.startswith(("setup/software/modules/", "windows/shared/native/"))
+            name.startswith((
+                "setup/software/modules/", "windows/shared/native/", "windows/alert/",
+                "windows/accounts/native/", "windows/ExamLab.LocalAccounts.ps1",
+            ))
             and name not in BUNDLE
         ):
             path = tree / name
@@ -108,8 +113,9 @@ def test(tree, files):
     workers = tree / "tests/windows/bootstrap"
     workers.mkdir()
     shutil.copy(HERE / "worker-encoding-logic.ps1", workers)
+    shutil.copy(HERE / "alert-lifecycle-logic.ps1", tree / "tests/windows/installation")
     tests = sorted((tree / "tests/windows").glob("*/*-logic.ps1"))
-    if len(tests) != 4:
+    if len(tests) != 5:
         raise RuntimeError("Неполный набор тестов")
     for path in tests:
         subprocess.run(
