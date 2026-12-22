@@ -219,7 +219,7 @@ def is_local_cleanup(report):
     )
 
 
-def installation_status(db, device_id, expected_version, now):
+def installation_status(db, device_id, expected_version, now, compatibility=None):
     row = db.execute(
         "SELECT installation, installation_seen FROM device_campaign WHERE device_id = ?",
         (device_id,),
@@ -232,7 +232,7 @@ def installation_status(db, device_id, expected_version, now):
         report = json.loads(row["installation"])
         return {
             "status": "installed"
-            if report["version"] == expected_version
+            if report["version"] == expected_version or compatibility == (expected_version, report["version"])
             else "other-release",
             **report,
         }

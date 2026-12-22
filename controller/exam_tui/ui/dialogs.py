@@ -1,15 +1,14 @@
 """Диалоги подтверждения и карточка места."""
 
-from textual.binding import Binding
-from textual.widgets import Button
-from textual.app import ComposeResult
-from textual.containers import Horizontal
-from textual.widgets import Input
-from textual.screen import ModalScreen
-from textual.widgets import Static
+from typing import ClassVar
+
 from rich.text import Text
-from textual.containers import Vertical
-from textual.containers import VerticalScroll
+from textual.app import ComposeResult
+from textual.binding import Binding
+from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.screen import ModalScreen
+from textual.widgets import Button, Input, Static
+
 from exam_tui.presentation.labels import ASSIGNMENT_RESULT, RED
 from exam_tui.presentation.places import (
     place_guidance,
@@ -22,11 +21,29 @@ from exam_tui.presentation.places import (
 )
 
 
+def dialog_layout(text):
+    # Короткий вопрос оставляет видимой основную таблицу. Большие списки
+    # прокручиваются отдельно от кнопок, включая терминалы 80×24.
+    return "dialog short" if len(text) <= 200 and text.count("\n") < 5 else "dialog"
+
+
 class Dialog(ModalScreen):
-    BINDINGS = [Binding("escape", "cancel", "Закрыть", show=False)]
+    BINDINGS: ClassVar[list[Binding]] = [
+        Binding("escape", "cancel", "Закрыть", show=False),
+        Binding("pageup", "page_up", "Выше", show=False),
+        Binding("pagedown", "page_down", "Ниже", show=False),
+    ]
+
+    def action_page_up(self):
+        self.query_one(".dialog-content", VerticalScroll).scroll_page_up(animate=False)
+
+    def action_page_down(self):
+        self.query_one(".dialog-content", VerticalScroll).scroll_page_down(
+            animate=False
+        )
 
     def on_resize(self, event):
-        self.set_class(event.size.width < 72, "compact")
+        self.set_class(event.size.width <= 80 or event.size.height <= 25, "compact")
 
     def action_cancel(self):
         self.dismiss(None)
@@ -39,17 +56,22 @@ class MessageDialog(Dialog):
         self.content_text = content
 
     def compose(self) -> ComposeResult:
-        with Vertical(classes="dialog"):
+        with Vertical(classes=dialog_layout(self.content_text)):
             yield Static(self.title_text, classes="dialog-title", markup=False)
             with VerticalScroll(classes="dialog-content"):
                 yield Static(self.content_text, markup=False, id="message")
-            yield Button("Закрыть", id="close", variant="primary")
+            yield Button("Esc Закрыть", id="close", variant="primary")
 
     def on_button_pressed(self, event):
+        event.stop()
         self.action_cancel()
 
 
 class ConfirmDialog(Dialog):
+    BINDINGS: ClassVar[list[Binding]] = [
+        Binding("f5", "confirm", "Подтвердить", show=False)
+    ]
+
     def __init__(self, title, text, *, prompt=None, value=""):
         super().__init__()
         self.title_text = title
@@ -58,7 +80,7 @@ class ConfirmDialog(Dialog):
         self.value = value
 
     def compose(self) -> ComposeResult:
-        with Vertical(classes="dialog"):
+        with Vertical(classes=dialog_layout(self.message)):
             yield Static(self.title_text, classes="dialog-title", markup=False)
             with VerticalScroll(classes="dialog-content"):
                 yield Static(self.message, markup=False)
@@ -71,13 +93,15 @@ class ConfirmDialog(Dialog):
                 )
             yield Static("", id="input-error", markup=False)
             with Horizontal(classes="button-row"):
-                yield Button("Отмена", id="cancel")
-                yield Button("Подтвердить", id="confirm", variant="primary")
+                yield Button("Esc Отмена", id="cancel")
+                yield Button("F5 Подтвердить", id="confirm", variant="primary")
+                if len(self.message) > 180:
+                    yield Static("PgUp/PgDn", classes="scroll-hint")
 
     def on_mount(self):
         self.query_one("#answer" if self.prompt else "#cancel").focus()
 
-    def confirm(self):
+    def action_confirm(self):
         if self.prompt:
             answer = self.query_one(Input).value.strip()
             if not answer:
@@ -88,16 +112,34 @@ class ConfirmDialog(Dialog):
             self.dismiss(True)
 
     def on_input_submitted(self, event):
-        self.confirm()
+        self.action_confirm()
 
     def on_button_pressed(self, event):
+        event.stop()
         if event.button.id == "confirm":
-            self.confirm()
+            self.action_confirm()
         else:
             self.action_cancel()
 
 
 class PlaceDialog(Dialog):
+    BINDINGS: ClassVar[list[Binding]] = [
+        Binding(key, f"choose('{name}')", show=False)
+        for key, name in (
+            ("1", "guest"),
+            ("2", "submit"),
+            ("3", "dismiss-alert"),
+            ("4", "recover-normal"),
+            ("5", "bind"),
+            ("6", "move"),
+            ("f3", "details"),
+        )
+    ]
+
+    def action_choose(self, name):
+        for button in self.query(f"#{name}").results(Button):
+            button.press()
+
     def __init__(self, detail, exam_id, owner, *, manual=False):
         super().__init__()
         self.detail = detail
@@ -113,8 +155,12 @@ class PlaceDialog(Dialog):
             for alert in row["alerts"]
         )
         student = place_student(row, manual=self.manual)
-        network_pending = row.get("networkPhasePending") or row.get("networkLoginPending")
-        guest_confirmable = row["guestState"] == "present" and bool(student) and not network_pending
+        network_pending = row.get("networkPhasePending") or row.get(
+            "networkLoginPending"
+        )
+        guest_confirmable = (
+            row["guestState"] == "present" and bool(student) and not network_pending
+        )
         can_submit = (row["guestReady"] and student and not network_pending) or (
             row.get("canSubmitAfterExit")
             and visible_guest_exit(row, manual=self.manual)
@@ -130,16 +176,16 @@ class PlaceDialog(Dialog):
                 )
             if self.manual:
                 with Horizontal(classes="button-row"):
-                    yield Button("Назначить ФИО для пробы", id="bind")
-                    yield Button("Пересадить", id="move", disabled=not row["student"])
+                    yield Button("5 Назначить ФИО", id="bind")
+                    yield Button("6 Пересадить", id="move", disabled=not row["student"])
             with Horizontal(classes="button-row"):
                 yield Button(
-                    "Подтвердить Guest",
+                    "1 Сверить Guest",
                     id="guest",
                     disabled=not (guest_confirmable and row["machineReady"]),
                 )
                 yield Button(
-                    "Сверить сдачу",
+                    "2 Сдача",
                     id="submit",
                     variant="success",
                     disabled=not can_submit
@@ -147,18 +193,19 @@ class PlaceDialog(Dialog):
                 )
                 if self.owner:
                     yield Button(
-                        "Снять тревогу",
+                        "3 Снять тревогу",
                         id="dismiss-alert",
                         variant="error",
                         disabled=not can_dismiss,
                     )
             if self.owner and row.get("canRecoverNormal"):
-                yield Button("Восстановить обычный режим", id="recover-normal")
+                yield Button("4 Восстановить обычный режим", id="recover-normal")
             with Horizontal(classes="button-row"):
-                yield Button("Отчёт", id="details")
-                yield Button("Закрыть", id="close")
+                yield Button("F3 Отчёт", id="details")
+                yield Button("Esc Закрыть", id="close")
 
     def on_button_pressed(self, event):
+        event.stop()
         self.dismiss(None if event.button.id == "close" else event.button.id)
 
 
@@ -206,4 +253,7 @@ class GroupDialog(MessageDialog):
                 else:
                     report.append(f"{label} · ждём свежий отчёт ПК", color)
             report.append("\n")
+        self.query_one(".dialog", Vertical).set_class(
+            dialog_layout(report.plain) == "dialog short", "short"
+        )
         self.query_one("#message", Static).update(report)

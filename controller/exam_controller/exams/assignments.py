@@ -8,14 +8,20 @@ from exam_controller.exams.campaigns import (
     is_local_cleanup,
     support_snapshot,
 )
-from exam_controller.contracts.constants import READINESS_TIMEOUT, SESSION_FIELDS
+from exam_controller.contracts.constants import (
+    MAX_REVISION,
+    READINESS_CLOCK_SKEW,
+    READINESS_TIMEOUT,
+    SELECTED_SCOPE,
+    SESSION_FIELDS,
+)
 from exam_controller.devices.registry import (
     assign_locked,
     current_assignment,
     device_row,
 )
 from exam_controller.contracts.validation import parse_utc
-from exam_controller.devices.readiness import elapsed_seconds, fresh_observation
+from exam_controller.devices.readiness import elapsed_seconds, fresh_observation, observation_age
 from exam_controller.exams.sessions import (
     campaign_observation,
     ended_guest_matches,
@@ -79,65 +85,155 @@ def require_exam_window(db, exam_id, now):
         raise ValueError("Приём новых участников закрыт: экзамен не начат или завершён")
 
 
-def ready_for_assignment(db, device_id, version, now):
-    device = device_row(db, device_id)
-    active = current_assignment(db, device_id)
-    report = confirmed_report(
-        db,
-        device_id,
-        active,
-        json.loads(device["latest_report"]) if device["latest_report"] else None,
-        now,
-    )
-    source_normal = (
-        report
-        and active["mode"] == "normal"
-        and report["mode"] == "normal"
-        and report["outcome"] == "source-applied"
-        and report["reason"] == "normal-sources-confirmed-usb-pending"
-    )
-    normal = report and (
-        (active["mode"] == "normal" and report["outcome"] == "applied")
-        or source_normal
-        or is_local_cleanup(report)
-    )
+def admission(code, reason, action):
+    return {"ready": code in ("ready", "assigned"), "code": code, "reason": reason, "action": action}
+
+
+def selected_admission_block(db, exam_id, now, selected_lti):
+    if not selected_lti:
+        return admission("lti-disabled", "Не настроен вход LTI",
+                         "Администратору нужно включить выдачу сертификатов LTI на контроллере.")
+    if exam_id == SELECTED_SCOPE and any(
+        exam_window(db, row["exam_id"], now)["state"] == "active"
+        for row in db.execute("SELECT exam_id FROM exam_windows WHERE auto_version IS NOT NULL")
+    ):
+        return admission("automatic-window", "Есть автоматический допуск",
+                         "Закройте действующий автоматический допуск перед выбором отдельных ПК.")
+    return None
+
+
+def clock_block(observed, received, now, *, boot_utc=None):
+    # Сравниваем часы в момент приёма одного опроса. Возраст просматриваемой
+    # строки и время завершения перехода normal не являются сдвигом часов.
+    if not observed or elapsed_seconds(received, now) >= READINESS_TIMEOUT:
+        return None
+    delta = observation_age(observed, parse_utc(received))
+    if delta >= READINESS_TIMEOUT:
+        code, direction = "clock-behind", "отстаёт"
+    elif delta < -READINESS_CLOCK_SKEW or (boot_utc and boot_utc > received):
+        code, direction = "clock-ahead", "спешит"
+    else:
+        return None
+    seconds = str(round(abs(delta))) if abs(delta) >= 1 else "<1"
+    return admission(code, f"ПК {direction} на {seconds} с",
+                     "Проверьте часы Windows и синхронизацию с сервером. "
+                     "Возможна задержка доставки. Дождитесь нового опроса и обновите список.")
+
+
+def normal_admission(db, device_id, active, report, version, now, compatibility):
     boot = db.execute(
         "SELECT * FROM device_boots WHERE device_id = ?", (device_id,)
     ).fetchone()
     support = support_snapshot(db, device_id, now)
-    installation = installation_status(db, device_id, version, now)
+    boot_recent = boot and elapsed_seconds(boot["received_utc"], now) < READINESS_TIMEOUT
+    if support:
+        clock = clock_block(support.get("observedUtc"), support["receivedUtc"], now,
+                            boot_utc=support.get("bootUtc"))
+        if clock:
+            return clock
+        if boot and support["fresh"] and support.get("bootUtc") and support["bootUtc"] < boot["boot_utc"]:
+            return admission("boot-earlier", "Более ранняя загрузка",
+                             "Дождитесь следующего опроса. Если время Windows перевели назад и отказ сохраняется, "
+                             "перезагрузите ПК в обычном режиме.")
+    if not boot:
+        return admission("boot-missing", "Нет данных о загрузке",
+                         "Убедитесь, что ПК включён и клиент ExamLab передаёт отчёты. Обновите список.")
+    if not boot_recent:
+        return admission("boot-stale", "Нет свежего опроса",
+                         f"Более {READINESS_TIMEOUT} с нет подтверждения загрузки. Проверьте связь ПК с сервером.")
+    if not fresh_observation({"observedUtc": boot["observed_utc"]}, now):
+        return clock_block(boot["observed_utc"], boot["received_utc"], now) or admission(
+            "observation-stale", "Наблюдение устарело",
+            "Дождитесь следующего опроса. Если отказ повторяется, проверьте часы Windows и связь.")
+    installation = installation_status(db, device_id, version, now, compatibility)
+    if installation["status"] == "unconfirmed":
+        return admission("installation-unknown", "Нет отчёта установки",
+                         "Проверьте итог установки ExamLab на ПК и дождитесь передачи свежего отчёта.")
+    if installation["status"] != "installed":
+        return admission("other-release", "Другая версия ExamLab",
+                         f"На ПК выпуск {installation['version'][:12]}, нужен {str(version)[:12]}. Обновите установку.")
     roster = db.execute("SELECT reset_utc FROM teacher_roster WHERE id = 1").fetchone()
-    visible = (
-        not roster
-        or roster["reset_utc"] is None
-        or installation.get("completedUtc", "") > roster["reset_utc"]
+    if roster and roster["reset_utc"] and installation["completedUtc"] <= roster["reset_utc"]:
+        return admission("roster-reset", "Список ПК сброшен",
+                         "Повторите установку после сброса списка ПК.")
+    if not report:
+        return admission("report-missing", "Нет подтверждения режима",
+                         "Дождитесь актуального отчёта об обычном режиме для текущего назначения.")
+    if report["observedUtc"] < boot["boot_utc"]:
+        return admission("previous-boot", "Отчёт до перезагрузки",
+                         "Дождитесь подтверждения обычного режима после последней загрузки Windows.")
+    source_normal = (
+        active["mode"] == "normal" and report["mode"] == "normal"
+        and report["outcome"] == "source-applied"
+        and report["reason"] == "normal-sources-confirmed-usb-pending"
     )
-    return bool(
-        visible
-        and normal
-        and boot
-        and elapsed_seconds(boot["received_utc"], now) < READINESS_TIMEOUT
-        and report["observedUtc"] >= boot["boot_utc"]
-        and fresh_observation({"observedUtc": boot["observed_utc"]}, now)
-        and support
-        and support["fresh"]
-        and support["revision"] == active["revision"]
-        and support["console"] == "guest-absent"
-        and support.get("usersSignedOut") is True
-        and (
-            not source_normal
-            or (
-                support.get("bootUtc") == boot["boot_utc"]
-                and support.get("observedUtc")
-                and report["observedUtc"] <= support["observedUtc"]
-                and fresh_observation(support, now)
-            )
-        )
-        and installation["status"] == "installed"
-    )
+    if not (active["mode"] == "normal" and report["outcome"] == "applied"
+            or source_normal or is_local_cleanup(report)):
+        if report["reason"] == "autologon-restore-pending":
+            return admission("autologon", "Проверьте автовход",
+                             "Завершите восстановление автовхода Windows и проверьте обычный режим.")
+        return admission("normal-unconfirmed", "Обычный режим не подтверждён",
+                         "Проверьте результат возврата на ПК и дождитесь подтверждения обычного режима.")
+    if not support or not support["fresh"] or support["revision"] != active["revision"]:
+        return admission("support-missing", "Нет свежих данных о сеансах",
+                         "Дождитесь сведений о сеансах Windows для текущего назначения и обновите список.")
+    if source_normal or support.get("observedUtc"):
+        if support.get("bootUtc") != boot["boot_utc"] or not support.get("observedUtc"):
+            return admission("support-boot", "Нет сеансов текущей загрузки",
+                             "Дождитесь отчёта о сеансах после последней загрузки Windows.")
+        if not fresh_observation(support, now):
+            return admission("support-stale", "Данные о сеансах устарели",
+                             "Дождитесь нового опроса и обновите список.")
+        if source_normal and report["observedUtc"] > support["observedUtc"]:
+            return admission("support-before-normal", "Данные до смены режима",
+                             "Дождитесь проверки сеансов после перехода в обычный режим.")
+    if support["console"] == "guest-present":
+        return admission("guest-present", "Guest ещё в системе",
+                         "Завершите сеанс Guest в Windows и дождитесь нового опроса.")
+    if support["console"] != "guest-absent":
+        return admission("guest-unknown", "Нет данных о выходе Guest",
+                         "Проверьте состояние Guest на ПК и дождитесь подтверждения выхода.")
+    if support.get("usersSignedOut") is not True:
+        if support.get("usersSignedOut") is None:
+            return admission("sessions-unknown", "Нет данных о выходе",
+                             "Клиент не передал результат проверки сеансов Windows. Проверьте версию клиента.")
+        return admission("sessions-open", "Выход не подтверждён",
+                         "Выйдите из всех сеансов Windows, включая отключённые и заблокированные. "
+                         "Если все вышли, проверьте доступность сведений о сеансах.")
+    return admission("ready", "Можно назначить", "Выберите ПК и нажмите E.")
 
 
-def auto_assign_ready_places(db, now, *, device_id=None):
+def ready_for_assignment(db, device_id, version, now, compatibility=None):
+    device = device_row(db, device_id)
+    active = current_assignment(db, device_id)
+    report = confirmed_report(db, device_id, active, json.loads(device["latest_report"] or "null"), now)
+    return normal_admission(db, device_id, active, report, version, now, compatibility)["ready"]
+
+
+def exam_admission(db, device_id, active, report, exam_id, version, now, automatic_lti,
+                   compatibility=None, *, preview=False):
+    """Единственное решение для строки панели и явной команды E в транзакции."""
+    if active["mode"] == "exam" and not is_local_cleanup(report):
+        if active["examId"] != exam_id:
+            return admission("other-exam", "Назначен другой экзамен",
+                             "Проверьте текущее назначение и завершите работу в прежнем режиме.")
+        return admission("assigned", "Уже назначен", "Проверьте результат применения режима на ПК.")
+    if active["revision"] == MAX_REVISION:
+        return admission("revision-limit", "Исчерпаны номера назначений",
+                         "Обратитесь к администратору контроллера.")
+    window = exam_window(db, exam_id, now)["state"]
+    if window == "ended":
+        return admission("window-ended", "Допуск закрыт",
+                         "Завершите текущую группу перед новым назначением.")
+    if not automatic_lti:
+        return admission("ready", "Можно назначить", "Выберите ПК и нажмите E.")
+    if window == "not-started" and not (preview and exam_id == SELECTED_SCOPE):
+        return admission("window-not-started", "Допуск ещё не открыт",
+                         "Откройте допуск в панели экзамена.")
+    return normal_admission(db, device_id, active, report, version, now, compatibility)
+
+
+def auto_assign_ready_places(db, now, *, device_id=None, compatibility=None):
     windows = [
         row
         for row in db.execute(
@@ -164,12 +260,12 @@ def auto_assign_ready_places(db, now, *, device_id=None):
             (selected, window["exam_id"]),
         ).fetchone():
             continue
-        if ready_for_assignment(db, selected, window["auto_version"], now):
+        if ready_for_assignment(db, selected, window["auto_version"], now, compatibility):
             assign_locked(db, selected, window["exam_id"])
 
 
 def group_assign(
-    db, exam_id, mode, selection, targets, now, *, automatic_lti=False, version=None
+    db, exam_id, mode, selection, targets, now, *, automatic_lti=False, version=None, compatibility=None
 ):
     devices = [
         row["device_id"]
@@ -180,7 +276,7 @@ def group_assign(
             device_id
             for device_id in devices
             if (
-                ready_for_assignment(db, device_id, version, now)
+                ready_for_assignment(db, device_id, version, now, compatibility)
                 if mode == "exam"
                 else current_assignment(db, device_id)["examId"] == exam_id
                 or (not automatic_lti and get_place(db, device_id, exam_id) is not None)
@@ -198,11 +294,17 @@ def group_assign(
             )
             report = confirmed_report(db, device_id, active, latest, now)
             local_cleanup = is_local_cleanup(report)
-            if (
-                active["mode"] == "exam"
-                and active["examId"] != exam_id
-                and not (mode == "exam" and local_cleanup)
-            ):
+            if mode == "exam":
+                decision = exam_admission(
+                    db, device_id, active, report, exam_id, version, now, automatic_lti, compatibility
+                )
+                if not decision["ready"]:
+                    results.append({
+                        "deviceId": device_id, "status": "blocked", "examAdmission": decision,
+                        "reason": f"{decision['reason']}. {decision['action']}",
+                    })
+                    continue
+            elif active["mode"] == "exam" and active["examId"] != exam_id:
                 raise ValueError("Назначен другой экзамен")
             target = targets.get(device_id)
             if mode == "normal" and local_cleanup and target is not None:
@@ -226,26 +328,6 @@ def group_assign(
                         "Сеанс Guest изменился или связь устарела. Обновите список"
                     )
             force = mode == "exam" and bool(local_cleanup)
-            if (
-                mode == "exam"
-                and (active["examId"] != exam_id or force)
-                and (
-                    automatic_lti
-                    or db.execute(
-                        "SELECT 1 FROM exam_windows WHERE exam_id = ?", (exam_id,)
-                    ).fetchone()
-                )
-            ):
-                require_exam_window(db, exam_id, now)
-            if (
-                mode == "exam"
-                and automatic_lti
-                and (active["examId"] != exam_id or force)
-                and not ready_for_assignment(db, device_id, version, now)
-            ):
-                raise ValueError(
-                    "Нужны свежий подтверждённый normal, выход всех пользователей и готовая установка текущего выпуска"
-                )
             assigned = assign_locked(
                 db, device_id, exam_id if mode == "exam" else None, force=force
             )

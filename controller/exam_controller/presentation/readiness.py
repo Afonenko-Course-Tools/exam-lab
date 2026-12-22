@@ -11,7 +11,7 @@ from exam_controller.exams.campaigns import (
     is_local_cleanup,
 )
 from exam_controller.contracts.constants import READINESS_TIMEOUT, SESSION_FIELDS
-from exam_controller.exams.assignments import exam_window
+from exam_controller.exams.assignments import exam_window, exam_admission
 from exam_controller.contracts.validation import iso_utc
 from exam_controller.devices.readiness import device_status, readiness_snapshots
 from exam_controller.exams.sessions import (
@@ -114,7 +114,8 @@ def readiness_html(snapshots, now):
 
 
 def teacher_snapshot(
-    db, device, exam_id, version, now, details=False, *, automatic_lti=False
+    db, device, exam_id, version, now, details=False, *, automatic_lti=False,
+    compatibility=None, admission_block=None,
 ):
     device_id = device["device_id"]
     snapshot = device_status(db, device, now, READINESS_TIMEOUT)
@@ -211,7 +212,11 @@ def teacher_snapshot(
         "sessionIdentityStatus": binding["state"]
         if binding and observation and observation["state"] == "present"
         else None,
-        "installation": installation_status(db, device_id, version, now),
+        "installation": installation_status(db, device_id, version, now, compatibility),
+        "examAdmission": admission_block or exam_admission(
+            db, device_id, active, report, exam_id, version, now, automatic_lti, compatibility,
+            preview=True,
+        ),
         "connection": snapshot["connection"],
         "connectionAgeSeconds": snapshot["connectionAgeSeconds"],
         "examId": active["examId"],

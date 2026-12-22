@@ -187,7 +187,10 @@ class PollHandler(BaseHTTPRequestHandler):
                 raise RequestError("incomplete-body")
             device_id, result, readiness, client = parse_poll(body)
             with closing(connect(self.server.db_path)) as db, db:
-                response = poll(db, device_id, bearer[1], result, readiness, client)
+                response = poll(
+                    db, device_id, bearer[1], result, readiness, client,
+                    compatibility=getattr(self.server, "installation_compatibility", None),
+                )
                 bound_boot = (
                     assignment_boot(db, device_id, response["revision"])
                     if response["mode"] == "exam"

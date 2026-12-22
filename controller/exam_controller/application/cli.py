@@ -7,6 +7,8 @@ import json
 from contextlib import nullcontext
 import os
 import pwd
+import re
+import sys
 from exam_controller.transport.teacher_socket import serve_teacher
 import sqlite3
 from datetime import timedelta
@@ -55,6 +57,16 @@ from exam_controller.artifacts.uploads import DiagnosticStore, FileTraceStore, W
 from exam_controller.presentation.readiness import readiness_table
 
 
+def compatible_installation(value, version):
+    if not value or not version or not re.fullmatch(r"[a-f0-9]{40}:[a-f0-9]{40}", value):
+        raise ValueError("Для совместимости нужны две полные ревизии в виде ТЕКУЩАЯ:ДОПУСТИМАЯ и --teacher-version")
+    target, compatible = value.split(":")
+    if target != version:
+        print("Совместимость установок отключена. Изменилась версия контроллера.", file=sys.stderr)
+        return None
+    return (target, compatible)
+
+
 def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(
@@ -87,6 +99,10 @@ def main():
     )
     serve_cmd.add_argument("--teacher-socket", type=Path, metavar="PATH")
     serve_cmd.add_argument("--teacher-version", metavar="VERSION")
+    serve_cmd.add_argument(
+        "--compatible-installation", metavar="CURRENT:COMPATIBLE",
+        help="Разрешить указанную совместимую установку только для текущей ревизии комплекта",
+    )
     serve_cmd.add_argument("--owner-uid", type=int, metavar="UID")
     serve_cmd.add_argument(
         "--teacher-uid", type=int, action="append", default=[], metavar="UID"
@@ -149,6 +165,12 @@ def main():
     confirm.add_argument("--wazuh", required=True, action="store_true")
     args = parser.parse_args()
     command = args.command
+    compatibility = None
+    if command == "serve" and args.compatible_installation is not None:
+        try:
+            compatibility = compatible_installation(args.compatible_installation, args.teacher_version)
+        except ValueError as error:
+            parser.error(str(error))
     if command == "serve" and not 1 <= args.port <= 65535:
         parser.error("Порт должен быть в диапазоне от 1 до 65535")
     if (
@@ -335,6 +357,7 @@ def main():
                         request,
                         automatic_lti_exams=args.automatic_lti_exam,
                         selected_lti=lti_issuer is not None,
+                        compatibility=compatibility,
                     ),
                 )
             with (
@@ -342,6 +365,7 @@ def main():
                 teacher,
             ):
                 server.db_path = path
+                server.installation_compatibility = compatibility
                 server.lti_binding_token = lti_binding_token
                 server.lti_issuer = lti_issuer
                 server.automatic_lti_exams = frozenset(args.automatic_lti_exam)

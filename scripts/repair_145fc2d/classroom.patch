@@ -1,8 +1,18 @@
 diff --git a/bootstrap/setup/ExamLabInventory.ps1 b/bootstrap/setup/ExamLabInventory.ps1
-index bc3fba7..cd311da 100644
+index bc3fba7..05e14f4 100644
 --- a/bootstrap/setup/ExamLabInventory.ps1
 +++ b/bootstrap/setup/ExamLabInventory.ps1
-@@ -550,14 +550,21 @@ $apps = Get-GuestApplicationInventory
+@@ -358,2 +358,9 @@ try {
+         if ($seat.SharedPC.Status -eq 'Unavailable') { 'В этом сеансе не удалось прочитать экземпляр Shared PC.' }
++        if ($seat.PSObject.Properties['SignIn']) {
++            if ($seat.SignIn.AutoLogon -eq 'Enabled') { 'Включён автовход Windows. При подготовке и возврате из экзамена проверяется исходная учётная запись.' }
++            elseif ($seat.SignIn.AutoLogon -eq 'Unknown') { 'Состояние автовхода Windows не прочитано.' }
++            else { 'Явный автовход Windows не включён. Установщик не создаёт новый автовход.' }
++            if ($seat.SignIn.LocalUsers -eq 'Hidden') { 'Политика перечисления локальных пользователей отключена. Apply проверит показ обычных учётных записей после Shared PC.' }
++            'Видимость плиток нужно подтвердить на экране после выхода из Guest.'
++        }
+         if ($seat.PSObject.Properties['SignInPolicy']) {
+@@ -550,14 +557,21 @@ $apps = Get-GuestApplicationInventory
  $apps | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $report 'guest-applications.json') -Encoding UTF8
 -$policySource = if ($apps.profile -eq 'seat') { 'профиль места' } else { 'типовой список, требуется сверка' }
 -$lines += '', '[Программы Guest]',
@@ -35,6 +45,57 @@ index bc3fba7..cd311da 100644
 +    "Совпадений со списком EXE — $($apps.counts.allow), вспомогательных — $($apps.counts.helper), ожидаем завершения входа — $($apps.counts.wait).",
 +    'Приложение из списка разрешённых EXE не получает автоматического разрешения на запуск с параметрами при входе.'
  $sourceStatus | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $raw 'source-status.json') -Encoding UTF8
+diff --git a/bootstrap/setup/ExamLabSignInPolicy.ps1 b/bootstrap/setup/ExamLabSignInPolicy.ps1
+index a1c27be..fd76172 100644
+--- a/bootstrap/setup/ExamLabSignInPolicy.ps1
++++ b/bootstrap/setup/ExamLabSignInPolicy.ps1
+@@ -1,4 +1,6 @@
+ ﻿function Get-ExamLabSignInPolicy {
+-    $path = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
+-    $name = 'DontDisplayLastUserName'
++    param([ValidateSet('DontDisplayLastUserName','EnumerateLocalUsers','HideFastUserSwitching')][string]$Name='DontDisplayLastUserName')
++    $path = if ($Name -eq 'EnumerateLocalUsers') { 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\System' }
++        else { 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' }
++    $shown = [int]($Name -eq 'EnumerateLocalUsers')
+     $result = [ordered]@{
+@@ -7,2 +9,6 @@
+     try {
++        if (-not (Test-Path -LiteralPath $path -ErrorAction Stop)) {
++            $result.Status = 'NotConfigured'
++            return [pscustomobject]$result
++        }
+         $key = Get-Item -LiteralPath $path -ErrorAction Stop
+@@ -15,4 +21,4 @@
+                 $result.Status = if ($result.ValueKind -ne 'DWord') { 'Unexpected' }
+-                    elseif ($result.Value -eq 1) { 'Hidden' }
+-                    elseif ($result.Value -eq 0) { 'Shown' }
++                    elseif ($result.Value -eq (1 - $shown)) { 'Hidden' }
++                    elseif ($result.Value -eq $shown) { 'Shown' }
+                     else { 'Unexpected' }
+@@ -23 +29,23 @@
+ }
++
++# Инвентаризация политик не доказывает фактический вид защищённого экрана входа.
++function Get-ExamLabSignInSummary {
++    $auto = 'Unknown'
++    $key = $null
++    try {
++        $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon')
++        if ($key) {
++            $flag = $key.GetValue('AutoAdminLogon')
++            if ($null -eq $flag) { $auto = 'NotConfigured' }
++            elseif ($flag -is [string] -and $flag -ceq '1') { $auto = 'Enabled' }
++            elseif ($flag -is [string] -and $flag -ceq '0') { $auto = 'Disabled' }
++        }
++    } catch { $auto='Unknown' } finally { if ($key) { $key.Dispose() } }
++    [pscustomobject]@{
++        AutoLogon=$auto
++        LastUser=(Get-ExamLabSignInPolicy).Status
++        LocalUsers=(Get-ExamLabSignInPolicy EnumerateLocalUsers).Status
++        SwitchUser=(Get-ExamLabSignInPolicy HideFastUserSwitching).Status
++        ScreenProbed=$false
++    }
++}
 diff --git a/bootstrap/setup/bootstrap/modules/Cache.ps1 b/bootstrap/setup/bootstrap/modules/Cache.ps1
 index 4e0496b..ae5898e 100644
 --- a/bootstrap/setup/bootstrap/modules/Cache.ps1
@@ -46,7 +107,7 @@ index 4e0496b..ae5898e 100644
 +    }
      $artifacts = @($installer, $bundle)
 diff --git a/bootstrap/setup/bootstrap/modules/Diagnostics.ps1 b/bootstrap/setup/bootstrap/modules/Diagnostics.ps1
-index ef844b1..cfd7378 100644
+index ef844b1..6bfe53e 100644
 --- a/bootstrap/setup/bootstrap/modules/Diagnostics.ps1
 +++ b/bootstrap/setup/bootstrap/modules/Diagnostics.ps1
 @@ -76,2 +76,17 @@ function Get-ExamLabApplyIssues([string]$Report, [int]$ExitCode, [ref]$RepairPla
@@ -82,7 +143,7 @@ index ef844b1..cfd7378 100644
 -            $next += " $detail"
 +            $next += ' План Guest рассчитан автоматически. Вход не проверялся.'
          }
-@@ -170,2 +175,13 @@ function Write-ExamLabFinalResult([string]$Action, [int]$ExitCode, [string]$Rele
+@@ -170,2 +175,24 @@ function Write-ExamLabFinalResult([string]$Action, [int]$ExitCode, [string]$Rele
      }
 +    if ($Action -eq 'Check') {
 +        $startup = Get-ExamLabStartupSummary (Join-Path $Directory 'report')
@@ -95,7 +156,106 @@ index ef844b1..cfd7378 100644
 +            }
 +        }
 +    }
++    $clockPath = Join-Path $Directory 'report/clock.json'
++    if ([IO.File]::Exists($clockPath)) {
++        try { $clock = [IO.File]::ReadAllText($clockPath) | ConvertFrom-Json -ErrorAction Stop }
++        catch { $clock = @{Status='Failed'; Message='Не удалось прочитать отчёт о часах Windows.'} }
++        $details += $clock.Message
++        if ($ExitCode -eq 0 -and $clock.Status -in 'Failed','NeedsCorrection') {
++            $color = 'Yellow'
++            if ($title -like '*УСПЕШНО') { $title = "$label — ПРОВЕРЬТЕ ЧАСЫ WINDOWS" }
++            else { $title += ' · ПРОВЕРЬТЕ ЧАСЫ WINDOWS' }
++        }
++    }
      if ($ExitCode -eq 0 -and -not $Offline -and -not $Receipt) {
+diff --git a/bootstrap/setup/bootstrap/modules/Seat.ps1 b/bootstrap/setup/bootstrap/modules/Seat.ps1
+index f143b8a..d33f3cc 100644
+--- a/bootstrap/setup/bootstrap/modules/Seat.ps1
++++ b/bootstrap/setup/bootstrap/modules/Seat.ps1
+@@ -339,3 +339,3 @@ function Save-ExamLabSeatPreflight($Members, $Installation) {
+         ObservedUtc=[DateTime]::UtcNow; Elevated=$admin; Accounts=$members; SharedPC=$sharedPc; SharedPCService=$mdmService
+-        LocalPolicy=$policy; SignInPolicy=(Get-ExamLabSignInPolicy)
++        LocalPolicy=$policy; SignInPolicy=(Get-ExamLabSignInPolicy); SignIn=(Get-ExamLabSignInSummary)
+         ScheduledTasks=$tasks; LocalInstall=$installation; IdeaInstallers=$packages
+@@ -345 +345,70 @@ function Save-ExamLabSeatPreflight($Members, $Installation) {
+ }
++
++# Только штатный канал установки с проверкой имени и закреплённого CA VM103.
++function Get-ExamLabClockSample {
++    $url = "$baseUrl/$($installer.Name)"
++    if ($baseUrl -cnotmatch '^https://[a-zA-Z0-9.-]+:21650/install\z' -or
++        $installer.Name -cnotmatch '^exam-lab-[0-9a-f]{40}\.ps1\z') {
++        throw 'Не подтверждён адрес источника времени VM103.'
++    }
++    $request = (Get-BootstrapTransport).Request($url)
++    $request.Method = 'HEAD'
++    $request.Timeout = $request.ReadWriteTimeout = 4000
++    $request.CachePolicy = [Net.Cache.RequestCachePolicy]::new([Net.Cache.RequestCacheLevel]::NoCacheNoStore)
++    $request.Headers['Cache-Control'] = 'no-cache, no-store, max-age=0'
++    $request.Headers['Pragma'] = 'no-cache'
++    $response = $null
++    try {
++        $start = [datetime]::UtcNow
++        $timer = [Diagnostics.Stopwatch]::StartNew()
++        $response = $request.GetResponse()
++        $timer.Stop()
++        $rtt = $timer.Elapsed.TotalMilliseconds
++        if ($rtt -gt 1500 -or [math]::Abs(([datetime]::UtcNow - $start).TotalMilliseconds - $rtt) -gt 250) {
++            throw 'Измерение времени ненадёжно. Проверьте задержку сети и часы Windows.'
++        }
++        if ([int]$response.StatusCode -ne 200 -or $response.ResponseUri.AbsoluteUri -cne $url -or
++            $response.ContentLength -ne $installer.Bytes -or $response.IsFromCache -or
++            $response.Headers['Age'] -or $response.Headers['Via'] -or $response.Headers['X-Cache'] -match 'HIT') {
++            throw 'Не подтверждён прямой ответ VM103 без кеша.'
++        }
++        $date = [datetimeoffset]::MinValue
++        if (-not [datetimeoffset]::TryParseExact($response.Headers['Date'], 'r',
++            [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$date)) {
++            throw 'Отсутствует или повреждён заголовок Date VM103.'
++        }
++        # Date имеет точность до секунды. Не добавляем округление вперёд.
++        $offset = ($date.UtcDateTime - $start.AddMilliseconds($rtt / 2)).TotalSeconds
++        if ([math]::Abs($offset) -gt 86400) {
++            throw 'Расхождение превышает 24 часа. Проверьте дату и время Windows вручную.'
++        }
++        [pscustomobject]@{
++            OffsetSeconds=$offset; RttMs=[math]::Round($rtt,1); ServerUtc=$date.UtcDateTime.ToString('o')
++            LocalUtc=$start.ToString('o')
++        }
++    } finally { if ($response) { $response.Dispose() } }
++}
++
++function Write-ExamLabClockPreflight {
++    $clock = [ordered]@{Status='SkippedOffline'; Before=$null; Message='Автономный режим. Сверка часов пропущена.'}
++    if (-not $offline) {
++        try {
++            $clock.Before = Get-ExamLabClockSample
++            $delta = $clock.Before.OffsetSeconds
++            $clock.Status = 'Ready'
++            $clock.Message = 'Часы Windows согласованы с VM103 в пределах 2 с.'
++            if ([math]::Abs($delta) -gt 2) {
++                $direction = if ($delta -gt 0) { 'отстают' } else { 'спешат' }
++                $seconds = [math]::Round([math]::Abs($delta),1)
++                $clock.Status = 'NeedsCorrection'
++                $clock.Message = "Часы Windows $direction примерно на $seconds с. Онлайн Apply исправит их в обычном режиме."
++            }
++        } catch {
++            $clock.Status = 'Failed'
++            $clock.Message = "Не удалось сверить часы Windows с VM103. Проверьте дату и доступность HTTPS. $($_.Exception.Message)"
++        }
++    }
++    $clock | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $report 'clock.json') -Encoding UTF8
++    if ($clock.Status -eq 'Failed' -and $action -eq 'Apply') { throw $clock.Message }
++    if ($clock.Status -in 'NeedsCorrection','Failed') { Write-Warning $clock.Message }
++}
+diff --git a/bootstrap/setup/bootstrap/modules/Workflow.ps1 b/bootstrap/setup/bootstrap/modules/Workflow.ps1
+index 48da70c..0a69bbc 100644
+--- a/bootstrap/setup/bootstrap/modules/Workflow.ps1
++++ b/bootstrap/setup/bootstrap/modules/Workflow.ps1
+@@ -11,2 +11,3 @@ function Invoke-Bootstrap {
+     }
++    if ($action -in 'Check','Verify','Apply') { Write-ExamLabClockPreflight }
+     $bootCheck = [Collections.Generic.List[string]]::new()
 diff --git a/bootstrap/setup/inventory/modules/GuestApplications.ps1 b/bootstrap/setup/inventory/modules/GuestApplications.ps1
 index fcdfdd6..eb10139 100644
 --- a/bootstrap/setup/inventory/modules/GuestApplications.ps1
@@ -453,6 +613,57 @@ index 67cbcca..32a1765 100644
 +        throw 'Обнаружены элементы автозапуска для всех пользователей или в шаблоне профиля. Выполните Check.'
 +    }
 +}
+diff --git a/bundle/setup/ExamLabSignInPolicy.ps1 b/bundle/setup/ExamLabSignInPolicy.ps1
+index a1c27be..fd76172 100644
+--- a/bundle/setup/ExamLabSignInPolicy.ps1
++++ b/bundle/setup/ExamLabSignInPolicy.ps1
+@@ -1,4 +1,6 @@
+ ﻿function Get-ExamLabSignInPolicy {
+-    $path = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
+-    $name = 'DontDisplayLastUserName'
++    param([ValidateSet('DontDisplayLastUserName','EnumerateLocalUsers','HideFastUserSwitching')][string]$Name='DontDisplayLastUserName')
++    $path = if ($Name -eq 'EnumerateLocalUsers') { 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\System' }
++        else { 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' }
++    $shown = [int]($Name -eq 'EnumerateLocalUsers')
+     $result = [ordered]@{
+@@ -7,2 +9,6 @@
+     try {
++        if (-not (Test-Path -LiteralPath $path -ErrorAction Stop)) {
++            $result.Status = 'NotConfigured'
++            return [pscustomobject]$result
++        }
+         $key = Get-Item -LiteralPath $path -ErrorAction Stop
+@@ -15,4 +21,4 @@
+                 $result.Status = if ($result.ValueKind -ne 'DWord') { 'Unexpected' }
+-                    elseif ($result.Value -eq 1) { 'Hidden' }
+-                    elseif ($result.Value -eq 0) { 'Shown' }
++                    elseif ($result.Value -eq (1 - $shown)) { 'Hidden' }
++                    elseif ($result.Value -eq $shown) { 'Shown' }
+                     else { 'Unexpected' }
+@@ -23 +29,23 @@
+ }
++
++# Инвентаризация политик не доказывает фактический вид защищённого экрана входа.
++function Get-ExamLabSignInSummary {
++    $auto = 'Unknown'
++    $key = $null
++    try {
++        $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon')
++        if ($key) {
++            $flag = $key.GetValue('AutoAdminLogon')
++            if ($null -eq $flag) { $auto = 'NotConfigured' }
++            elseif ($flag -is [string] -and $flag -ceq '1') { $auto = 'Enabled' }
++            elseif ($flag -is [string] -and $flag -ceq '0') { $auto = 'Disabled' }
++        }
++    } catch { $auto='Unknown' } finally { if ($key) { $key.Dispose() } }
++    [pscustomobject]@{
++        AutoLogon=$auto
++        LastUser=(Get-ExamLabSignInPolicy).Status
++        LocalUsers=(Get-ExamLabSignInPolicy EnumerateLocalUsers).Status
++        SwitchUser=(Get-ExamLabSignInPolicy HideFastUserSwitching).Status
++        ScreenProbed=$false
++    }
++}
 diff --git a/bundle/setup/Install-ExamLabWazuh.ps1 b/bundle/setup/Install-ExamLabWazuh.ps1
 index 80c22e6..2fcb1fb 100644
 --- a/bundle/setup/Install-ExamLabWazuh.ps1
@@ -463,7 +674,7 @@ index 80c22e6..2fcb1fb 100644
 +    <query>*[System[Provider[@Name='ExamLab-Alert'] and ((EventID=6101 and Level=3) or ((EventID=6102 or EventID=6103 or EventID=6104 or EventID=6105 or EventID=6106 or EventID=6107 or EventID=6108) and Level=4))]]</query>
    </localfile>
 diff --git a/bundle/setup/Install-FromHttps.ps1 b/bundle/setup/Install-FromHttps.ps1
-index 8719cc9..0eebc39 100644
+index 8719cc9..a87166d 100644
 --- a/bundle/setup/Install-FromHttps.ps1
 +++ b/bundle/setup/Install-FromHttps.ps1
 @@ -6,3 +6,4 @@
@@ -476,17 +687,38 @@ index 8719cc9..0eebc39 100644
          Get-SideIdeaCheck
 +        Get-GuestPolicyCheck $runtimeModule
          Get-PilotInitialPolicyCheck $runtimeModule $machinePolicy (Join-Path $examLabStatePath 'mode.json')
-@@ -147,2 +149,5 @@
+@@ -69,3 +71,6 @@
+             $signIn = Get-ExamLabSignInPolicy
+-            if ($signIn.Status -in 'Hidden', 'Shown', 'NotConfigured') {
++            $signInSummary = Get-ExamLabSignInSummary
++            if ($signInSummary.LocalUsers -eq 'Hidden' -or $signIn.Status -eq 'Hidden') {
++                New-ExamLabPreflightCheck 'Вход Windows' 'Repair' $signInSummary.LocalUsers 'Windows ограничивает показ пользователей.' 'Проверить исходный список и политики Shared PC.' 'Видимость плиток подтверждается на экране.'
++            } elseif ($signIn.Status -in 'Shown', 'NotConfigured') {
+                 New-ExamLabPreflightCheck 'Вход Windows' 'Ready' $signIn.Status 'Состояние политики входа прочитано.' '' 'Экран входа и автовход подтверждаются отдельно.'
+@@ -147,2 +152,5 @@
          }
 +        if ($Action -in 'Check','Verify','Apply','Cleanup') {
 +            $runtimeModule = Import-Module (Join-Path $package 'windows/ExamLab.psm1') -PassThru -Function Get-ExamLabSetupAccountIssue, Get-ExamLabGuestRosterEvidence -Scope Local -ErrorAction Stop
 +        }
          if ($Action -in 'Check', 'Apply', 'Cleanup') {
-@@ -153,3 +158,2 @@
+@@ -153,3 +161,2 @@
              }
 -            $runtimeModule = Import-Module (Join-Path $package 'windows/ExamLab.psm1') -PassThru -Function Get-ExamLabSetupAccountIssue, Get-ExamLabGuestRosterEvidence -Scope Local -ErrorAction Stop
              $administrator = & (Get-Module ExamLab) { Get-ExamLabPrimaryAdministratorName }
-@@ -492,3 +496,6 @@
+@@ -254,2 +261,3 @@
+                 }
++                Invoke-ExamLabClockRepair -BootUtc ([ref]$boot) -ReusePoll
+                 Invoke-ExamLabSideCleanup $plan
+@@ -299,3 +307,3 @@
+                         if (Test-Path -LiteralPath $operationPath) { Assert-ExamLabProtectedPath $operationPath }
+-                        $sessionLock = [IO.File]::Open($operationPath, 'OpenOrCreate', 'ReadWrite', 'None')
++                        $sessionLock = Open-ExamLabOperationForInstall $operationPath
+                     }
+@@ -389,2 +397,3 @@
+
++        Invoke-ExamLabClockRepair -BootUtc ([ref]$boot)
+         $msi = Get-PublishedTool 'wazuh-agent-4.14.10-1.msi'
+@@ -492,3 +501,6 @@
          Add-ExamLabInstallResidual 'Managed SSH' 'Проверьте управляемые службу, правила и ключи OpenSSH после прерывания.'
 -        $ssh = & (Join-Path $setup 'Prepare-ExamLabOpenSSH.ps1') -PublicKey $operatorKey -AdministratorName $administrator
 +        $serverCab = if ([Environment]::OSVersion.Version.Build -in (19041..19045) -and [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString() -eq 'X64') {
@@ -494,7 +726,26 @@ index 8719cc9..0eebc39 100644
 +        }
 +        $ssh = & (Join-Path $setup 'Prepare-ExamLabOpenSSH.ps1') -PublicKey $operatorKey -AdministratorName $administrator -ServerCab $serverCab
          if ($ssh.Status -eq 'NeedsRestart') {
-@@ -546,2 +553,3 @@
+@@ -514,2 +526,3 @@
+         Start-PilotSharedPCService
++        Save-OrdinarySignInPlan
+         Add-InstallPhase 'system-prepare'
+@@ -517,5 +530,6 @@
+         $before = [IO.File]::GetLastWriteTimeUtc((Join-Path $examLabStatePath 'prepare.log'))
++        $taskStartedUtc = [DateTime]::UtcNow
+         try { $prepared = Invoke-ExamLabSystemTask 'prepare' 610 }
+         finally {
+-            Copy-CurrentTaskReport 'prepare' $before
++            Copy-CurrentTaskReport 'prepare' $before $taskStartedUtc
+             try {
+@@ -531,4 +545,5 @@
+         $before = [IO.File]::GetLastWriteTimeUtc((Join-Path $examLabStatePath 'normal.log'))
++        $taskStartedUtc = [DateTime]::UtcNow
+         try { $normal = Invoke-ExamLabSystemTask 'normal' }
+-        finally { Copy-CurrentTaskReport 'normal' $before }
++        finally { Copy-CurrentTaskReport 'normal' $before $taskStartedUtc }
+         if ($normal.OwnSourceNormal -ne $true -or $normal.Normal.SourceCleanupCompleted -ne $true -or
+@@ -546,2 +561,3 @@
          Install-PilotMoodleShortcut $ownership
 +        Assert-InstalledGuestPolicy $runtimeModule
          Save-ExamLabOwnedTree $ownership $examLabCodePath $verifiedCode
@@ -512,8 +763,208 @@ index 7068f6c..c0ec493 100644
 -    try { $fingerprint = Invoke-ExamLabOpenSshPreparation $PublicKey $AdministratorName }
 +    try { $fingerprint = Invoke-ExamLabOpenSshPreparation $PublicKey $AdministratorName -ServerCab $ServerCab }
      catch {
+diff --git a/bundle/setup/installer/modules/Diagnostics.ps1 b/bundle/setup/installer/modules/Diagnostics.ps1
+index 2e3e026..443dd9d 100644
+--- a/bundle/setup/installer/modules/Diagnostics.ps1
++++ b/bundle/setup/installer/modules/Diagnostics.ps1
+@@ -7,2 +7,3 @@ function Add-InstallPhase([string]$Phase) {
+         'preflight' {'Проверка условий установки'}
++        'synchronize-windows-clock' {'Сверка часов Windows с сервером ExamLab'}
+         'sign-out-student' {'Завершение сеанса Student и проверка выгрузки профиля'}
+@@ -53,6 +54,6 @@ function Save-InstallReport([string]$Name, $Value) {
+
+-function Copy-CurrentTaskReport([string]$Name, [DateTime]$Before) {
++function Copy-CurrentTaskReport([string]$Name, [DateTime]$Before, [DateTime]$StartedUtc) {
+     $source = Join-Path $examLabStatePath "$Name.log"
+     try {
+-        if ([IO.File]::GetLastWriteTimeUtc($source) -gt $Before) {
++        if (Test-ExamLabCurrentTaskTime ([IO.File]::GetLastWriteTimeUtc($source)) $Before $StartedUtc) {
+             Assert-ExamLabProtectedPath $source
+diff --git a/bundle/setup/installer/modules/Policies.ps1 b/bundle/setup/installer/modules/Policies.ps1
+index 8773933..a4f11d3 100644
+--- a/bundle/setup/installer/modules/Policies.ps1
++++ b/bundle/setup/installer/modules/Policies.ps1
+@@ -116,16 +116,14 @@ function Enable-PilotGuestAudit([string]$AuditpolPath, [string]$PolicyPath) {
+
+-function Get-PilotSignInPolicySource([string]$LgpoPath, [string]$PolicyPath, [string]$Key, [string]$Name) {
+-    if (-not (Test-Path -LiteralPath $PolicyPath -ErrorAction Stop)) { return 'NotConfigured' }
+-    Assert-ExamLabProtectedPath $PolicyPath -Readable
+-    $PSNativeCommandUseErrorActionPreference = $false
+-    $output = & $LgpoPath /parse /q /m $PolicyPath 2>&1
+-    if ($LASTEXITCODE -ne 0) { throw "LGPO could not read machine Registry.pol (exit code $LASTEXITCODE)." }
+-    $entry = '(?im)^Computer[ \t]*\r?\n{0}\r?\n{1}\r?\n([^\r\n]+)' -f [regex]::Escape($Key), [regex]::Escape($Name)
+-    $entries = [regex]::Matches(($output -join "`n"), $entry)
+-    if (-not $entries.Count) { return 'NotConfigured' }
+-    if ($entries.Count -ne 1) { return 'Unexpected' }
+-    switch ($entries[0].Groups[1].Value.Trim()) {
+-        'DWORD:0' { 'Shown' }
+-        'DWORD:1' { 'Hidden' }
+-        default { 'Unexpected' }
++# В старой установке известен только согласованный список и происхождение Shared PC.
++# Плитка в кэше Windows не служит доказательством её видимости.
++function Get-OrdinarySignInPlan($Accounts,$Local,$HiddenNames,$SignIn,[bool]$Legacy) {
++    $visible = @(foreach ($account in $Accounts) {
++        $match = @($Local | Where-Object { $_.SID.Value -ceq $account.Sid -and $_.Name -ceq $account.Name })
++        if ($match.Count -ne 1) { throw 'Изменился состав обычных учётных записей Windows.' }
++        if ($match[0].Enabled -eq $true -and $account.Name -notin $HiddenNames) { $account.Sid }
++    })
++    $allow = $Legacy -or ($SignIn.LastUser -in 'NotConfigured','Shown' -and $SignIn.LocalUsers -in 'NotConfigured','Shown')
++    [pscustomobject]@{
++        Source=if ($Legacy) { 'PreparedRoster' } else { 'BeforeSharedPC' }
++        LocalSids=$visible; Original=$SignIn; ShowLocalUsers=($allow -and $visible.Count -gt 0)
+     }
+@@ -133,8 +131,39 @@ function Get-PilotSignInPolicySource([string]$LgpoPath, [string]$PolicyPath, [st
+
++function Save-OrdinarySignInPlan {
++    $settings = Read-ExamLabSettingChanges
++    if ($settings.PSObject.Properties['OrdinarySignIn']) { return }
++    $modePath = Join-Path $examLabStatePath 'mode.json'
++    $legacy = (Test-Path -LiteralPath $modePath) -and (Read-ExamLabProtectedJson $modePath).Prepared -eq $true
++    if ($legacy) {
++        $shared = $settings.Values.PSObject.Properties['SharedPC.EnableSharedPCMode']
++        if (-not $shared -or $shared.Value.Before.Present -or $shared.Value.Applied.Value -ne $true) {
++            Write-Warning 'Не подтверждено происхождение политики входа Shared PC. Исходные параметры сохранены.'
++            return
++        }
++    }
++    $accounts = (Read-ExamLabProtectedJson (Join-Path $examLabStatePath 'pc.json')).OrdinaryAccounts
++    $list = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon\SpecialAccounts\UserList')
++    try {
++        $hidden = @(if ($list) {
++            foreach ($name in $list.GetValueNames()) {
++                if ($list.GetValueKind($name) -ne 'DWord' -or $list.GetValue($name) -ne 1) { $name }
++            }
++        })
++    } finally { if ($list) { $list.Dispose() } }
++    $plan = Get-OrdinarySignInPlan $accounts @(Get-LocalUser -ErrorAction Stop) $hidden (Get-ExamLabSignInSummary) $legacy
++    Add-Member -InputObject $settings -NotePropertyName OrdinarySignIn -NotePropertyValue $plan
++    Write-ExamLabMaintenanceJson (Join-Path $examLabStatePath 'settings-owned.json') $settings
++}
++
+ function Set-PilotSignInPolicy([string]$LgpoPath, [string]$PolicyPath, [string]$GpupdatePath) {
+-    $before = Get-ExamLabSignInPolicy
+-    $key = 'Software\Microsoft\Windows\CurrentVersion\Policies\System'
++    $settings = Read-ExamLabSettingChanges
++    $shared = $settings.Values.PSObject.Properties['SharedPC.EnableSharedPCMode']
++    if (-not $settings.PSObject.Properties['OrdinarySignIn']) {
++        Save-InstallReport 'sign-in-policy.json' @{Status='NeedsReview';Error='Происхождение параметров входа не установлено.';ScreenProbed=$false}
++        return
++    }
++    $plan = $settings.OrdinarySignIn
+     $policy = [ordered]@{
+-        Before=$before; After=$before; Status='NeedsReview'; Error=$null
+-        LocalSourceBefore='Unknown'; LocalSourceAfter='Unknown'
++        Before=(Get-ExamLabSignInSummary); After=$null; Status='NeedsReview'; Error=$null
++        Source=$plan.Source; OrdinaryCount=@($plan.LocalSids).Count
+         ScreenProbed=$false; GuestSignOutProbed=$false
+@@ -142,24 +171,46 @@ function Set-PilotSignInPolicy([string]$LgpoPath, [string]$PolicyPath, [string]$
+     try {
+-        if ($before.Status -notin 'Hidden','Shown','NotConfigured') {
+-            throw "Unable to confirm the sign-in policy state ($($before.Status)). $($before.Error)"
++        if (-not $shared -or $shared.Value.Before.Present -or $shared.Value.Applied.Value -ne $true) {
++            throw 'Не подтверждено владение настройкой Shared PC.'
++        }
++        if ($plan.ShowLocalUsers -ne $true) { $policy.Status='Preserved'; return }
++        Assert-ExamLabProtectedPath $LgpoPath -Readable
++        if ((Get-FileHash -LiteralPath $LgpoPath -Algorithm SHA256).Hash -cne '0C97F29543418B30340C4FF5D930D31E6196DD59C2CC74B6B890FA7B90C910C7') {
++            throw 'Не подтверждён файл LGPO.exe.'
+         }
+-        Assert-ExamLabProtectedPath $LgpoPath
+         $signature = Get-AuthenticodeSignature -LiteralPath $LgpoPath
+-        if ($signature.Status -ne 'Valid' -or
+-            $signature.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation') {
+-            throw 'Microsoft signature on LGPO.exe could not be verified.'
++        if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation') {
++            throw 'Не подтверждена подпись Microsoft LGPO.exe.'
+         }
+-        $policy.LocalSourceBefore = Get-PilotSignInPolicySource $LgpoPath $PolicyPath $key $before.Name
+-        $policy.LocalSourceAfter = $policy.LocalSourceBefore
+-        if ($policy.LocalSourceBefore -eq 'Hidden') {
+-            Save-ExamLabSettingChange 'SignIn.LocalPolicy' `
+-                ([pscustomobject]@{Present=$true; Value=1}) ([pscustomobject]@{Present=$true; Value=0})
+-            Save-ExamLabSettingChange 'SignIn.DontDisplayLastUserName' `
+-                ([pscustomobject]@{Present=($before.Status -ne 'NotConfigured'); Value=$before.Value}) `
+-                ([pscustomobject]@{Present=$true; Value=0})
++        $changes = @(foreach ($name in 'DontDisplayLastUserName','EnumerateLocalUsers') {
++            $enumerate = $name -eq 'EnumerateLocalUsers'
++            $key = if ($enumerate) { 'Software\Policies\Microsoft\Windows\System' }
++                else { 'Software\Microsoft\Windows\CurrentVersion\Policies\System' }
++            $id = if ($enumerate) { 'SignIn.EnumerationPolicy' } else { 'SignIn.LocalPolicy' }
++            $value = [int]$enumerate
++            $before = Get-ExamLabSignInPolicy $name
++            $source = Get-ExamLabOwnedSignInSource $LgpoPath $PolicyPath $key $name
++            if ($source -eq 'NotConfigured' -and $before.Status -in 'Shown','NotConfigured') { continue }
++            if ($source -eq "DWORD:$value" -and $before.Status -eq 'Shown') { continue }
++            $refresh = $source -eq "DWORD:$value" -and $settings.Values.PSObject.Properties[$id] -and
++                $settings.Values.$id.Applied.Value -eq $value
++            if ((-not $refresh -and $source -ne "DWORD:$(1-$value)") -or $before.Status -notin 'Hidden','Shown','NotConfigured') {
++                throw "Конфликт источника и действующей политики $name. Проверьте управление Windows."
++            }
++            [pscustomobject]@{Name=$name; Key=$key; Id=$id; Value=$value; Before=$before; Refresh=$refresh}
++        })
++        if (-not $changes.Count) { $policy.Status='Unchanged'; return }
++        $lines = foreach ($item in $changes) {
++            if ($item.Refresh) { continue }
++            $target = [pscustomobject]@{Present=$true; Value=$item.Value}
++            Save-ExamLabSettingChange $item.Id ([pscustomobject]@{Present=$true; Value=(1-$item.Value)}) $target
++            Save-ExamLabSettingChange "SignIn.$($item.Name)" ([pscustomobject]@{
++                Present=($item.Before.Status -ne 'NotConfigured'); Value=$item.Before.Value
++            }) $target
++            'Computer'; $item.Key; $item.Name; "DWORD:$($item.Value)"; ''
++        }
++        $PSNativeCommandUseErrorActionPreference = $false
++        if ($lines) {
+             $template = Join-Path $stage 'sign-in-visibility.txt'
+-            [IO.File]::WriteAllLines($template, [string[]]@('Computer', $key, $before.Name, 'DWORD:0'), [Text.Encoding]::Unicode)
++            [IO.File]::WriteAllLines($template,[string[]]$lines,[Text.Encoding]::Unicode)
+             Add-ExamLabInstallResidual 'Local sign-in visibility' 'Verify the Windows sign-in setting after interruption.'
+-            $PSNativeCommandUseErrorActionPreference = $false
+-            $policy.LocalSourceAfter = 'Unknown'
+             & $LgpoPath /t $template 2>&1 | ForEach-Object { [string]$_ } |
+@@ -167,28 +218,23 @@ function Set-PilotSignInPolicy([string]$LgpoPath, [string]$PolicyPath, [string]$
+             if ($LASTEXITCODE -ne 0) { throw "LGPO returned exit code $LASTEXITCODE." }
+-            $policy.LocalSourceAfter = Get-PilotSignInPolicySource $LgpoPath $PolicyPath $key $before.Name
+-            $policy.After = Get-ExamLabSignInPolicy
+-            if ($policy.LocalSourceAfter -ne 'Shown') { throw 'LGPO did not confirm the local sign-in policy change.' }
+         }
+-        if ($policy.LocalSourceAfter -eq 'Shown' -and $policy.After.Status -ne 'Shown') {
+-            $PSNativeCommandUseErrorActionPreference = $false
++        if (@($changes | Where-Object { (Get-ExamLabSignInPolicy $_.Name).Status -ne 'Shown' }).Count) {
+             & $GpupdatePath /target:computer /wait:30 2>&1 | ForEach-Object { [string]$_ } |
+                 Tee-Object -FilePath (Join-Path $diagnosticReport 'sign-in-gpupdate.log') | Out-Null
+-            if ($LASTEXITCODE -ne 0) { throw "Computer policy refresh returned exit code $LASTEXITCODE." }
+-            $policy.LocalSourceAfter = Get-PilotSignInPolicySource $LgpoPath $PolicyPath $key $before.Name
+-            $policy.After = Get-ExamLabSignInPolicy
++            if ($LASTEXITCODE -ne 0) { throw "Обновление политики входа вернуло код $LASTEXITCODE." }
+         }
+-        if ($policy.LocalSourceAfter -eq 'Shown' -and $policy.After.Status -eq 'Shown') {
+-            $policy.Status = if ($policy.LocalSourceBefore -eq 'Hidden' -or $before.Status -ne 'Shown') { 'Applied' }
+-                else { 'Unchanged' }
+-        } elseif ($policy.LocalSourceBefore -eq 'NotConfigured' -and $before.Status -in 'Shown','NotConfigured') {
+-            $policy.Status = 'Unchanged'
+-        } else {
+-            throw 'The effective sign-in setting does not match the confirmed local machine policy.'
++        foreach ($item in $changes) {
++            if ((Get-ExamLabOwnedSignInSource $LgpoPath $PolicyPath $item.Key $item.Name) -ne "DWORD:$($item.Value)" -or
++                (Get-ExamLabSignInPolicy $item.Name).Status -ne 'Shown') {
++                throw "Изменение $($item.Name) не подтверждено."
++            }
+         }
+-        Write-Host "Sign-in policy: $($policy.Status)."
++        $policy.Status = 'Applied'
++        Write-Host 'Windows разрешает показ обычных пользователей. Проверьте плитки после выхода.'
+     } catch {
+-        $policy.After = Get-ExamLabSignInPolicy
+         $policy.Error = $_.Exception.Message
+         Write-Warning "Sign-in policy needs review. $($policy.Error)"
+-    } finally { Save-InstallReport 'sign-in-policy.json' $policy }
++    } finally {
++        $policy.After = Get-ExamLabSignInSummary
++        Save-InstallReport 'sign-in-policy.json' $policy
++    }
+ }
 diff --git a/bundle/setup/installer/modules/Verify.ps1 b/bundle/setup/installer/modules/Verify.ps1
-index b5130af..c8c1516 100644
+index b5130af..27c89bb 100644
 --- a/bundle/setup/installer/modules/Verify.ps1
 +++ b/bundle/setup/installer/modules/Verify.ps1
 @@ -3,18 +3,2 @@
@@ -539,13 +990,15 @@ index b5130af..c8c1516 100644
          Invoke-Setup 'Install-ExamLabIdea.ps1' @('-Verify', '-SoftwareReportPath', $reportFile)
 +        Assert-InstalledGuestPolicy $runtimeModule
      }
-@@ -55,4 +40,3 @@ function Test-LocalInstallation($TaskChecks, [string]$ExpectedVersion = $release
+@@ -55,5 +40,4 @@ function Test-LocalInstallation($TaskChecks, [string]$ExpectedVersion = $release
          Release=$ExpectedVersion; Completion=$final; Tasks=$TaskChecks; Errors=$errors.ToArray()
 -        WazuhVerified=$wazuhVerified; StrictSeatProfile=(Get-StrictSeatObservation)
 -        WazuhService=$(if ($wazuh) { [string]$wazuh.Status }); NetworkProbed=$false; GuestProbed=$false
+-        SignInPolicy=(Get-ExamLabSignInPolicy); GuestAuditPolicy=$guestAudit
 +        WazuhVerified=$wazuhVerified; WazuhService=$(if ($wazuh) { [string]$wazuh.Status }); NetworkProbed=$false; GuestProbed=$false
-         SignInPolicy=(Get-ExamLabSignInPolicy); GuestAuditPolicy=$guestAudit
-@@ -62 +46,32 @@ function Test-LocalInstallation($TaskChecks, [string]$ExpectedVersion = $release
++        SignInPolicy=(Get-ExamLabSignInPolicy); SignIn=(Get-ExamLabSignInSummary); GuestAuditPolicy=$guestAudit
+     })
+@@ -62 +46,100 @@ function Test-LocalInstallation($TaskChecks, [string]$ExpectedVersion = $release
  }
 +
 +# Check не требует уже установленных инструментов. Verify и завершение
@@ -578,6 +1031,215 @@ index b5130af..c8c1516 100644
 +    if ($result.Status -ne 'Ready') { throw "$($result.Reason) $($result.Limitation)" }
 +    Write-Host $result.Reason
 +}
++
++# В reuse вызывается под operation.lock. В полной установке Poll уже приостановлен.
++function Invoke-ExamLabClockRepair([ref]$BootUtc, [switch]$ReusePoll) {
++    if ($Action -ne 'Apply' -or $Offline) { return }
++    Add-InstallPhase 'synchronize-windows-clock'
++    $clock = [ordered]@{Status='Failed'; Before=$null; After=$null; Changed=$false; PollRestarted=$false; Message=''}
++    $operation = $null
++    try {
++        if (-not $ReusePoll -and (Test-Path -LiteralPath $examLabStatePath -ErrorAction Stop)) {
++            Assert-ExamLabProtectedPath $examLabStatePath
++            $path = Join-Path $examLabStatePath 'operation.lock'
++            if (Test-Path -LiteralPath $path) { Assert-ExamLabProtectedPath $path }
++            $operation = [IO.File]::Open($path, 'OpenOrCreate', 'ReadWrite', 'None')
++        }
++        Assert-ExamLabInactive
++        if ($ReusePoll) {
++            $poll = Get-ExamLabTask $examLabPollTask -RequireOwnership
++            if (-not $poll -or $poll.State -notin 'Ready','Running','Queued') {
++                throw 'Не подтверждена активная задача опроса ExamLab.'
++            }
++        }
++        $clock.Before = Get-ExamLabClockSample
++        $offset = $clock.Before.OffsetSeconds
++        if ([math]::Abs($offset) -le 2) {
++            $clock.Status = 'Ready'
++            $clock.Message = 'Часы Windows согласованы с VM103 в пределах 2 с.'
++            return
++        }
++        # Не используем замер до загрузки пакетов. Назначение блокирует operation.lock.
++        $target = [datetime]::UtcNow.AddSeconds($offset).ToLocalTime()
++        Set-Date -Date $target -ErrorAction Stop | Out-Null
++        $clock.Changed = $true
++        try {
++            $BootUtc.Value = (Get-CimInstance Win32_OperatingSystem -ErrorAction Stop).LastBootUpTime.ToUniversalTime().ToString('o')
++            $clock.After = Get-ExamLabClockSample
++            if ([math]::Abs($clock.After.OffsetSeconds) -gt 2) { throw 'После коррекции расхождение превышает 2 с.' }
++        } finally {
++            # Loop.ps1 хранит BootUtc до завершения процесса, в том числе при сбое повторного замера.
++            if ($ReusePoll) {
++                try {
++                    $poll = Get-ExamLabTask $examLabPollTask -RequireOwnership
++                    if (-not $poll -or $poll.State -eq 'Disabled') { throw 'Задача опроса отсутствует или отключена.' }
++                    if ($poll.State -in 'Running','Queued') {
++                        Stop-ScheduledTask -InputObject $poll -ErrorAction Stop | Out-Null
++                        $timer = [Diagnostics.Stopwatch]::StartNew()
++                        while ((Get-ExamLabTask $examLabPollTask -RequireOwnership).State -in 'Running','Queued') {
++                            if ($timer.Elapsed.TotalSeconds -ge 5) { throw 'Задача опроса не остановилась.' }
++                            Start-Sleep -Milliseconds 100
++                        }
++                    }
++                    Start-ExamLabPolling
++                    $clock.PollRestarted = $true
++                } catch {
++                    throw "После коррекции часов не подтверждён перезапуск опроса ExamLab. Перезагрузите ПК и повторите Check. $_"
++                }
++            }
++        }
++        $clock.Status = 'Corrected'
++        $clock.Message = "Часы Windows скорректированы на $([math]::Round($offset,1)) с. Повторная сверка с VM103 успешна."
++        Write-Host $clock.Message
++    } catch {
++        $clock.Message = "Сверка часов с VM103 не завершена. Проверьте часы Windows и повторите Check. $($_.Exception.Message)"
++        throw $clock.Message
++    } finally {
++        if ($operation) { $operation.Dispose() }
++        Save-InstallReport 'clock.json' $clock
++    }
++}
+diff --git a/bundle/setup/maintenance/modules/Settings.ps1 b/bundle/setup/maintenance/modules/Settings.ps1
+index 1baf4fb..610f258 100644
+--- a/bundle/setup/maintenance/modules/Settings.ps1
++++ b/bundle/setup/maintenance/modules/Settings.ps1
+@@ -8,3 +8,4 @@ function Assert-ExamLabSettingId([string]$Id) {
+         'SharedPC.SetPowerPolicies','SharedPC.RestrictLocalStorage',
+-        'Audit.UserAccountManagement','SignIn.DontDisplayLastUserName','SignIn.LocalPolicy')) {
++        'Audit.UserAccountManagement','SignIn.DontDisplayLastUserName','SignIn.LocalPolicy',
++        'SignIn.EnumerateLocalUsers','SignIn.EnumerationPolicy')) {
+         throw "Unknown ExamLab setting: $Id."
+@@ -86,4 +87,4 @@ function Get-ExamLabOwnedSignInSource([string]$LgpoPath, [string]$PolicyPath, [s
+     switch ($entries[0].Groups[1].Value.Trim()) {
+-        'DWORD:0' { 'Shown' }
+-        'DWORD:1' { 'Hidden' }
++        'DWORD:0' { 'DWORD:0' }
++        'DWORD:1' { 'DWORD:1' }
+         default { 'Unexpected' }
+@@ -121,12 +122,16 @@ function Restore-ExamLabPreparationSettings {
+                 }
+-            } elseif ($id -ceq 'SignIn.LocalPolicy') {
++            } elseif ($id -in 'SignIn.LocalPolicy','SignIn.EnumerationPolicy') {
++                $enumeration = $id -eq 'SignIn.EnumerationPolicy'
++                $name = if ($enumeration) { 'EnumerateLocalUsers' } else { 'DontDisplayLastUserName' }
++                $path = if ($enumeration) { 'Software\Policies\Microsoft\Windows\System' }
++                    else { 'Software\Microsoft\Windows\CurrentVersion\Policies\System' }
+                 # LGPO также меняет effective registry value. Проверяем его до записи источника.
+-                $effectiveEntry = $settings.Values.PSObject.Properties['SignIn.DontDisplayLastUserName']
++                $effectiveEntry = $settings.Values.PSObject.Properties["SignIn.$name"]
+                 if ($effectiveEntry) {
+-                    $effectiveKey = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System')
++                    $effectiveKey = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($path)
+                     try {
+-                        $effectiveName = 'DontDisplayLastUserName'
+-                        $effectivePresent = $effectiveName -in $effectiveKey.GetValueNames()
++                        $effectiveName = $name
++                        $effectivePresent = $null -ne $effectiveKey -and $effectiveName -in $effectiveKey.GetValueNames()
+                         if ($effectivePresent -and $effectiveKey.GetValueKind($effectiveName) -ne 'DWord') { throw 'Sign-in registry type changed; policy source retained.' }
+-                        $effectiveCurrent = [pscustomobject]@{Present=$effectivePresent;Value=$effectiveKey.GetValue($effectiveName)}
++                        $effectiveCurrent = [pscustomobject]@{Present=$effectivePresent;Value=$(if ($effectivePresent) { $effectiveKey.GetValue($effectiveName) })}
+                         if (-not (Test-ExamLabSettingValue $effectiveCurrent $effectiveEntry.Value.Applied) -and
+@@ -135,3 +140,3 @@ function Restore-ExamLabPreparationSettings {
+                         }
+-                    } finally { $effectiveKey.Dispose() }
++                    } finally { if ($effectiveKey) { $effectiveKey.Dispose() } }
+                 }
+@@ -141,6 +146,6 @@ function Restore-ExamLabPreparationSettings {
+                 $pol = Join-Path ([Environment]::GetFolderPath('System')) 'GroupPolicy\Machine\Registry.pol'
+-                $key = 'Software\Microsoft\Windows\CurrentVersion\Policies\System'
+-                $source = Get-ExamLabOwnedSignInSource $lgpo $pol $key 'DontDisplayLastUserName'
+-                if ($source -cnotin 'Hidden','Shown','NotConfigured') { throw 'Unknown sign-in local policy.' }
+-                $value = if ($source -ceq 'Hidden') { 1 } else { 0 }
++                $key = $path
++                $source = Get-ExamLabOwnedSignInSource $lgpo $pol $key $name
++                if ($source -cnotin 'DWORD:0','DWORD:1','NotConfigured') { throw 'Unknown sign-in local policy.' }
++                $value = if ($source -ceq 'DWORD:1') { 1 } else { 0 }
+                 Undo-ExamLabSettingChange $id ([pscustomobject]@{Present=($source -cne 'NotConfigured');Value=$value}) {
+@@ -150,13 +155,20 @@ function Restore-ExamLabPreparationSettings {
+                         $directive = if ($before.Present) { 'DWORD:' + $before.Value } else { 'DELETE' }
+-                        [IO.File]::WriteAllLines($text,[string[]]@('Computer',$key,'DontDisplayLastUserName',$directive),[Text.Encoding]::Unicode)
++                        [IO.File]::WriteAllLines($text,[string[]]@('Computer',$key,$name,$directive),[Text.Encoding]::Unicode)
+                         & $lgpo /t $text | Out-Null
+                         if ($LASTEXITCODE -ne 0) { throw 'LGPO restore failed.' }
+-                        $expected = if (-not $before.Present) { 'NotConfigured' } elseif ($before.Value -eq 1) { 'Hidden' } else { 'Shown' }
+-                        if ((Get-ExamLabOwnedSignInSource $lgpo $pol $key 'DontDisplayLastUserName') -cne $expected) { throw 'LGPO restore readback failed.' }
++                        $expected = if (-not $before.Present) { 'NotConfigured' } else { 'DWORD:' + $before.Value }
++                        if ((Get-ExamLabOwnedSignInSource $lgpo $pol $key $name) -cne $expected) { throw 'LGPO restore readback failed.' }
+                     } finally { if (Test-Path -LiteralPath $text) { Remove-Item -LiteralPath $text -Force } }
+                 }
+-            } elseif ($id -ceq 'SignIn.DontDisplayLastUserName') {
+-                $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System',$true)
++            } elseif ($id -in 'SignIn.DontDisplayLastUserName','SignIn.EnumerateLocalUsers') {
++                $name = $id.Substring(7)
++                $path = if ($name -eq 'EnumerateLocalUsers') { 'Software\Policies\Microsoft\Windows\System' }
++                    else { 'Software\Microsoft\Windows\CurrentVersion\Policies\System' }
++                $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($path,$true)
+                 try {
+-                    $name = 'DontDisplayLastUserName'
++                    if (-not $key) {
++                        if ($entry.Value.Before.Present) { throw 'Sign-in registry key removed. Retaining external change.' }
++                        [pscustomobject]@{Id=$id;Status='AlreadyRestored'}
++                        continue
++                    }
+                     $present = $name -in $key.GetValueNames()
+@@ -169,3 +181,3 @@ function Restore-ExamLabPreparationSettings {
+                     }
+-                } finally { $key.Dispose() }
++                } finally { if ($key) { $key.Dispose() } }
+             }
+diff --git a/bundle/setup/maintenance/modules/Tasks.ps1 b/bundle/setup/maintenance/modules/Tasks.ps1
+index 07338ef..ce056a4 100644
+--- a/bundle/setup/maintenance/modules/Tasks.ps1
++++ b/bundle/setup/maintenance/modules/Tasks.ps1
+@@ -213,2 +213,14 @@ function New-ExamLabScheduledTask([string]$Name, [string]$Source, [switch]$Repla
+
++function Open-ExamLabOperationForInstall([string]$Path) {
++    # Старый Poll может ещё снимать собственные ограничения при загрузке.
++    $wait = [Diagnostics.Stopwatch]::StartNew()
++    while ($true) {
++        try { return [IO.File]::Open($path, 'OpenOrCreate', 'ReadWrite', 'None') }
++        catch [IO.IOException] {
++            if (($_.Exception.GetBaseException().HResult -band 65535) -ne 32 -or $wait.Elapsed.TotalSeconds -ge 30) { throw }
++            Start-Sleep -Milliseconds 250
++        }
++    }
++}
++
+ function Suspend-ExamLabPolling([switch]$ForLocalNormal, [switch]$ReconcileOwned, [switch]$RejectActiveExam) {
+@@ -220,3 +232,3 @@ function Suspend-ExamLabPolling([switch]$ForLocalNormal, [switch]$ReconcileOwned
+             if (Test-Path -LiteralPath $path) { Assert-ExamLabProtectedPath $path }
+-            $operation = [IO.File]::Open($path, 'OpenOrCreate', 'ReadWrite', 'None')
++            $operation = Open-ExamLabOperationForInstall $path
+         }
+@@ -268,2 +280,12 @@ function Start-ExamLabPolling {
+
++# После перевода часов назад новая метка может быть меньше прежней.
++# Планировщик сообщает локальное время с точностью до секунды, файл — UTC.
++function Test-ExamLabCurrentTaskTime([datetime]$Timestamp, [datetime]$Previous, [datetime]$StartedUtc,
++                                    [switch]$Scheduler) {
++    $value = $Timestamp.ToUniversalTime()
++    $slack = if ($Scheduler) { 1 } else { 0 }
++    return ($Timestamp -ne $Previous -and $value -ge $StartedUtc.AddSeconds(-$slack) -and
++            $value -le [datetime]::UtcNow.AddSeconds($slack))
++}
++
+ # Задача имеет штатный предел PT10M. Ожидание установщика должно пережить его:
+@@ -281,4 +303,5 @@ function Invoke-ExamLabSystemTask([string]$Action, [int]$TimeoutSeconds = 610) {
+     $previousRun = $registered.LastRunTime
+-    if ($previousRun -ge (Get-Date).AddSeconds(-1)) { Start-Sleep -Seconds 2 }
++    if ([math]::Abs(($previousRun - (Get-Date)).TotalSeconds) -le 1) { Start-Sleep -Seconds 2 }
+     Write-Host "Starting $taskName as SYSTEM. Waiting up to $TimeoutSeconds seconds."
++    $startedUtc = [datetime]::UtcNow
+     Start-ScheduledTask -InputObject $task
+@@ -290,5 +313,6 @@ function Invoke-ExamLabSystemTask([string]$Action, [int]$TimeoutSeconds = 610) {
+         $registered = Get-ExamLabRegisteredTask $taskName $folder
+-        if ($task.State -eq 'Ready' -and $registered.LastRunTime -gt $previousRun -and $registered.LastTaskResult -ne 0x41301) {
++        if ($task.State -eq 'Ready' -and $registered.LastTaskResult -ne 0x41301 -and
++            (Test-ExamLabCurrentTaskTime $registered.LastRunTime $previousRun $startedUtc -Scheduler)) {
+             if ($registered.LastTaskResult -ne 0) { throw "$taskName failed with result $($registered.LastTaskResult). See $reportPath." }
+-            if ([IO.File]::GetLastWriteTimeUtc($reportPath) -gt $previousReport) {
++            if (Test-ExamLabCurrentTaskTime ([IO.File]::GetLastWriteTimeUtc($reportPath)) $previousReport $startedUtc) {
+                 return (Read-ExamLabProtectedJson $reportPath)
 diff --git a/bundle/setup/remote/ssh/modules/Ownership.ps1 b/bundle/setup/remote/ssh/modules/Ownership.ps1
 index 73d05f9..3f66917 100644
 --- a/bundle/setup/remote/ssh/modules/Ownership.ps1
@@ -1068,6 +1730,25 @@ index d6c5d16..71e4e6a 100644
 -        if ($roots[0] -ine (Get-ExamLabApprovedDataVolumeRoot $VolumeId)) { throw 'Изменился том.' }
 +        if ($VolumeId -and $roots[0] -ine (Get-ExamLabApprovedDataVolumeRoot $VolumeId)) { throw 'Изменился том.' }
          foreach ($entry in $targets) {
+diff --git a/bundle/windows/runtime/modules/Context.ps1 b/bundle/windows/runtime/modules/Context.ps1
+index 21a352c..e8dbf95 100644
+--- a/bundle/windows/runtime/modules/Context.ps1
++++ b/bundle/windows/runtime/modules/Context.ps1
+@@ -58,3 +58,2 @@ function Read-Context {
+     }
+-    $inactiveGuestSids = @()
+     if (-not $AllowRosterDriftOnlyForNormal) {
+@@ -62,5 +61,8 @@ function Read-Context {
+         if ($setupAccountIssue) { throw $setupAccountIssue }
+-        $inactiveGuestSids = @(Get-ExamLabGuestRosterEvidence -LocalAccounts $localAccounts `
+-            -OrdinaryAccounts $config.OrdinaryAccounts -ObservedGuest $ObservedGuest | Where-Object VerifiedInactive | ForEach-Object Sid)
+     }
++    # После выхода Shared PC может оставить отключённую учётную запись.
++    # При недоступности доказательств она остаётся расхождением, но снятие
++    # собственных ограничений в normal по-прежнему разрешено.
++    $inactiveGuestSids = @(Get-ExamLabGuestRosterEvidence -LocalAccounts $localAccounts `
++        -OrdinaryAccounts $config.OrdinaryAccounts -ObservedGuest $ObservedGuest | Where-Object VerifiedInactive | ForEach-Object Sid)
+     $roster=Test-LiveRoster $config $localAccounts -AllowDrift:$AllowRosterDriftOnlyForNormal `
 diff --git a/bundle/windows/runtime/modules/Mode.ps1 b/bundle/windows/runtime/modules/Mode.ps1
 index 6f53902..937156c 100644
 --- a/bundle/windows/runtime/modules/Mode.ps1

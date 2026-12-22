@@ -3,7 +3,7 @@
 import json
 from exam_controller.contracts import clock
 from exam_controller.exams.campaigns import record_campaign
-from exam_controller.contracts.constants import ASSIGNMENT_FIELDS
+from exam_controller.contracts.constants import ASSIGNMENT_FIELDS, READINESS_CLOCK_SKEW
 from exam_controller.devices.registry import (
     assign_locked,
     assignment,
@@ -15,7 +15,7 @@ from exam_controller.contracts.errors import RequestError
 from exam_controller.exams.assignments import auto_assign_ready_places
 from exam_controller.exams.sessions import campaign_observation, read_campaign_guest
 from exam_controller.contracts.validation import iso_utc
-from exam_controller.devices.readiness import newer_report, record_readiness, read_readiness
+from exam_controller.devices.readiness import newer_report, observation_age, record_readiness, read_readiness
 
 
 def network_phase(db, device_id, active, now):
@@ -34,12 +34,19 @@ def network_phase(db, device_id, active, now):
     }
 
 
-def poll(db, device_id, token, result, readiness=None, client=None):
+def poll(db, device_id, token, result, readiness=None, client=None, *, compatibility=None):
     db.execute("BEGIN IMMEDIATE")
     device = authenticated_device(db, device_id, token)
     now = clock.utc_now()
     active = current_assignment(db, device_id)
-    if readiness is not None and readiness["observedUtc"] <= iso_utc(now):
+    # Допуск часов касается только времени пробы. Будущая загрузка не
+    # подтверждает новый сеанс и не вправе отменить текущее назначение.
+    boot_confirmed = (
+        readiness is not None
+        and readiness["bootUtc"] <= iso_utc(now)
+        and observation_age(readiness["observedUtc"], now) >= -READINESS_CLOCK_SKEW
+    )
+    if boot_confirmed:
         db.execute(
             """INSERT INTO device_boots VALUES (?, ?, ?, ?)
             ON CONFLICT(device_id) DO UPDATE SET boot_utc=excluded.boot_utc,
@@ -48,11 +55,7 @@ def poll(db, device_id, token, result, readiness=None, client=None):
             (device_id, readiness["bootUtc"], readiness["observedUtc"], iso_utc(now)),
         )
     # Подтверждение новой загрузки закрывает и неполученное старое назначение.
-    if (
-        readiness is not None
-        and readiness["observedUtc"] <= iso_utc(now)
-        and active["mode"] == "exam"
-    ):
+    if boot_confirmed and active["mode"] == "exam":
         bound = assignment_boot(db, device_id, active["revision"])
         current_boot = db.execute(
             "SELECT boot_utc FROM device_boots WHERE device_id = ?", (device_id,)
@@ -97,11 +100,11 @@ def poll(db, device_id, token, result, readiness=None, client=None):
         active,
         json.loads(latest_report) if latest_report else None,
         result,
-        readiness,
+        readiness if boot_confirmed else None,
         now,
     )
     command = record_campaign(db, device_id, client, result, readiness, active, now)
-    auto_assign_ready_places(db, now, device_id=device_id)
+    auto_assign_ready_places(db, now, device_id=device_id, compatibility=compatibility)
     active = current_assignment(db, device_id)
     response = {"deviceId": device_id, **active}
     if command:

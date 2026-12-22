@@ -13,23 +13,32 @@ Screen { background: #f5f7fa; color: #233649; }
 #places-empty { height: 1; padding: 0 1; color: #4a6378; }
 #selected { height: auto; max-height: 8; padding: 0 1; margin: 0 1; background: #e8eff5; }
 #notice { height: 1; padding: 0 1; color: #4a6378; }
-#key-hint { height: 1; padding: 0 1; background: #dce8f1; color: #153c56; }
-.toolbar { height: 1; grid-size: 4 1; grid-gutter: 0 1; margin: 0 1; }
-.toolbar Button { width: 100%; margin: 0; }
-#mode-actions { grid-size: 3 1; margin-bottom: 1; }
+#navigation { height: 1; background: #dce8f1; }
+#key-hint { width: 1fr; height: 1; padding: 0 1; background: #dce8f1; color: #153c56; }
+.toolbar { height: 1; grid-size: 5 1; grid-gutter: 0 1; margin: 0 1; }
+.toolbar Button { width: 100%; margin: 0; padding: 0; }
+#mode-actions { margin-top: 1; margin-bottom: 1; }
+#mode-actions.selected-mode { grid-size: 4 1; }
 .button-row { height: 1; }
 Button { border: none !important; height: 1; min-width: 4; width: auto; margin-right: 1; }
-Button:focus { text-style: bold underline; }
+Button:focus { text-style: bold underline; background: #24577d; color: #ffffff; }
 Dialog { background: #435b70 28%; align: center middle; }
 .dialog { width: 68; max-width: 96%; height: auto; max-height: 94%;
           padding: 1 2; border: round #8ca3b6; background: #ffffff; }
 .dialog-title { color: #153c56; text-style: bold; height: auto; margin-bottom: 1; }
-.dialog-content { height: auto; max-height: 14; margin-bottom: 1; scrollbar-size: 1 1; }
+.dialog-content { height: 1fr; min-height: 2; margin-bottom: 1; scrollbar-size: 1 1; }
 .dialog-content Static { height: auto; }
 .dialog .button-row { margin-top: 1; }
 #input-error { height: auto; color: #912138; }
 #answer { height: 3; }
-Screen.compact #mode-actions { margin-bottom: 0; }
+Screen.compact #mode-actions { margin: 0 1; }
 Screen.compact #selected { max-height: 7; }
 Screen.compact #summary { margin-top: 0; }
-Screen.compact .dialog { padding: 0 1; }
+Dialog.compact .dialog .button-row { margin-top: 0; }
+Dialog.compact .dialog-title { margin-bottom: 0; }
+Dialog.compact .dialog { padding: 0 1; }
+Dialog.compact Button { padding: 0 1; }
+.dialog.short .dialog-content { height: auto; }
+PlaceDialog .dialog { height: 23; }
+#places:focus > .datatable--cursor { background: #a4d5f5; color: #153c56; }
+.scroll-hint { height: 1; width: auto; color: #215973; }

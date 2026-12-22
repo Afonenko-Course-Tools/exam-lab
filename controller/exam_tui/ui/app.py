@@ -1,29 +1,19 @@
 """Жизненный цикл Textual и координация действий преподавателя."""
 
-from pathlib import Path
-from textual.app import App
-from textual.binding import Binding
-from textual.widgets import Button
-from textual.app import ComposeResult
-from textual.widgets import DataTable
-from textual.containers import Grid
-from textual.containers import Horizontal
-from textual.widgets import Static
-from rich.text import Text
-from textual.containers import Vertical
-from zoneinfo import ZoneInfo
 import asyncio
-from datetime import datetime
 import json
+from datetime import datetime
+from pathlib import Path
+from typing import ClassVar
+from zoneinfo import ZoneInfo
+
+from rich.text import Text
 from textual import work
-from exam_tui.transport.client import ExamScope, call
-from exam_tui.ui.dialogs import (
-    ConfirmDialog,
-    Dialog,
-    GroupDialog,
-    MessageDialog,
-    PlaceDialog,
-)
+from textual.app import App, ComposeResult
+from textual.binding import Binding
+from textual.containers import Grid, Horizontal, Vertical
+from textual.widgets import Button, DataTable, Static
+
 from exam_tui.presentation.labels import (
     ALERT,
     CONNECTION,
@@ -36,23 +26,34 @@ from exam_tui.presentation.labels import (
     INSTALLATION,
     RED,
     REGULAR_LABEL,
-    SESSION_FIELDS,
-    SELECTED_SCOPE,
     SELECTED_HELP,
+    SELECTED_SCOPE,
+    SESSION_FIELDS,
     YELLOW,
 )
 from exam_tui.presentation.places import (
+    admission_guidance,
     alert_label,
     exam_places,
+    normal_note,
     place_guidance,
     place_information,
     place_label,
     place_student,
     place_title,
     reported_mode,
+    selected_targets,
     visible_guest_exit,
     visible_report,
     visible_submission,
+)
+from exam_tui.transport.client import ExamScope, call
+from exam_tui.ui.dialogs import (
+    ConfirmDialog,
+    Dialog,
+    GroupDialog,
+    MessageDialog,
+    PlaceDialog,
 )
 
 
@@ -60,17 +61,23 @@ class ExamTUI(App):
     ENABLE_COMMAND_PALETTE = False
     POLL_SECONDS = 3.0
     CSS_PATH = Path(__file__).with_name("styles") / "app.tcss"
-    BINDINGS = [
-        Binding("s", "exam_window('start-exam')", "Начать 200 мин", show=False),
-        Binding("x", "exam_window('end-exam')", "Завершить допуск", show=False),
+    BINDINGS: ClassVar[list[Binding]] = [
+        Binding(
+            "s,S,ы,Ы,shift+s", "exam_window('start-exam')", "Начать 200 мин", show=False
+        ),
+        Binding(
+            "x,X,ч,Ч,shift+x", "exam_window('end-exam')", "Завершить допуск", show=False
+        ),
         Binding("space", "toggle_mark", "Отметить", show=False),
-        Binding("a", "mark_exam", "Места экзамена", show=False),
-        Binding("e", "group('exam')", "Экзамен", show=False),
-        Binding("n", "group('normal')", "Обычный", show=False),
+        Binding("a,A,ф,Ф,shift+a", "mark_exam", "Места экзамена", show=False),
+        Binding("e,E,у,У,shift+e", "group('exam')", "Экзамен", show=False),
+        Binding("n,N,т,Т,shift+n", "group('normal')", "Обычный", show=False),
+        Binding("b,B,и,И,shift+b", "all_ready", "Готовые ПК", show=False),
+        Binding("escape", "clear_marks", "Снять метки", show=False),
         Binding("f1", "help", "Справка", show=False),
         Binding("f2", "switch_exam", "Сменить экзамен", show=False),
-        Binding("r", "reload", "Обновить", show=False),
-        Binding("q", "quit", "Выход", show=False),
+        Binding("r,R,к,К,shift+r", "reload", "Обновить", show=False),
+        Binding("q,Q,й,Й,shift+q", "quit", "Выход", show=False),
     ]
 
     def __init__(self, args):
@@ -118,26 +125,23 @@ class ExamTUI(App):
             yield Static("Загрузка списка ПК…", id="places-empty", markup=False)
         yield Static("Выберите место", id="selected", markup=False)
         yield Static(id="notice", markup=False)
-        with Grid(classes="toolbar"):
-            yield Button("Отметить", id="mark")
+        with Grid(id="pick-actions", classes="toolbar"):
+            yield Button("Пробел Метка", id="mark")
             yield Button(
-                "Группа", id="mark-exam", tooltip="Отметить все места этого экзамена"
+                "A На экзамене", id="mark-exam", tooltip="Выбрать ПК текущего экзамена"
             )
-            yield Button("Действия", id="actions")
-            yield Button("Справка", id="help")
+            yield Button("Enter Меню", id="actions")
+            yield Button("R Обновить", id="reload")
+            yield Button("F1 Справка", id="help")
         with Grid(id="mode-actions", classes="toolbar"):
-            yield Button("Включить экзамен", id="exam", variant="primary")
-            yield Button(
-                "Все готовые ПК",
-                id="exam-ready",
-                tooltip="Назначить экзамен всем активным готовым ПК после выхода всех пользователей",
-            )
-            yield Button("Вернуть в обычный режим", id="normal", variant="success")
-        yield Static(
-            "↑↓ Место  Enter Действия  S Старт  X Конец допуска  R Обновить  Q Выйти",
-            id="key-hint",
-            markup=False,
-        )
+            yield Button("E Экзамен", id="exam", variant="primary")
+            yield Button("S Старт", id="exam-ready")
+            yield Button("N Обычный", id="normal")
+            yield Button("X Закрыть допуск", id="end")
+            yield Button("Q Выход", id="quit")
+        with Horizontal(id="navigation"):
+            yield Static(id="key-hint", markup=False)
+            yield Button("Esc Снять метки", id="clear")
 
     @property
     def table(self):
@@ -169,15 +173,31 @@ class ExamTUI(App):
             self.call_after_refresh(self.update_layout)
 
     def update_layout(self):
-        compact = self.terminal_width < 72
-        self.screen_stack[0].set_class(compact, "compact")
-        if self.selected_mode:
-            hints = "Пробел Выбор  E Экзамен  N Обычный  X Конец  F1 Справка"
-        elif compact:
-            hints = "↑↓ Место  Enter Меню  S Старт  X Конец  F1 Справка  Q Выйти"
-        else:
-            hints = "↑↓ Место  Enter Действия  S Старт  X Конец допуска  R Обновить  Q Выйти"
-        self.query_one("#key-hint", Static).update(hints)
+        narrow = self.terminal_width < 72
+        self.screen_stack[0].set_class(
+            self.terminal_width <= 80 or self.size.height <= 25, "compact"
+        )
+        for key, short, full in (
+            ("mark", "Пробел ✓", "Пробел Метка"),
+            ("mark-exam", "A Группа", "A На экзамене"),
+            ("actions", "Enter ПК", "Enter Меню"),
+            ("reload", "R Опрос", "R Обновить"),
+            ("help", "F1 Инфо", "F1 Справка"),
+            (
+                "end",
+                "X Стоп",
+                "X Закрыть вход" if self.selected_mode else "X Стоп входа",
+            ),
+        ):
+            self.query_one(f"#{key}", Button).label = short if narrow else full
+        self.query_one("#mode-actions", Grid).set_class(
+            self.selected_mode, "selected-mode"
+        )
+        self.query_one("#key-hint", Static).update(
+            "↑↓ ПК · Tab Кнопки · Enter Нажать"
+            if narrow
+            else "↑↓ Выбор ПК   Tab Кнопки   Enter Нажать   RU / EN"
+        )
         self.render_table()
         self.update_summary()
 
@@ -275,41 +295,54 @@ class ExamTUI(App):
         self.query_one("#notice", Static).update(Text(value, style=style))
 
     def update_summary(self):
-        banner = Text("Экзаменационные места", style=f"bold {HEADING}")
+        banner = Text("ExamLab", style=f"bold {HEADING}")
         if self.manual_placement:
-            banner.append("  ·  Ручная проба", f"bold {YELLOW}")
-        label = "Выбранные ПК" if self.selected_mode else self.scope.exam_id
-        banner.append(f"  {label} · {self.args.version[:12]}")
+            banner.append(" · Ручная проба", f"bold {YELLOW}")
+        if not self.selected_mode:
+            banner.append(f" · {self.scope.exam_id}")
         if self.owner:
-            banner.append("  ·  Владелец", f"bold {GREEN}")
+            banner.append(" · Владелец", f"bold {GREEN}")
         window = self.exam_window
         if window:
             if window["state"] == "active":
                 remaining = window["remainingSeconds"]
                 end_time = (
-                    datetime.fromisoformat(window["endsUtc"].replace("Z", "+00:00"))
+                    datetime.fromisoformat(window["endsUtc"])
                     .astimezone(ZoneInfo("Europe/Minsk"))
                     .strftime("%H:%M")
                 )
                 banner.append(
-                    f" · Осталось {remaining // 60}:{remaining % 60:02d} · Конец {end_time} (Минск)",
+                    f" · {remaining // 60} мин до {end_time} (Минск)",
                     GREEN,
                 )
             elif window["state"] == "ended":
                 banner.append(" · Допуск завершён", YELLOW)
             else:
-                banner.append(" · E Назначить на 200 минут" if self.selected_mode else " · S Начать 200 минут", CYAN)
+                banner.append(
+                    " · E Открыть допуск на 200 мин"
+                    if self.selected_mode
+                    else " · S Начать 200 минут",
+                    CYAN,
+                )
         ready_button = self.query_one("#exam-ready", Button)
         ready_button.display = not self.selected_mode
         ready_button.label = (
-            "Старт 200 мин"
+            "S Старт"
             if not window or window["state"] == "not-started"
-            else "Все готовые ПК"
+            else "B Все ПК"
+            if self.terminal_width < 72
+            else "B Все готовые"
         )
         ready_button.disabled = (
             not self.connected
             or self.mutating
             or bool(window and window["state"] == "ended")
+        )
+        self.query_one("#end", Button).disabled = (
+            not self.connected
+            or self.mutating
+            or not window
+            or window["state"] != "active"
         )
         self.query_one("#banner", Static).update(banner)
         if self.file_trace_exam:
@@ -320,7 +353,7 @@ class ExamTUI(App):
                 Text(f"Список · {label}", f"bold {color}")
             )
             switch = self.query_one("#switch-exam", Button)
-            switch.label = REGULAR_LABEL if self.file_trace_active else FILE_TRACE_LABEL
+            switch.label = "F2 Обычный" if self.file_trace_active else "F2 С записью"
             switch.variant = "default" if self.file_trace_active else "warning"
         rows = self.rows.values()
         fresh = sum(row["connection"] == "fresh" for row in rows)
@@ -338,7 +371,7 @@ class ExamTUI(App):
         )
         compact = self.terminal_width < 72
         divider = " · " if compact else "  ·  "
-        line = Text(f"Опрос ПК {fresh}/{len(rows)}{divider}Guest {ready}{divider}")
+        line = Text(f"На связи {fresh}/{len(rows)}{divider}Guest {ready}{divider}")
         line.append(
             f"{'Трев.' if compact else 'Тревоги'} {alerts}",
             f"bold {RED}" if alerts else "",
@@ -357,27 +390,37 @@ class ExamTUI(App):
         row = self.rows.get(device)
         if row:
             heading = place_title(row, manual=self.manual_placement)
-            info = Text(overflow="ellipsis", no_wrap=True)
+            info = Text(overflow="fold")
             info.append(heading, f"bold {HEADING}")
             if self.marked:
                 info.append(f" · Команды для отмеченных ПК ({len(self.marked)})")
             if not self.connected:
                 info.append(" · устаревшая сводка", YELLOW)
             info.append("\n")
-            info.append_text(
-                place_information(
-                    row,
-                    self.scope.exam_id,
-                    compact=True,
-                    owner=self.owner,
-                    manual=self.manual_placement,
+            if (
+                self.selected_mode
+                and row["reportStatus"] not in ("blocked", "error")
+                and (admission := admission_guidance(row))
+            ):
+                info.append(*admission)
+                if reported_mode(row)[0] == "Обычный*":
+                    info.append(f"\n* {normal_note(row)}", CYAN)
+            else:
+                info.append_text(
+                    place_information(
+                        row,
+                        self.scope.exam_id,
+                        compact=True,
+                        owner=self.owner,
+                        manual=self.manual_placement,
+                    )
                 )
-            )
         else:
             info = Text("Выберите место", style="dim")
         selected = self.query_one("#selected", Static)
         if selected.content != info:
             selected.update(info)
+        self.query_one("#clear", Button).disabled = not self.marked
         for name in ("actions", "mark", "mark-exam", "exam", "normal"):
             available = device is not None and (
                 name in ("mark", "mark-exam") or (self.connected and not self.mutating)
@@ -398,7 +441,7 @@ class ExamTUI(App):
         person.append(
             f" · {student}" if student else " · —", style="" if student else "dim"
         )
-        if admin := row.get("adminName"):
+        if not self.selected_mode and (admin := row.get("adminName")):
             person.append(f"\nАдмин · {admin}", CYAN)
         installation_symbol, color, _ = INSTALLATION[row["installation"]["status"]]
         installation = Text(installation_symbol, color)
@@ -454,11 +497,14 @@ class ExamTUI(App):
         columns = [("mark", "•", 1), ("place", "ПК · Студент", 0)]
         if self.terminal_width >= 72:
             columns.append(("version", "Версия", 7))
+        action_width = min(
+            32, max(17, self.terminal_width - (60 if self.selected_mode else 63))
+        )
         columns.extend(
             (
-                ("mode", "Режим", 8),
+                ("mode", "Режим", 10 if self.terminal_width >= 72 else 8),
                 ("connection", "Связь", 5),
-                ("action", "Действие", 17),
+                ("action", "Статус / действие", action_width),
             )
         )
         if self.terminal_width >= 100:
@@ -473,7 +519,8 @@ class ExamTUI(App):
         widths = tuple(width for _, _, width in columns)
         ids = tuple(self.rows)
         heights = tuple(
-            2 if self.rows[device].get("adminName") else 1 for device in ids
+            2 if self.rows[device].get("adminName") and not self.selected_mode else 1
+            for device in ids
         )
         current = self.cursor_device()
         old_index = table.cursor_row
@@ -535,6 +582,13 @@ class ExamTUI(App):
             self.render_table()
             self.update_summary()
 
+    def action_clear_marks(self):
+        if self.screen is self.screen_stack[0]:
+            self.marked.clear()
+            self.render_table()
+            self.update_summary()
+            self.table.focus()
+
     def action_mark_exam(self):
         if self.screen is not self.screen_stack[0]:
             return
@@ -554,7 +608,11 @@ class ExamTUI(App):
             if self.file_trace_exam and self.owner:
                 scope_help = (
                     "\n\nF2  Сменить список экзамена. После смены выберите ПК и отдельно подтвердите назначение."
-                    + ("" if self.selected_mode else f"\nОткрытый экзамен {self.scope.exam_id}.")
+                    + (
+                        ""
+                        if self.selected_mode
+                        else f"\nОткрытый экзамен {self.scope.exam_id}."
+                    )
                 )
             self.push_screen(
                 MessageDialog(
@@ -575,21 +633,55 @@ class ExamTUI(App):
             or self.mutating
         ):
             return
-        selection = sorted(self.marked) if self.marked else [self.cursor_device()]
-        if selection == [None]:
+        selection = (
+            [device for device in self.shown_ids if device in self.marked]
+            if self.marked
+            else [self.cursor_device()]
+        )
+        if not selection or selection == [None]:
             return
         if len(selection) > 100:
             self.notice("Контроллер принимает до 100 ПК за одно действие", YELLOW)
             return
         title = "Включить экзамен" if mode == "exam" else "Вернуть в обычный режим"
+        notes = []
+        if mode == "exam" and self.selected_mode:
+            selection, withheld, assigned = selected_targets(self.rows, selection)
+            if assigned:
+                notes.append(
+                    "Без изменений · экзамен уже назначен\n" + ", ".join(assigned)
+                )
+            if withheld:
+                notes.append("Не получат команду\n" + "\n\n".join(withheld))
+            if not selection:
+                if withheld:
+                    notes.append("После исправления нажмите R и повторите выбор.")
+                self.push_screen(
+                    MessageDialog("Назначение не отправлено", "\n\n".join(notes))
+                )
+                return
+            if notes:
+                title = f"Экзамен · выбрано {len(selection)}"
+                if assigned:
+                    title += f" · без изменений {len(assigned)}"
+                if withheld:
+                    title += f" · пропущено {len(withheld)}"
         labels = [place_label(self.rows[device]) for device in selection]
         target = (
             labels[0]
             if len(labels) == 1
             else f"Мест выбрано {len(labels)}\n{', '.join(labels)}"
         )
-        if mode == "exam" and self.scope.exam_id == SELECTED_SCOPE:
-            target += "\nОткрыть допуск на 200 минут только для выбранных ПК?"
+        if mode == "exam" and self.selected_mode:
+            if self.scope.exam_id == SELECTED_SCOPE:
+                question = "Открыть допуск на 200 минут только для этих ПК?"
+            else:
+                question = "Назначить этим ПК текущий экзамен?"
+            target = question + "\n" + "\n\n".join([target, *notes])
+        if mode == "normal":
+            target = (
+                "Вернуть выбранные ПК в обычный режим после выхода Guest?\n" + target
+            )
         fields = {"devices": selection}
         if mode == "normal":
             fields["targets"] = {
@@ -789,7 +881,9 @@ class ExamTUI(App):
             self.push_screen(MessageDialog("Действие не подтверждено", str(error)))
         else:
             if action == "exam" and scope.exam_id == SELECTED_SCOPE:
-                self.scope = scope = ExamScope(result["selectedId"], scope.generation + 1)
+                self.scope = scope = ExamScope(
+                    result["selectedId"], scope.generation + 1
+                )
                 result = result["results"]
             if action in ("exam", "normal"):
                 group = GroupDialog(
@@ -826,12 +920,22 @@ class ExamTUI(App):
         self.active_group = None
 
     def action_exam_window(self, action):
-        if self.selected_mode and (action == "start-exam" or self.scope.exam_id == SELECTED_SCOPE):
+        if self.selected_mode and (
+            action == "start-exam" or self.scope.exam_id == SELECTED_SCOPE
+        ):
             return
         if (
             self.screen is not self.screen_stack[0]
             or not self.connected
             or self.mutating
+        ):
+            return
+        if action == "end-exam" and self.query_one("#end", Button).disabled:
+            return
+        if (
+            action == "start-exam"
+            and self.exam_window
+            and self.exam_window["state"] != "not-started"
         ):
             return
         scope = self.scope
@@ -850,7 +954,19 @@ class ExamTUI(App):
             lambda accepted: self.change(scope, action) if accepted else None,
         )
 
+    def action_all_ready(self):
+        if (
+            self.screen is self.screen_stack[0]
+            and not self.selected_mode
+            and self.exam_window
+            and self.exam_window["state"] == "active"
+        ):
+            self.query_one("#exam-ready", Button).press()
+
     def on_button_pressed(self, event):
+        if self.screen is not self.screen_stack[0]:
+            return
+        self.table.focus()
         action = event.button.id
         if action == "exam-ready":
             if self.selected_mode:
@@ -874,11 +990,19 @@ class ExamTUI(App):
             self.action_toggle_mark()
         elif action == "mark-exam":
             self.action_mark_exam()
+        elif action == "clear":
+            self.action_clear_marks()
         elif action in ("exam", "normal"):
             self.action_group(action)
         elif action == "actions":
             self.open_place()
         elif action == "help":
             self.action_help()
+        elif action == "reload":
+            self.action_reload()
+        elif action == "end":
+            self.action_exam_window("end-exam")
+        elif action == "quit":
+            self.exit()
         elif action == "switch-exam":
             self.action_switch_exam()

@@ -27,29 +27,154 @@ class BootAssignmentsTest(TestCase):
         self.addCleanup(patch.stopall)
 
     def report(self, revision=1, mode='normal', boot=None, guest='absent', version='test', cleanup=False, signed_out=True, install_completed=None,
-               *, source_reason=None, report_observed=None, device='pc-01'):
+               *, source_reason=None, report_observed=None, device='pc-01', observation=None, compatibility=None):
         result = dict(revision=revision, mode=mode, examId=None if mode=='normal' else 'exam-a',
                       outcome='overridden' if cleanup else 'source-applied' if source_reason else 'applied',
                       reason='local-normal-source-confirmed' if cleanup else source_reason, fullReady=False,
                       observedUtc=report_observed or iso_utc(self.now))
-        readiness = dict(revision=revision, bootUtc=boot or self.boot, observedUtc=iso_utc(self.now),
+        readiness = dict(revision=revision, bootUtc=boot or self.boot, observedUtc=observation or iso_utc(self.now),
                          machineReady=False, guestSessionId=None if guest=='absent' else 'guest-a')
         client = dict(installation=dict(version=version, completedUtc=install_completed or self.boot), guestState=guest, alert=None,
                       support=dict(computerName='PC-01', autoLogon='disabled', console='guest-'+guest))
         if signed_out is not None:
             client['support']['usersSignedOut'] = signed_out
         with self.db:
-            return poll(self.db, device, self.token, result, readiness, client)
+            return poll(self.db, device, self.token, result, readiness, client, compatibility=compatibility)
 
     def group(self, selection='*'):
         with self.db:
             self.db.execute('BEGIN IMMEDIATE')
             return group_assign(self.db, 'exam-a', 'exam', selection, {}, self.now, automatic_lti=True, version='test')
 
-    def selected(self, action, scope='strict-selected', *, issuer=True, **fields):
+    def selected(self, action, scope='strict-selected', *, issuer=True, version='test', compatibility=None, **fields):
         from exam_controller.application.teacher import teacher_dispatch
-        request = dict(action=action, examId=scope, version='test', **fields)
-        return teacher_dispatch(self.path, 1, 'test', 1, request, selected_lti=issuer)
+        request = dict(action=action, examId=scope, version=version, **fields)
+        return teacher_dispatch(self.path, 1, version, 1, request, selected_lti=issuer, compatibility=compatibility)
+
+    def test_usb_pending_clock_behind_rejected_until_fresh_signed_out_observation(self):
+        from datetime import timedelta
+
+        self.boot = '2026-12-22T17:00:00.000Z'
+        self.now = parse_utc('2026-12-22T17:18:25.554Z')
+        report = dict(source_reason='normal-sources-confirmed-usb-pending',
+                      report_observed='2026-12-22T17:10:26.954Z')
+        with patch('exam_controller.contracts.clock.utc_now', return_value=self.now):
+            self.report(**report, observation='2026-12-22T17:16:31.917Z')
+            row = self.selected('list')['places'][0]
+            self.assertEqual('fresh', row['connection'])
+            self.assertEqual('installed', row['installation']['status'])
+            decision = row['examAdmission']
+            self.assertFalse(decision['ready'])
+            self.assertEqual('clock-behind', decision['code'])
+            self.assertIn('отстаёт на 114 с', decision['reason'])
+            self.assertIn('часы Windows', decision['action'])
+            failure = self.selected('exam', devices=['pc-01'])['results'][0]
+            self.assertEqual('blocked', failure['status'])
+            self.assertEqual(decision, failure['examAdmission'])
+            self.assertIn(decision['reason'], failure['reason'])
+        self.now += timedelta(seconds=12)
+        with patch('exam_controller.contracts.clock.utc_now', return_value=self.now):
+            self.assertEqual(decision, self.selected('details', deviceId='pc-01')['examAdmission'])
+            self.report(**report, signed_out=False)
+            self.assertEqual('sessions-open', self.selected('list')['places'][0]['examAdmission']['code'])
+            self.report(**report)
+            self.assertTrue(self.selected('list')['places'][0]['examAdmission']['ready'])
+            self.assertEqual('pending', self.selected('exam', devices=['pc-01'])['results'][0]['status'])
+            self.assertEqual('assigned', self.selected('list')['places'][0]['examAdmission']['code'])
+
+    def test_small_positive_skew_binds_real_boot_and_still_closes_on_reboot(self):
+        from datetime import timedelta
+
+        early = iso_utc(self.now + timedelta(milliseconds=300))
+        self.report(observation=early, report_observed=early,
+                    source_reason='normal-sources-confirmed-usb-pending')
+        self.assertEqual('ready', self.selected('list')['places'][0]['examAdmission']['code'])
+        self.assertEqual('pending', self.group(['pc-01'])[0]['status'])
+        self.assertEqual(self.boot, assignment_boot(self.db, 'pc-01', 2))
+        new_boot = '2026-12-09T12:00:10.000Z'
+        for boot, ahead in ((early, 301), (new_boot, 5001)):
+            response = self.report(boot=boot, observation=iso_utc(self.now + timedelta(milliseconds=ahead)))
+            self.assertEqual('exam', response['mode'])
+            self.assertEqual(self.boot, self.db.execute('SELECT boot_utc FROM device_boots').fetchone()[0])
+        response = self.report(boot=new_boot, observation=iso_utc(self.now + timedelta(seconds=5)))
+        self.assertEqual('normal', response['mode'])
+        self.assertEqual(new_boot, self.db.execute('SELECT boot_utc FROM device_boots').fetchone()[0])
+        self.assertEqual(self.boot, assignment_boot(self.db, 'pc-01', 2))
+
+    def test_future_boot_does_not_count_and_boot_order_survives_backwards_correction(self):
+        future = '2026-12-09T12:00:15.100Z'
+        self.report(boot=future, observation=future, report_observed=future)
+        self.assertIsNone(self.db.execute('SELECT * FROM device_boots').fetchone())
+        self.assertIsNone(self.db.execute('SELECT * FROM device_readiness').fetchone())
+        self.assertEqual('clock-ahead', self.selected('list')['places'][0]['examAdmission']['code'])
+        self.assertEqual([], self.group())
+        self.report()
+        self.report(boot='2026-12-09T11:58:00.000Z')
+        decision = self.selected('list')['places'][0]['examAdmission']
+        self.assertEqual('boot-earlier', decision['code'])
+        self.assertIn('перезагрузите', decision['action'])
+        self.assertEqual([], self.group())
+        self.assertEqual(self.boot, self.db.execute('SELECT boot_utc FROM device_boots').fetchone()[0])
+
+    def test_future_observation_cannot_rely_on_last_good_boot(self):
+        from datetime import timedelta
+
+        self.report()
+        self.report(observation=iso_utc(self.now + timedelta(seconds=70)))
+        decision = self.selected('list')['places'][0]['examAdmission']
+        self.assertEqual('clock-ahead', decision['code'])
+        self.assertIn('спешит на 70 с', decision['reason'])
+        self.assertEqual([], self.group())
+        self.assertEqual('blocked', self.group(['pc-01'])[0]['status'])
+        self.assertEqual('blocked', self.selected('exam', devices=['pc-01'])['results'][0]['status'])
+
+    def test_admission_freshness_boundary_and_selected_scope_gates(self):
+        from datetime import timedelta
+
+        observed = iso_utc(self.now + timedelta(seconds=5))
+        self.report(observation=observed, report_observed=observed)
+        self.assertEqual('lti-disabled', self.selected('list', issuer=False)['places'][0]['examAdmission']['code'])
+        self.assertEqual('ready', self.selected('list')['places'][0]['examAdmission']['code'])
+        self.now += timedelta(seconds=45)
+        with patch('exam_controller.contracts.clock.utc_now', return_value=self.now):
+            self.assertEqual('boot-stale', self.selected('list')['places'][0]['examAdmission']['code'])
+            self.assertEqual('blocked', self.selected('exam', devices=['pc-01'])['results'][0]['status'])
+            self.start_auto()
+            self.assertEqual('automatic-window', self.selected('list')['places'][0]['examAdmission']['code'])
+
+    def test_installation_compatibility_is_exact_and_bound_to_one_controller_release(self):
+        from exam_controller.application.cli import compatible_installation
+
+        current, previous, other = 'a' * 40, 'b' * 40, 'c' * 40
+        pair = current + ':' + previous
+        compatibility = compatible_installation(pair, current)
+        self.assertIsNone(compatible_installation(pair, other))
+        for value in ('*', previous, current + ':*', '*:' + previous, pair + ':' + other, pair[:-1]):
+            with self.assertRaises(ValueError):
+                compatible_installation(value, current)
+        self.report(version=previous)
+        for version, accepted in ((current, None), (other, compatibility)):
+            self.assertEqual('other-release', self.selected(
+                'list', version=version, compatibility=accepted,
+            )['places'][0]['examAdmission']['code'])
+        args = dict(version=current, compatibility=compatibility)
+        self.report(version=other)
+        self.assertEqual('other-release', self.selected('list', **args)['places'][0]['examAdmission']['code'])
+        self.report(version=previous)
+        row = self.selected('list', **args)['places'][0]
+        self.assertEqual(previous, row['installation']['version'])
+        self.assertEqual('installed', row['installation']['status'])
+        self.assertEqual('ready', row['examAdmission']['code'])
+        self.assertEqual('pending', self.selected('exam', devices=['pc-01'], **args)['results'][0]['status'])
+
+    def test_compatible_automatic_poll_is_bound_to_window_release(self):
+        current, previous, other = 'a' * 40, 'b' * 40, 'c' * 40
+        with self.db:
+            self.db.execute('UPDATE exam_windows SET auto_version = ?', (current,))
+        self.assertEqual('normal', self.report(version=previous, compatibility=(other, previous))['mode'])
+        self.assertEqual('normal', self.report(version=previous, signed_out=False,
+                                                compatibility=(current, previous))['mode'])
+        self.assertEqual('exam', self.report(version=previous, compatibility=(current, previous))['mode'])
 
     def test_selected_only_resumes_closes_and_preserves_history(self):
         from exam_controller.devices.registry import current_assignment

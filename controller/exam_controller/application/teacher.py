@@ -29,6 +29,7 @@ from exam_controller.devices.registry import (
 from exam_controller.exams.assignments import (
     auto_assign_ready_places,
     current_selected_window,
+    selected_admission_block,
     exam_window,
     group_assign,
 )
@@ -57,7 +58,7 @@ from exam_controller.presentation.readiness import teacher_snapshot
 
 
 def teacher_dispatch(
-    db_path, owner_uid, expected_version, uid, request, *, automatic_lti_exams=(), selected_lti=False
+    db_path, owner_uid, expected_version, uid, request, *, automatic_lti_exams=(), selected_lti=False, compatibility=None
 ):
     if not isinstance(request, dict):
         raise ValueError("Недопустимая команда TUI")
@@ -91,6 +92,7 @@ def teacher_dispatch(
             db.execute("BEGIN" if read_only else "BEGIN IMMEDIATE")
             now = clock.utc_now()
             initial = exam_id == SELECTED_SCOPE
+            admission_block = None
             if selected:
                 current = current_selected_window(db, now)
                 if action == "list" and initial:
@@ -99,17 +101,11 @@ def teacher_dispatch(
                     raise ValueError("Назначения изменились. Обновите панель")
                 if action == "start-exam" or request.get("devices") == "*":
                     raise ValueError("Отметьте нужные ПК и нажмите E")
+                admission_block = selected_admission_block(db, exam_id, now, selected_lti)
                 if action == "exam":
-                    if not selected_lti:
-                        raise ValueError("На контроллере не настроена выдача сертификатов LTI")
+                    if admission_block:
+                        raise ValueError(admission_block["action"])
                     if initial:
-                        if any(
-                            exam_window(db, row["exam_id"], now)["state"] == "active"
-                            for row in db.execute(
-                                "SELECT exam_id FROM exam_windows WHERE auto_version IS NOT NULL"
-                            )
-                        ):
-                            raise ValueError("Закройте действующий автоматический допуск")
                         exam_id = f"{SELECTED_SCOPE}-{uuid4().hex}"
                         open_window(db, exam_id, now, None)
                         db.execute("INSERT INTO selected_exam_windows VALUES (?)", (exam_id,))
@@ -126,7 +122,7 @@ def teacher_dispatch(
                 action,
                 request,
                 now,
-                automatic_lti=automatic_lti,
+                automatic_lti=automatic_lti, compatibility=compatibility, admission_block=admission_block,
             )
             if initial and action == "list":
                 result["selectedId"] = exam_id
@@ -150,7 +146,8 @@ def open_window(db, exam_id, now, auto_version):
 
 
 def teacher_command(
-    db, uid, owner_uid, exam_id, version, action, request, now, *, automatic_lti=False
+    db, uid, owner_uid, exam_id, version, action, request, now, *, automatic_lti=False,
+    compatibility=None, admission_block=None,
 ):
     if action in ("start-exam", "end-exam"):
         if action == "start-exam":
@@ -160,7 +157,7 @@ def teacher_command(
                     "UPDATE exam_windows SET auto_version = COALESCE(auto_version, ?) WHERE exam_id = ?",
                     (version, exam_id),
                 )
-                auto_assign_ready_places(db, now)
+                auto_assign_ready_places(db, now, compatibility=compatibility)
         else:
             if exam_window(db, exam_id, now)["state"] == "not-started":
                 raise ValueError("Экзамен ещё не начат")
@@ -182,7 +179,8 @@ def teacher_command(
             "places": [
                 {
                     **teacher_snapshot(
-                        db, device, exam_id, version, now, automatic_lti=automatic_lti
+                        db, device, exam_id, version, now, automatic_lti=automatic_lti,
+                        compatibility=compatibility, admission_block=admission_block,
                     ),
                     **device_display_fields(
                         json.loads(device["support_label"] or "null")
@@ -222,7 +220,7 @@ def teacher_command(
             targets,
             now,
             automatic_lti=automatic_lti,
-            version=version,
+            version=version, compatibility=compatibility,
         )
     device_id = request["deviceId"]
     device = device_row(db, device_id) if valid_code(IDENTIFIER, device_id) else None
@@ -230,7 +228,8 @@ def teacher_command(
         raise ValueError("ПК не зарегистрирован")
     if action == "details":
         result = teacher_snapshot(
-            db, device, exam_id, version, now, details=True, automatic_lti=automatic_lti
+            db, device, exam_id, version, now, details=True, automatic_lti=automatic_lti,
+            compatibility=compatibility, admission_block=admission_block,
         )
         support = support_snapshot(db, device_id, now)
         result.update(device_display_fields(support))

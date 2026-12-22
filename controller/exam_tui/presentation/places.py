@@ -1,6 +1,7 @@
 """Чистое представление состояния места и подсказки преподавателю."""
 
 from rich.text import Text
+
 from exam_tui.presentation.labels import (
     ALERT,
     ALERT_REASON,
@@ -59,7 +60,9 @@ def place_title(row, *, manual=False):
     student = place_student(row, manual=manual)
     if not student:
         return device
-    label = "Привязка Guest" if row.get("sessionStudentSource") == "lti" else MANUAL_STUDENT
+    label = (
+        "Привязка Guest" if row.get("sessionStudentSource") == "lti" else MANUAL_STUDENT
+    )
     return f"{device}\n{label} · {student}"
 
 
@@ -91,15 +94,66 @@ def machine_report(row):
     return REPORT[row["reportStatus"]]
 
 
-def reported_mode(row):
+def normal_note(row):
     if row["reportReason"] == "local-normal-source-confirmed":
-        return "Снят", CYAN
-    if row["connection"] == "fresh":
-        if row["reportStatus"] == "applied":
-            return ("Экзамен" if row["assignedMode"] == "exam" else "Обычный"), GREEN
-        if row["reportStatus"] == "source-applied":
-            return ("Подгот." if row["assignedMode"] == "exam" else "Снят"), CYAN
-    return "Неясен", YELLOW
+        return "Экзамен снят на этом ПК. Для занятий войдите в Windows под обычной учётной записью."
+    if row["reportReason"] == "normal-sources-confirmed-usb-pending":
+        return "Настройки обычного режима подтверждены. Проверка USB ожидается."
+    return None
+
+
+def reported_mode(row):
+    if row["connection"] != "fresh":
+        return "Нет данных", YELLOW
+    if normal_note(row):
+        return "Обычный*", CYAN
+    if row["reportStatus"] == "applied":
+        return ("Экзамен" if row["assignedMode"] == "exam" else "Обычный"), GREEN
+    if row["reportStatus"] == "source-applied":
+        if row["assignedMode"] == "normal":
+            return "Возврат", CYAN
+        return ("Экзамен" if row.get("guestReady") else "Подгот."), CYAN
+    if row["reportStatus"] == "blocked":
+        return "Отказ", RED
+    if row["reportStatus"] == "error":
+        return "Ошибка", RED
+    return "Ждём ответ", YELLOW
+
+
+def selected_targets(rows, selection):
+    """Фиксируем адресатов до подтверждения. Новая сводка не расширяет список."""
+    ready, withheld, assigned = [], [], []
+    for device in selection:
+        row = rows[device]
+        admission = row.get("examAdmission")
+        if admission and admission.get("code") == "assigned":
+            assigned.append(place_label(row))
+            continue
+        if admission and admission.get("ready") is True:
+            ready.append(device)
+            continue
+        if admission:
+            reason = f"{admission['reason']}\n{admission['action']}"
+        else:
+            reason = "Нет сведений о допуске. Обновите список и проверьте версию контроллера."
+        withheld.append(f"{place_label(row)} · {reason}")
+    return ready, withheld, assigned
+
+
+def admission_guidance(row, *, brief=False):
+    admission = row.get("examAdmission")
+    if not admission or admission.get("code") == "assigned":
+        return None
+    if (
+        row["assignedMode"] == "exam"
+        and row["reportReason"] != "local-normal-source-confirmed"
+        and admission.get("code") not in ("clock-behind", "clock-ahead")
+    ):
+        return None
+    message = admission["reason"]
+    if not brief and admission.get("action"):
+        message += " · " + admission["action"]
+    return message, GREEN if admission["ready"] else YELLOW
 
 
 def report_reason(row, *, brief=False):
@@ -113,19 +167,33 @@ def place_guidance(row, exam_id, *, brief=False, owner=False, manual=False):
     def label(short, full, color):
         return short if brief else full, color
 
+    if row["reportStatus"] in ("blocked", "error"):
+        return report_reason(row, brief=brief) or "Смотреть отказ", RED
+    if (admission := admission_guidance(row, brief=brief)) and (
+        row["connection"] == "fresh" or not row["examAdmission"]["ready"]
+    ):
+        return admission
     if row["connection"] != "fresh":
-        return label("Ждём опрос", "Нет свежей связи с ПК", YELLOW)
+        return label(
+            "Ждём опрос",
+            "Нет свежей связи с ПК. Проверьте питание и сеть, затем нажмите R.",
+            YELLOW,
+        )
     if row["reportReason"] == "local-normal-source-confirmed":
         return label(
-            "Проверить вход", "Проверьте обычный вход после локального снятия.", CYAN
+            "Войти в Windows",
+            "Экзамен снят на ПК. Войдите в Windows под обычной учётной записью и проверьте рабочий стол.",
+            CYAN,
         )
     if row["examId"] and row["examId"] != exam_id:
         return label("Другой экзамен", f"Другой экзамен — {row['examId']}", YELLOW)
-    if row["reportStatus"] in ("blocked", "error"):
-        return report_reason(row, brief=brief) or "Смотреть отказ", RED
     if row["assignedMode"] == "normal":
         if row["reportStatus"] in ("applied", "source-applied"):
-            return label("Проверить вход", "Проверьте обычный вход.", GREEN)
+            return label(
+                "Обычный вход",
+                "Для занятий войдите в Windows под обычной учётной записью.",
+                GREEN,
+            )
         return label("Ждём отчёт", "Ожидается отчёт о режиме.", YELLOW)
     alert = row["alert"]
     if alert and alert["current"]:
@@ -149,9 +217,17 @@ def place_guidance(row, exam_id, *, brief=False, owner=False, manual=False):
         )
     student = place_student(row, manual=manual)
     if row.get("networkPhasePending") and row["guestState"] == "present":
-        return label("Закрытие Moodle", "ПК закрывает Moodle и подтверждает доступ только к PrairieLearn.", YELLOW)
+        return label(
+            "Закрытие Moodle",
+            "ПК закрывает Moodle и подтверждает доступ только к PrairieLearn.",
+            YELLOW,
+        )
     if row.get("networkLoginPending"):
-        return label("Подготовка сети", "ПК подтверждает доступ к Moodle для текущего Guest.", YELLOW)
+        return label(
+            "Подготовка сети",
+            "ПК подтверждает доступ к Moodle для текущего Guest.",
+            YELLOW,
+        )
     if row.get("admissionsOpen") is False and row["machineReady"]:
         if (
             row["guestState"] == "present"
@@ -215,6 +291,8 @@ def place_information(row, exam_id, *, compact=False, owner=False, manual=False)
         result.append(f" · {age} с назад" if age < 60 else f" · {age // 60} мин назад")
     result.append("\nОтчёт ПК · ")
     result.append(report, report_color)
+    if reported_mode(row)[0] == "Обычный*":
+        result.append(f"\n* {normal_note(row)}", CYAN)
     if reason := report_reason(row):
         result.append(f" · {reason}", RED)
     exam_place = row["assignedMode"] == "exam" and row["examId"] == exam_id
@@ -241,9 +319,11 @@ def place_information(row, exam_id, *, compact=False, owner=False, manual=False)
             result.append("преподаватель сверил в PrairieLearn", GREEN)
         else:
             result.append("отметки преподавателя пока нет", YELLOW)
-    if not report_reason(row):
+    if row["reportStatus"] not in ("blocked", "error"):
         result.append("\n")
         result.append(*place_guidance(row, exam_id, owner=owner, manual=manual))
+    elif admission := admission_guidance(row):
+        result.append(f"\nПрогноз E · {admission[0]}", CYAN)
     alert = row["alert"]
     if alert and (
         alert["current"]
