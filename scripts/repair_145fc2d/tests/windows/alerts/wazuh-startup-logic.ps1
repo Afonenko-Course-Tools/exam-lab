@@ -65,10 +65,37 @@ Update-ExamLabStartupWatch $sample $boot
 if ($queries -ne 4 -or $rows.Count -ne 4) {throw 'Повтор записей'}
 $sample.Result.revision=4
 $script:disabled=$true
+$script:taskEvents=@()
+$script:inventory=@{A='1';B='2'}
+function Write-ExamLabTaskChange($Id,$Count) { $script:taskEvents+="$Id/$Count" }
+function Get-ExamLabTaskSnapshot {
+    if (!$script:inventory) { throw 'Недоступен планировщик' }
+    $script:inventory.Clone()
+}
+Update-ExamLabStartupWatch $sample $boot
+if ($taskEvents.Count -or $rows.Count -ne 6) {throw 'Первый обход вызвал тревогу или пропущена служба'}
+$watched=$script:ExamLabStartupWatch.Streams[1]
+$script:inventory=@{A='3';C='2';D='1'}
+$watched.Next=$now
+Update-ExamLabStartupWatch $sample $boot
+$watched.Next=$now
+Update-ExamLabStartupWatch $sample $boot
+if (($taskEvents -join ',') -cne '6105/2,6106/1') {throw 'Ошибка сравнения заданий'}
+$script:inventory=$null
+$watched.Next=$now
 $warnings=@(Update-ExamLabStartupWatch $sample $boot 3>&1)
 if ($warnings.Count -ne 1 -or $rows.Count -ne 6) {throw 'Недоступность расписания затронула службы'}
-$script:ExamLabStartupWatch.Streams[1].Next=$now
+$watched.Next=$now
 if (@(Update-ExamLabStartupWatch $sample $boot 3>&1).Count) {throw 'Циклические предупреждения'}
+$script:inventory=@{E='3'}
+$sample.LocalGeneration='two'
+Update-ExamLabStartupWatch $sample $boot
+if ($taskEvents.Count -ne 2) {throw 'Уведомление из предыдущего назначения'}
+$script:disabled=$false
+$script:ExamLabStartupWatch.Streams[1].Next=$now
+Update-ExamLabStartupWatch $sample $boot
+if ($script:ExamLabStartupWatch.Streams[1].ContainsKey('Tasks') -or $rows[-1] -ne '140/1/11') {throw 'Журнал не возобновлён'}
+'PASS: резервное сравнение заданий, смена назначения и возврат журнала.'
 'PASS: фильтр Wazuh, правила, диагностика в exam и отказ одного из источников.'
 
 & {

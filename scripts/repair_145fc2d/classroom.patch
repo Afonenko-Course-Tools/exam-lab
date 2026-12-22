@@ -810,10 +810,10 @@ index def0bdc..78fd709 100644
 +        Stop-ExamLabSshPlan ('Установка OpenSSH Server через DISM завершилась с кодом {0} (0x{1:X8}). См. журнал Windows Logs\DISM\dism.log. {2}' -f $code, ($code -band 4294967295L), $hint)
      }
 diff --git a/bundle/windows/alert/modules/FileReadCollector.ps1 b/bundle/windows/alert/modules/FileReadCollector.ps1
-index 5af986f..b8178a2 100644
+index 5af986f..9cc30a9 100644
 --- a/bundle/windows/alert/modules/FileReadCollector.ps1
 +++ b/bundle/windows/alert/modules/FileReadCollector.ps1
-@@ -93 +93,119 @@ function Write-ExamLabReadSignal($Binding, $Spot, [string]$Evidence) {
+@@ -93 +93,172 @@ function Write-ExamLabReadSignal($Binding, $Spot, [string]$Evidence) {
  }
 +
 +# Диагностика Wazuh. Только метаданные событий, без текста, имён,
@@ -828,8 +828,61 @@ index 5af986f..b8178a2 100644
 +    [Diagnostics.EventLog]::WriteEntry('ExamLab-Alert',$payload,'Information',$target)
 +}
 +
++# На ПК с выключенным Operational не меняем журнал. Сравнение по определению,
++# а не состоянию Running. Первый обход каждого назначения задаёт границу.
++function Get-ExamLabTaskSnapshot {
++    $ErrorActionPreference='Stop'
++    $service = New-Object -ComObject 'Schedule.Service'
++    $service.Connect()
++    $folders = [Collections.Generic.Queue[object]]::new()
++    $folders.Enqueue($service.GetFolder('\'))
++    $snapshot = @{}
++    $timer = [Diagnostics.Stopwatch]::StartNew()
++    $visited = 1
++    while ($folders.Count) {
++        $folder = $folders.Dequeue()
++        foreach ($child in $folder.GetFolders(0)) {
++            if (++$visited -gt 1024 -or $timer.ElapsedMilliseconds -gt 3000) { throw 'Превышен лимит обхода папок.' }
++            $folders.Enqueue($child)
++        }
++        foreach ($task in $folder.GetTasks(1)) {
++            if ($snapshot.Count -ge 4096 -or $timer.ElapsedMilliseconds -gt 3000) { throw 'Превышен лимит обхода заданий.' }
++            $name = $task.Path
++            $xml = $task.Xml
++            if (!$name -or !$xml -or $xml.Length -gt 1048576) { throw 'Неполные сведения о задании.' }
++            $key = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::Unicode.GetBytes($name.ToUpperInvariant())))
++            $snapshot.Add($key,[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::Unicode.GetBytes($xml))))
++        }
++    }
++    $snapshot
++}
++
++function Write-ExamLabTaskChange([int]$Id,[int]$Count) {
++    if ($Id -notin 6105,6106 -or $Count -lt 1 -or $Count -gt 4096) { throw 'Недопустимый сигнал планировщика.' }
++    [Diagnostics.EventLog]::WriteEntry('ExamLab-Alert',"Source=TaskSnapshot Count=$Count",'Information',$Id)
++}
++
++function Update-ExamLabTaskSnapshot($Stream) {
++    $current = Get-ExamLabTaskSnapshot
++    if ($Stream.ContainsKey('Tasks')) {
++        $added = $changed = 0
++        foreach ($key in $current.Keys) {
++            if (!$Stream.Tasks.ContainsKey($key)) { $added++ }
++            elseif ($Stream.Tasks[$key] -cne $current[$key]) { $changed++ }
++        }
++        if ($added) { Write-ExamLabTaskChange 6105 $added }
++        if ($changed) { Write-ExamLabTaskChange 6106 $changed }
++    }
++    $Stream.Tasks = $current
++}
++
 +function Read-ExamLabStartupEvents($Stream) {
 +    $log = Get-WinEvent -ListLog $Stream.Channel -ErrorAction Stop
++    if (!$log.IsEnabled -and $Stream.Provider -ceq 'Microsoft-Windows-TaskScheduler') {
++        Update-ExamLabTaskSnapshot $Stream
++        return
++    }
++    $Stream.Remove('Tasks')
 +    if (!$log.IsEnabled) { throw 'Журнал отключён.' }
 +    $ids = $Stream.Ids -join ' or EventID='
 +    $since = $Stream.Since.UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ss.fff'Z'",[Globalization.CultureInfo]::InvariantCulture)

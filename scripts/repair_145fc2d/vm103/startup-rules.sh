@@ -41,5 +41,10 @@ sudo -n docker exec -i "$manager" sh -eu -c '
     fi
     bin/wazuh-analysisd -t
     bin/wazuh-execd -t
-    if test "$action" = check; then bin/wazuh-control status; fi
+    if test "$action" = check; then
+        status=$(bin/wazuh-control status || true)
+        for daemon in wazuh-analysisd wazuh-remoted wazuh-execd; do
+            echo "$status" | grep -F "$daemon is running..."
+        done
+    fi
 ' sh "$1" "$digest" < "$xml"
