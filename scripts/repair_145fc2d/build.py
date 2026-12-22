@@ -20,6 +20,8 @@ INSTALL = "setup/Install-FromHttps.ps1"
 ENTRY = "setup/bootstrap/Start-ExamLab.ps1.in"
 NATIVE = "setup/bootstrap/Start-ExamLab.Native.ps1.in"
 BUNDLE = {
+    "setup/installer/modules/Verify.ps1": "setup/installer/modules/Verify.ps1",
+    "setup/software/modules/Plan.ps1": "setup/software/modules/Plan.ps1",
     "windows/alert/ExamLabAlert.ps1": "windows/alert/ExamLabAlert.ps1",
     "setup/installer/modules/Alert.ps1": "setup/installer/modules/Alert.ps1",
     INSTALL: "setup/installer/Install-FromHttps.ps1.in",
@@ -86,6 +88,14 @@ def prepare(base, tree):
         cwd=tree,
         check=True,
     )
+    subprocess.run(
+        ["git", "apply", "--whitespace=error", HERE / "repeat-apply.patch"],
+        cwd=tree,
+        check=True,
+    )
+    module = "setup/installer/modules/IdeaSide.ps1"
+    files[module] = (HERE / "IdeaSide.ps1").read_bytes()
+    write(module, files[module])
     return files
 
 
@@ -114,8 +124,9 @@ def test(tree, files):
     workers.mkdir()
     shutil.copy(HERE / "worker-encoding-logic.ps1", workers)
     shutil.copy(HERE / "alert-lifecycle-logic.ps1", tree / "tests/windows/installation")
+    shutil.copy(HERE / "repeat-apply-logic.ps1", tree / "tests/windows/installation")
     tests = sorted((tree / "tests/windows").glob("*/*-logic.ps1"))
-    if len(tests) != 5:
+    if len(tests) != 6:
         raise RuntimeError("Неполный набор тестов")
     for path in tests:
         subprocess.run(

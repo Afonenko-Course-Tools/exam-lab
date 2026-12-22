@@ -98,6 +98,7 @@ def build(revision, release_dir, base, patched):
             for name in (
                 "setup/Prepare-ExamLab.ps1",
                 "setup/software/modules/Verify.ps1",
+                "setup/software/modules/Plan.ps1",
             )
         }
     for name, data in shared.items():

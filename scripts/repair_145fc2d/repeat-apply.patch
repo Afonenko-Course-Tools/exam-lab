@@ -1,0 +1,245 @@
+diff --git a/setup/installer/Install-FromHttps.ps1.in b/setup/installer/Install-FromHttps.ps1.in
+index ab4f77c..fbe2e44 100644
+--- a/setup/installer/Install-FromHttps.ps1.in
++++ b/setup/installer/Install-FromHttps.ps1.in
+@@ -41,4 +41,5 @@
+     . (Join-Path $PSScriptRoot 'installer/modules/Moodle.ps1')
+     . (Join-Path $PSScriptRoot 'installer/modules/Alert.ps1')
++    . (Join-Path $PSScriptRoot 'installer/modules/IdeaSide.ps1')
+     . (Join-Path $PSScriptRoot 'installer/modules/Verify.ps1')
+
+@@ -51,4 +52,5 @@
+
+     function Get-PilotReadinessChecks {
++        Get-SideIdeaCheck
+         Get-PilotInitialPolicyCheck $runtimeModule $machinePolicy (Join-Path $examLabStatePath 'mode.json')
+
+@@ -131,4 +133,5 @@
+     $deferRollback = $false
+     $installationComplete = $false
++    $reuse = $false
+     $rebootRequested = $false
+     $boot = $os.LastBootUpTime.ToUniversalTime().ToString('o')
+@@ -174,4 +177,42 @@
+             $plan = Get-ExamLabInstallPreflight -Release $release -BootUtc $boot -SshPlan $sshPlan `
+                 -AlertPlan $alertPlan -WazuhPlan $wazuhPlan -AdditionalChecks $additionalChecks -ForCleanup:($Clean -or $Action -eq 'Cleanup') -CleanupOnly:($Action -eq 'Cleanup')
++            if ($Action -in 'Check','Apply' -and $plan.Status -in 'Ready','Repair') {
++                try {
++                    $reuse = Test-ExamLabReusableInstallation $plan $ownership
++                    if ($reuse) {
++                        $existingFolder = Join-Path $examLabReportsPath 'Enrollment'
++                        $existing = Read-ExamLabEnrollmentRecord $existingFolder 'https://10.135.250.231:21650/install/enroll'
++                        if (-not $existing -or -not $existing.receipt) { $reuse = $false }
++                        else {
++                            $desired = Get-ExamLabEnrollmentNetwork $existing 'https://10.135.250.231:21650/exam/v1/poll' $ltiNetworkConfiguration
++                            $pcExpected = [ordered]@{OrdinaryAccounts=$existing.ordinaryAccounts; Network=$desired}
++                            $reuse = [IO.File]::ReadAllText((Join-Path $examLabStatePath 'pc.json')) -ceq
++                                (ConvertTo-Json -InputObject $pcExpected -Depth 10 -Compress)
++                        }
++                    }
++                    if ($reuse) {
++                        Assert-ExamLabInactive
++                        Assert-ExamLabArp $ownership
++                        if ($Action -eq 'Apply') {
++                            Add-InstallPhase 'Проверка установленной среды перед повторным Apply'
++                            Test-LocalInstallation @(Get-ExamLabTaskCheck) $ownership.Version
++                        } else {
++                            Invoke-Setup 'Install-ExamLabWazuh.ps1' @('-Action','Verify')
++                        }
++                    }
++                } catch {
++                    $reuse = $false
++                    Write-Warning "Действующая установка требует восстановления: $_"
++                }
++                if ($reuse) {
++                    foreach ($item in $plan.Checks | Where-Object Resource -in 'Normal','Wazuh') {
++                        $item.Status = 'Ready'
++                        if ($item.Resource -eq 'Wazuh') { $item.Observation = 'Verified' }
++                        $item.Reason = 'Совместимая установка. Apply сохраняет компонент при успешном Verify.'
++                        $item.Action = 'Проверить и сохранить.'
++                    }
++                    $plan.Status = if ($plan.Checks.Status -contains 'Repair') { 'Repair' } else { 'Ready' }
++                }
++            }
+             Save-InstallReport 'install-preflight.json' $plan
+             Write-Host "Общий Check/Apply: $($plan.Status)"
+@@ -201,4 +242,30 @@
+             }
+         }
++        if ($Action -eq 'Apply' -and $reuse) {
++            Save-InstallReport 'release-source-failures.json' @()
++            $op = Join-Path $examLabStatePath 'operation.lock'
++            Assert-ExamLabProtectedPath $op
++            $guard = [IO.File]::Open($op,'Open','ReadWrite','None')
++            try {
++                Assert-ExamLabInactive
++                Confirm-ExamLabAlert
++                if (-not (Test-ExamLabReusableInstallation $plan $ownership)) {
++                    throw 'Состояние изменилось во время проверки. Повторите Apply.'
++                }
++                Invoke-ExamLabSideCleanup $plan
++                if ($ownership.Version -cne $release) {
++                    Start-ExamLabInstallChanges
++                    $systemChanges = $true
++                    Publish-ExamLabInstallation $ownership $release
++                    Complete-ExamLabInstallChanges
++                    $systemChanges = $false
++                }
++            } finally { $guard.Dispose() }
++            Save-InstallReport 'install-completed.json' @{ Release=$release; Action='Apply'; Preserved=$true; AlertVerified=$true }
++            Write-Host 'Установка ExamLab проверена и сохранена. Службы и задачи не переустанавливались.'
++            $installationComplete = $true
++            $WorkerResult.Value = 0
++            return
++        }
+         New-SetupDirectory $stage
+         if ($Action -eq 'Apply') {
+@@ -487,4 +554,18 @@
+         $systemChanges = $false
+         Remove-ExamLabAlertIntentAfterCommit
++        Confirm-ExamLabAlert
++        $sideCheck = $plan.Checks | Where-Object Resource -eq 'IDEA iDeb'
++        if ($sideCheck.Status -eq 'Repair') {
++            $guard = $null
++            try {
++                $op = Join-Path $examLabStatePath 'operation.lock'
++                Assert-ExamLabProtectedPath $op
++                $guard = [IO.File]::Open($op,'Open','ReadWrite','None')
++                Assert-ExamLabInactive
++                Invoke-ExamLabSideCleanup $plan
++            } catch {
++                Save-InstallReport 'ideb-removal.json' @{Status='NeedsReview';Reason="IDEA iDeb: $($_.Exception.Message)"}
++            } finally { if ($guard) { $guard.Dispose() } }
++        }
+         Add-InstallPhase 'retire-owned-obsolete-roots'
+         try {
+@@ -504,5 +585,5 @@
+         }
+         Add-InstallPhase 'complete'
+-        Save-InstallReport 'install-completed.json' @{ Release=$release; Action='Apply' }
++        Save-InstallReport 'install-completed.json' @{ Release=$release; Action='Apply'; AlertVerified=$true }
+         $installationComplete = $true
+         Write-Host 'ExamLab installation and Shared PC preparation completed.'
+@@ -549,5 +630,5 @@
+             }
+             # До подтверждённого завершения Apply пакеты нужны повторному запуску.
+-            if ($Action -eq 'Apply' -and $installationComplete -and -not ($rebootRequested -or $deferRollback)) {
++            if ($Action -eq 'Apply' -and $installationComplete -and -not $reuse -and -not $reuse -and -not $reuse -and -not $reuse -and -not $reuse -and -not ($rebootRequested -or $deferRollback)) {
+                 $cleanupReport = if ($Clean) { 'installer-cleanup-after-apply.json' } else { 'installer-cleanup.json' }
+                 Remove-CachedReleaseInstallers -Abandoned -IncludePartials:(-not $Offline) -IncludeMsiAndGradle:(-not $Offline) `
+diff --git a/setup/installer/modules/Verify.ps1 b/setup/installer/modules/Verify.ps1
+index 20734f7..b5130af 100644
+--- a/setup/installer/modules/Verify.ps1
++++ b/setup/installer/modules/Verify.ps1
+@@ -18,5 +18,5 @@ function Get-StrictSeatObservation {
+ }
+
+-function Test-LocalInstallation($TaskChecks) {
++function Test-LocalInstallation($TaskChecks, [string]$ExpectedVersion = $release) {
+     $reportFile = Join-Path $diagnosticReport 'software.json'
+     $errors = [Collections.Generic.List[string]]::new()
+@@ -35,6 +35,7 @@ function Test-LocalInstallation($TaskChecks) {
+     $final = $null
+     if (Test-Path -LiteralPath $examLabFinalReport -PathType Leaf) { $final = Read-ExamLabProtectedJson $examLabFinalReport }
+-    if (-not $final -or $final.version -cne $release) { $errors.Add('This release has no local completion receipt.') }
++    if (-not $final -or $final.version -cne $ExpectedVersion) { $errors.Add('This release has no local completion receipt.') }
+     if (Test-Path -LiteralPath $examLabInstallChangesPath) { $errors.Add('The installation has an unfinished change journal.') }
++    try { Confirm-ExamLabAlert } catch { $errors.Add($_.Exception.Message) }
+     $wazuh = Get-Service -Name 'WazuhSvc' -ErrorAction SilentlyContinue
+     if (-not $wazuh) { $errors.Add('The Wazuh service is absent.') }
+@@ -52,5 +53,5 @@ function Test-LocalInstallation($TaskChecks) {
+     } catch { $errors.Add($_.Exception.Message) }
+     Save-InstallReport 'verification.json' ([ordered]@{
+-        Release=$release; Completion=$final; Tasks=$TaskChecks; Errors=$errors.ToArray()
++        Release=$ExpectedVersion; Completion=$final; Tasks=$TaskChecks; Errors=$errors.ToArray()
+         WazuhVerified=$wazuhVerified; StrictSeatProfile=(Get-StrictSeatObservation)
+         WazuhService=$(if ($wazuh) { [string]$wazuh.Status }); NetworkProbed=$false; GuestProbed=$false
+diff --git a/setup/installer/modules/Diagnostics.ps1 b/setup/installer/modules/Diagnostics.ps1
+index 851414b..2e3e026 100644
+--- a/setup/installer/modules/Diagnostics.ps1
++++ b/setup/installer/modules/Diagnostics.ps1
+@@ -10,5 +10,5 @@ function Add-InstallPhase([string]$Phase) {
+         'Install-LocalPilot' {'Доставка файлов и задач ExamLab'}
+         'Install-ExamLabIdea' {'Настройка IDEA и Gradle'}
+-        'Install-ExamLabWazuh' {if ($Action -eq 'Verify') {'Проверка установленного Wazuh'} else {'Замена и настройка Wazuh'}}
++        'Install-ExamLabWazuh' {if ($Action -in 'Verify','Check' -or $reuse) {'Проверка установленного Wazuh'} else {'Замена и настройка Wazuh'}}
+         'recover-interrupted-installation' {'Проверка и восстановление незавершённой установки'}
+         'deliver-current-normal-runtime' {'Подготовка текущих сценариев для восстановления обычного режима'}
+diff --git a/setup/bootstrap/modules/Workflow.ps1 b/setup/bootstrap/modules/Workflow.ps1
+index d091f29..48da70c 100644
+--- a/setup/bootstrap/modules/Workflow.ps1
++++ b/setup/bootstrap/modules/Workflow.ps1
+@@ -49,5 +49,5 @@ function Invoke-Bootstrap {
+             elseif ($wazuhPlan.Issue) { $bootCheck.Add("Wazuh: $($wazuhPlan.Issue)") }
+             elseif ($wazuhPlan.Operation -eq 'Reinstall') {
+-                Write-Host 'Check: Apply удалит прежний Wazuh штатным MSI, очистит его настройки и установит текущий агент заново.'
++                Write-Host 'При полном восстановлении Apply заменит Wazuh. В исправной совместимой среде агент сохранится.'
+             }
+         }
+diff --git a/setup/bootstrap/modules/Diagnostics.ps1 b/setup/bootstrap/modules/Diagnostics.ps1
+index de126b7..ef844b1 100644
+--- a/setup/bootstrap/modules/Diagnostics.ps1
++++ b/setup/bootstrap/modules/Diagnostics.ps1
+@@ -5,5 +5,13 @@ function Get-ExamLabApplyIssues([string]$Report, [int]$ExitCode, [ref]$RepairPla
+     # Итог строится в Windows PowerShell после выхода pwsh. Один повреждённый
+     # отчёт не должен скрывать остальные причины или подменять код установки.
+-    $files = @('install-preflight', 'sign-in-policy', 'retired-owned-roots', 'previous-attempt-recovery',
++    $alertVerified = $false
++    $completed = Join-Path $Report 'install-completed.json'
++    if ($ExitCode -eq 0 -and [IO.File]::Exists($completed)) {
++        try {
++            $receipt = [IO.File]::ReadAllText($completed) | ConvertFrom-Json -ErrorAction Stop
++            $alertVerified = $receipt.Action -eq 'Apply' -and $receipt.AlertVerified -is [bool] -and $receipt.AlertVerified
++        } catch { $alertVerified = $false }
++    }
++    $files = @('ideb-removal', 'install-preflight', 'sign-in-policy', 'retired-owned-roots', 'previous-attempt-recovery',
+         'installer-cleanup', 'installer-cleanup-after-apply')
+     if ($ExitCode -eq 0 -and [IO.File]::Exists((Join-Path $Report 'installation-pending.json'))) {
+@@ -50,4 +58,8 @@ function Get-ExamLabApplyIssues([string]$Report, [int]$ExitCode, [ref]$RepairPla
+                 default {
+                     foreach ($item in $data) {
++                        if ($alertVerified -and $name -eq 'previous-attempt-recovery' -and
++                            $item.Status -eq 'ReviewRequired' -and $item.Kind -eq 'Residual' -and
++                            $item.Target -ceq 'ExamLab alert' -and
++                            $item.Reason -ceq 'Verify the event source and alert configuration after interruption.') { continue }
+                         if ($item.Status -eq 'Retained') {
+                             "Не удалён файл $($item.Path) — $($item.Reason)"
+@@ -108,4 +120,6 @@ function Write-ExamLabFinalResult([string]$Action, [int]$ExitCode, [string]$Rele
+                     $next = "План Apply ($($repairs -join ', ')). Сверьте действия в $planPath. $next"
+                 }
++                $side = $plan.Checks | Where-Object Resource -eq 'IDEA iDeb'
++                if ($side -and $side.Status -eq 'Repair') { $next += " $($side.Action) $($side.Limitation)" }
+                 $pilot = Join-Path $Directory 'report/pilot-preflight.json'
+                 if ([IO.File]::Exists($pilot)) {
+@@ -165,4 +179,13 @@ function Write-ExamLabFinalResult([string]$Action, [int]$ExitCode, [string]$Rele
+         "Код завершения: $ExitCode. Версия: $($Release.Substring(0,12))."
+         if ($repairPlan) { $repairPlan }
++        if ($Action -eq 'Apply') {
++            $sidePath = Join-Path $Directory 'report/ideb-removal.json'
++            if ([IO.File]::Exists($sidePath)) {
++                try {
++                    $sideResult = [IO.File]::ReadAllText($sidePath) | ConvertFrom-Json -ErrorAction Stop
++                    if ($sideResult.Status -eq 'Removed') { "IDEA iDeb удалена. Резервная копия: $($sideResult.Backup)" }
++                } catch { 'Проверьте отчёт об удалении IDEA iDeb.' }
++            }
++        }
+         $details
+         $next
+diff --git a/setup/software/modules/Plan.ps1 b/setup/software/modules/Plan.ps1
+index 806645d..250ef89 100644
+--- a/setup/software/modules/Plan.ps1
++++ b/setup/software/modules/Plan.ps1
+@@ -101,5 +101,5 @@ function Get-SoftwarePlan($Inventory) {
+                 }).Count -eq 1)
+             if ($ideaAlongside) {
+-                Write-Warning 'Сторонняя IDEA iDeb останется на ПК. Проверьте запуск экзаменационной версии и ограничения Guest.'
++                Write-Warning 'Сначала устанавливается Community. План удаления iDeb определяет общий Check/Apply.'
+             } else {
+                 try { $replacement = Get-IdeaReplacement $Inventory $conflicts[0].Path }
+--- a/tests/windows/installation/apply-repair-logic.ps1
++++ b/tests/windows/installation/apply-repair-logic.ps1
+@@ -16,3 +16,4 @@
+ $bundle = @{Name='bundle'}
++$reuse = $false
+ $stage = Join-Path $work 'stage'
+ $releasePlan = @{ Artifacts=@(@{Name='tool'}); Report=@{Artifacts=@(@{Name='tool'; CacheStatus='Missing'})} }
