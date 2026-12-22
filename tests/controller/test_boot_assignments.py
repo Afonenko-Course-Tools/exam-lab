@@ -116,6 +116,67 @@ class BootAssignmentsTest(TestCase):
         self.assertEqual([], self.group())
         self.assertEqual(self.boot, self.db.execute('SELECT boot_utc FROM device_boots').fetchone()[0])
 
+    def test_pending_label_only_until_first_answer_without_extending_freshness(self):
+        from datetime import timedelta
+        from exam_controller.devices.readiness import readiness_snapshots
+        from exam_controller.presentation.readiness import readiness_html
+
+        self.report(source_reason='normal-sources-confirmed-usb-pending')
+        self.assertFalse(self.selected('list')['places'][0]['preparationPending'])
+        scope = self.selected('exam', devices=['pc-01'])['selectedId']
+        assigned = self.report(source_reason='normal-sources-confirmed-usb-pending')
+        self.assertEqual(scope, assigned['examId'])
+        for age in (0, 44, 45, 58, 119, 120):
+            now = self.now + timedelta(seconds=age)
+            with self.subTest(age=age), patch('exam_controller.contracts.clock.utc_now', return_value=now):
+                row = self.selected('list')['places'][0]
+                self.assertIs(row['preparationPending'], age < 120)
+                self.assertEqual(age, row['connectionAgeSeconds'])
+                self.assertEqual('fresh' if age < 45 else 'stale', row['connection'])
+                self.assertEqual('pending' if age < 45 else 'offline', row['reportStatus'])
+                self.assertFalse(row['machineReady'] or row['guestReady'])
+                details = self.selected('details', scope, deviceId='pc-01')
+                self.assertIs(details['preparationPending'], age < 120)
+                with self.db:
+                    page = readiness_html(readiness_snapshots(self.db, now), now)
+                label = 'Ждём ответ ПК' if age < 120 else 'Нет связи'
+                self.assertIn(f'<td>{label}</td><td>Нет</td><td>Нет</td>', page)
+
+    def test_pending_label_never_masks_a_result_or_reappears_after_it_expires(self):
+        from datetime import timedelta
+
+        self.report()
+        self.group()
+        self.assertTrue(self.selected('list', 'exam-a')['places'][0]['preparationPending'])
+        self.assertFalse(self.selected('list', 'exam-b')['places'][0]['preparationPending'])
+        self.report(revision=2, mode='exam', source_reason='machine-policies-only')
+        for age in (0, 58):
+            with patch('exam_controller.contracts.clock.utc_now', return_value=self.now + timedelta(seconds=age)):
+                self.assertFalse(self.selected('list', 'exam-a')['places'][0]['preparationPending'])
+
+    def test_pending_label_needs_a_matching_boot_and_no_alert_or_refusal(self):
+        self.report()
+        self.group()
+        with self.db:
+            self.db.execute('INSERT INTO device_alerts (device_id, alert_id, report) VALUES (?, ?, ?)',
+                            ('pc-01', 'test-alert', '{"revision":2,"phase":"received","reason":"control-signal"}'))
+        def pending():
+            return self.selected('list', 'exam-a')['places'][0]['preparationPending']
+        self.assertFalse(pending())
+        with self.db:
+            self.db.execute('DELETE FROM device_alerts')
+            self.db.execute("UPDATE assignment_boots SET boot_utc = '2026-12-09T12:00:01.000Z'")
+        self.assertFalse(pending())
+        with self.db:
+            self.db.execute('UPDATE assignment_boots SET boot_utc = ?', (self.boot,))
+        self.assertTrue(pending())
+        for outcome in ('blocked', 'error'):
+            report = dict(revision=2, mode='exam', examId='exam-a', outcome=outcome,
+                          reason='machine-preflight-failed', fullReady=False, observedUtc=iso_utc(self.now))
+            with self.db:
+                poll(self.db, 'pc-01', self.token, report)
+            self.assertFalse(pending())
+
     def test_future_observation_cannot_rely_on_last_good_boot(self):
         from datetime import timedelta
 

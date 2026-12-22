@@ -16,8 +16,6 @@ from textual.widgets import Button, DataTable, Static
 
 from exam_tui.presentation.labels import (
     ALERT,
-    CONNECTION,
-    CONNECTION_BRIEF,
     CYAN,
     FILE_TRACE_LABEL,
     GREEN,
@@ -34,7 +32,9 @@ from exam_tui.presentation.labels import (
 from exam_tui.presentation.places import (
     admission_guidance,
     alert_label,
+    connection_label,
     exam_places,
+    guest_issue,
     normal_note,
     place_guidance,
     place_information,
@@ -226,8 +226,11 @@ class ExamTUI(App):
             if scope != self.scope:
                 return
             self.connected = False
+            self.render_table()
             self.update_summary()
             self.notice(f"Нет связи с контроллером · {error}", RED)
+            if isinstance(self.screen, PlaceDialog):
+                self.screen.dismiss(None)
             if self.active_group and self.active_group.is_mounted:
                 self.active_group.update_reports(self.rows, fresh=False)
         else:
@@ -255,6 +258,34 @@ class ExamTUI(App):
             self.marked.intersection_update(self.rows)
             self.render_table()
             self.update_summary()
+            if isinstance(self.screen, PlaceDialog):
+                detail = self.screen.detail
+                current = self.rows.get(detail["deviceId"])
+                if not current or any(
+                    current.get(key) != detail.get(key)
+                    for key in (
+                        "examId",
+                        "assignedMode",
+                        "connection",
+                        "reportStatus",
+                        "machineReady",
+                        "guestReady",
+                        "guestState",
+                        "networkPhasePending",
+                        "networkLoginPending",
+                        "sessionIdentityStatus",
+                        "sessionStudent",
+                        "canSubmitAfterExit",
+                        "guestIssue",
+                        "alert",
+                        "preparationPending",
+                        "admissionsOpen",
+                    )
+                ):
+                    self.screen.dismiss(None)
+                    self.notice(
+                        "Статус ПК изменился. Для новой карточки нажмите Enter.", YELLOW
+                    )
             group = self.active_group
             if group and group.is_mounted:
                 group.update_reports(self.rows)
@@ -371,7 +402,8 @@ class ExamTUI(App):
         )
         compact = self.terminal_width < 72
         divider = " · " if compact else "  ·  "
-        line = Text(f"На связи {fresh}/{len(rows)}{divider}Guest {ready}{divider}")
+        label = "Опрос" if compact else "Свежий опрос"
+        line = Text(f"{label} {fresh}/{len(rows)}{divider}Guest {ready}{divider}")
         line.append(
             f"{'Трев.' if compact else 'Тревоги'} {alerts}",
             f"bold {RED}" if alerts else "",
@@ -397,9 +429,13 @@ class ExamTUI(App):
             if not self.connected:
                 info.append(" · устаревшая сводка", YELLOW)
             info.append("\n")
-            if (
+            if not self.connected:
+                info.append("Нет связи с контроллером. Не входите в Guest.", RED)
+            elif (
                 self.selected_mode
                 and row["reportStatus"] not in ("blocked", "error")
+                and not (row["alert"] and row["alert"]["current"])
+                and not guest_issue(row)
                 and (admission := admission_guidance(row))
             ):
                 info.append(*admission)
@@ -450,9 +486,7 @@ class ExamTUI(App):
             installation.append(f" {version}")
         elif row["connection"] != "fresh":
             installation = Text("—", "dim")
-        connection = Text(
-            CONNECTION_BRIEF[row["connection"]], CONNECTION[row["connection"]][1]
-        )
+        connection = Text(*connection_label(row, brief=True))
         alert = row["alert"]
         alert_visible = alert and (
             alert["current"]
@@ -466,7 +500,7 @@ class ExamTUI(App):
             "place": person,
             "version": installation,
             "mode": Text(*reported_mode(row)),
-            "connection": connection,
+            "connection": connection if self.connected else Text("—", "dim"),
             "action": Text(
                 *place_guidance(
                     row,
@@ -475,7 +509,9 @@ class ExamTUI(App):
                     owner=self.owner,
                     manual=self.manual_placement,
                 )
-            ),
+            )
+            if self.connected
+            else Text("Сводка устарела", RED),
             "alert": Text(*ALERT[alert["status"]])
             if alert_visible
             else Text("—", "dim"),

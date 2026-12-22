@@ -40,6 +40,8 @@ def record_campaign(db, device_id, client, result, readiness, active, now):
             **support,
             "revision": result["revision"] if result is not None else None,
         }
+        # Код отказа публикуем только вместе с принятым наблюдением.
+        scoped.pop("guestIssue", None)
         if readiness is not None:
             scoped["bootUtc"] = readiness["bootUtc"]
             scoped["observedUtc"] = readiness["observedUtc"]

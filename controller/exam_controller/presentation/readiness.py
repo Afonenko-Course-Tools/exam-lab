@@ -13,7 +13,7 @@ from exam_controller.exams.campaigns import (
 from exam_controller.contracts.constants import READINESS_TIMEOUT, SESSION_FIELDS
 from exam_controller.exams.assignments import exam_window, exam_admission
 from exam_controller.contracts.validation import iso_utc
-from exam_controller.devices.readiness import device_status, readiness_snapshots
+from exam_controller.devices.readiness import device_status, preparation_pending, readiness_snapshots
 from exam_controller.exams.sessions import (
     campaign_observation,
     can_submit_after_exit,
@@ -26,6 +26,15 @@ from exam_controller.exams.sessions import (
     network_work_acknowledged,
     network_phase_acknowledged,
 )
+
+
+GUEST_ISSUE_LABELS = {
+    "strict-guest-not-ready": "Защита Guest не подтверждена",
+    "application-unverified": "В Guest обнаружено непроверенное приложение",
+    "guest-browser-not-ready": "Браузер Guest не готов",
+    "wazuh-not-running": "Служба Wazuh не запущена",
+    "guest-unconfirmed": "Состояние Guest не подтверждено",
+}
 
 
 def readiness_table(db):
@@ -54,7 +63,7 @@ def readiness_table(db):
                 snapshot["deviceId"],
                 active["examId"] or active["mode"],
                 str(active["revision"]),
-                connection[snapshot["connection"]],
+                "Ждём ответ ПК" if snapshot.get("preparationPending") else connection[snapshot["connection"]],
                 "да" if readiness["machineReady"] else "нет",
                 "да" if readiness["guestReady"] else "нет",
                 readiness["bootUtc"] or "—",
@@ -90,11 +99,12 @@ def readiness_html(snapshots, now):
         readiness = snapshot["readiness"]
         machine = readiness["lastMachineConfirmation"]
         guest = readiness["lastGuestConfirmation"]
+        issue = GUEST_ISSUE_LABELS.get(readiness.get("guestIssue"))
         values = (
             active["examId"] or "Обычный режим",
             str(active["revision"]),
-            connection[snapshot["connection"]],
-            "Да" if readiness["machineReady"] else "Нет",
+            "Ждём ответ ПК" if snapshot.get("preparationPending") else connection[snapshot["connection"]],
+            f"Нет · {issue}" if issue else ("Да" if readiness["machineReady"] else "Нет"),
             "Да" if readiness["guestReady"] else "Нет",
             snapshot["lastSeenUtc"] or "—",
             machine["receivedUtc"] if machine else "—",
@@ -219,6 +229,7 @@ def teacher_snapshot(
         ),
         "connection": snapshot["connection"],
         "connectionAgeSeconds": snapshot["connectionAgeSeconds"],
+        "preparationPending": intended_exam and preparation_pending(db, snapshot),
         "examId": active["examId"],
         "assignedMode": active["mode"],
         "reportStatus": report_status,
@@ -234,6 +245,7 @@ def teacher_snapshot(
         ).fetchone()
         else True,
         "guestState": observation["state"] if observation else None,
+        "guestIssue": snapshot["readiness"]["guestIssue"] if observation and observation["state"] == "unknown" else None,
         "submitted": current_submission,
         "submissionSource": ("lti" if binding else "manual") if submission else None,
         "lastGuestExit": last_exit,

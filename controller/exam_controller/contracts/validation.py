@@ -199,6 +199,11 @@ def parse_alert(obj):
     return obj
 
 
+GUEST_ISSUES = (
+    "strict-guest-not-ready", "application-unverified", "guest-browser-not-ready", "wazuh-not-running",
+)
+
+
 def parse_client(obj, readiness):
     required = {"installation", "guestState", "alert"}
     if not isinstance(obj, dict) or not required <= obj.keys() <= required | {
@@ -237,7 +242,15 @@ def parse_client(obj, readiness):
             not isinstance(support, dict)
             or not status_fields
             <= support.keys()
-            <= status_fields | {"sshFingerprint", "adminName", "usersSignedOut"}
+            <= status_fields | {"sshFingerprint", "adminName", "usersSignedOut", "guestIssue"}
+            or (
+                "guestIssue" in support and (
+                    support["guestIssue"] not in GUEST_ISSUES
+                    or support["console"] != "guest-present"
+                    or state not in (None, "unknown")
+                    or readiness is None or readiness["machineReady"] or readiness["guestSessionId"] is not None
+                )
+            )
             or not valid_code(IDENTIFIER, support["computerName"])
             or support["autoLogon"]
             not in ("enabled", "disabled", "not-configured", "unknown")

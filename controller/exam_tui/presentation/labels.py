@@ -2,7 +2,6 @@
 
 import re
 
-
 GREEN, YELLOW, RED, CYAN = "#145c3d", "#734800", "#912138", "#215973"
 
 
@@ -28,6 +27,27 @@ CONNECTION = {
 
 
 CONNECTION_BRIEF = {"fresh": "Есть", "stale": "Нет", "never": "Ждём"}
+
+
+GUEST_ISSUE = {
+    "strict-guest-not-ready": (
+        "Проверить защиту",
+        "Защита Guest не подтверждена.",
+        RED,
+    ),
+    "application-unverified": (
+        "Проверить ПО",
+        "В Guest обнаружено непроверенное приложение.",
+        RED,
+    ),
+    "guest-browser-not-ready": ("Проверить браузер", "Браузер Guest не готов.", RED),
+    "wazuh-not-running": ("Проверить Wazuh", "На ПК не запущена служба Wazuh.", RED),
+    "guest-unconfirmed": (
+        "Проверить Guest",
+        "Состояние Guest не подтверждено.",
+        YELLOW,
+    ),
+}
 
 
 ALERT = {

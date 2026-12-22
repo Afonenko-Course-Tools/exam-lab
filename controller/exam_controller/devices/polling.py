@@ -102,6 +102,7 @@ def poll(db, device_id, token, result, readiness=None, client=None, *, compatibi
         result,
         readiness if boot_confirmed else None,
         now,
+        client=client,
     )
     command = record_campaign(db, device_id, client, result, readiness, active, now)
     auto_assign_ready_places(db, now, device_id=device_id, compatibility=compatibility)

@@ -6,8 +6,10 @@ from exam_tui.presentation.labels import (
     ALERT,
     ALERT_REASON,
     CONNECTION,
+    CONNECTION_BRIEF,
     CYAN,
     GREEN,
+    GUEST_ISSUE,
     IDENTITY_REFUSAL,
     INSTALLATION,
     MANUAL_STUDENT,
@@ -72,6 +74,7 @@ def visible_report(value):
             key: visible_report(item)
             for key, item in value.items()
             if key != "deviceId"
+            and (key != "guestIssue" or (isinstance(item, str) and item in GUEST_ISSUE))
         }
     if isinstance(value, list):
         return [visible_report(item) for item in value]
@@ -82,7 +85,49 @@ def alert_label(alert):
     return ALERT_REASON.get(alert["reason"], alert["reason"])
 
 
+def waiting_for_exam(row):
+    """Срок ожидания первого отчёта определяет контроллер."""
+    alert = row["alert"]
+    return (
+        row.get("preparationPending") is True
+        and row["assignedMode"] == "exam"
+        and row["reportStatus"] in ("pending", "offline")
+        and row["connection"] in ("fresh", "stale")
+        and row.get("connectionAgeSeconds") is not None
+        and not row.get("guestIssue")
+        and not (alert and alert["current"])
+    )
+
+
+def connection_label(row, *, brief=False):
+    state = row["connection"]
+    if state == "stale" and waiting_for_exam(row):
+        return ("Ждём" if brief else "ожидаем опрос"), YELLOW
+    label, color = CONNECTION[state]
+    return (CONNECTION_BRIEF[state] if brief else label), color
+
+
+def guest_issue(row):
+    if (
+        row["assignedMode"] != "exam"
+        or row["connection"] != "fresh"
+        or row["reportStatus"] in ("blocked", "error", "overridden")
+        or waiting_for_exam(row)
+    ):
+        return None
+    issue = row.get("guestIssue")
+    if not issue and row["guestState"] != "unknown":
+        return None
+    # Старые агенты передают только unknown. Не угадываем причину и
+    # не показываем содержимое неизвестного поля преподавателю.
+    if not isinstance(issue, str) or issue not in GUEST_ISSUE:
+        issue = "guest-unconfirmed"
+    return GUEST_ISSUE[issue]
+
+
 def machine_report(row):
+    if waiting_for_exam(row):
+        return "ожидается первый отчёт об экзамене", YELLOW
     if row["reportReason"] == "local-normal-source-confirmed":
         return "источники политик очищены локально", CYAN
     if row["reportStatus"] == "source-applied":
@@ -103,6 +148,10 @@ def normal_note(row):
 
 
 def reported_mode(row):
+    if waiting_for_exam(row):
+        return "Назначен", YELLOW
+    if guest_issue(row):
+        return "Проверка", YELLOW
     if row["connection"] != "fresh":
         return "Нет данных", YELLOW
     if normal_note(row):
@@ -169,6 +218,34 @@ def place_guidance(row, exam_id, *, brief=False, owner=False, manual=False):
 
     if row["reportStatus"] in ("blocked", "error"):
         return report_reason(row, brief=brief) or "Смотреть отказ", RED
+    alert = row["alert"]
+    if alert and alert["current"]:
+        if alert["status"] == "requested":
+            return label(
+                "Снятие тревоги", "Ожидается подтверждение снятия от ПК.", YELLOW
+            )
+        if alert["status"] in ("received", "shown"):
+            return ("Снять тревогу" if owner else "Позвать владельца") + (
+                "" if brief else "."
+            ), RED
+        if alert["status"] == "expired":
+            return label("Снятие истекло", "Истёк срок команды снятия тревоги.", RED)
+    if waiting_for_exam(row):
+        age = row["connectionAgeSeconds"]
+        return label(
+            f"Ждём ответ ПК {age} с",
+            f"Ждём ответ ПК. Последний опрос {age} с назад. "
+            "Не входите в Guest до разрешения.",
+            YELLOW,
+        )
+    if row["examId"] == exam_id and (issue := guest_issue(row)):
+        short, reason, color = issue
+        return label(
+            short,
+            f"{reason} Не начинайте работу. Если после обновления проблема "
+            "сохранится, позовите администратора.",
+            color,
+        )
     if (admission := admission_guidance(row, brief=brief)) and (
         row["connection"] == "fresh" or not row["examAdmission"]["ready"]
     ):
@@ -195,18 +272,6 @@ def place_guidance(row, exam_id, *, brief=False, owner=False, manual=False):
                 GREEN,
             )
         return label("Ждём отчёт", "Ожидается отчёт о режиме.", YELLOW)
-    alert = row["alert"]
-    if alert and alert["current"]:
-        if alert["status"] == "requested":
-            return label(
-                "Снятие тревоги", "Ожидается подтверждение снятия от ПК.", YELLOW
-            )
-        if alert["status"] in ("received", "shown"):
-            return ("Снять тревогу" if owner else "Позвать владельца") + (
-                "" if brief else "."
-            ), RED
-        if alert["status"] == "expired":
-            return label("Снятие истекло", "Истёк срок команды снятия тревоги.", RED)
     if identity_refusal := IDENTITY_REFUSAL.get(row.get("sessionIdentityStatus")):
         return label(*identity_refusal, RED)
     if visible_submission(row, manual=manual):
@@ -283,11 +348,14 @@ def place_information(row, exam_id, *, compact=False, owner=False, manual=False)
             result.append(f"Компьютер · {computer}\n")
         if admin := row.get("adminName"):
             result.append(f"Администратор · {admin}\n")
-    connection, connection_color = CONNECTION[row["connection"]]
+    connection, connection_color = connection_label(row)
     report, report_color = machine_report(row)
     result.append("Связь с ПК · ")
     result.append(connection, connection_color)
-    if (age := row.get("connectionAgeSeconds")) is not None:
+    if (
+        not waiting_for_exam(row)
+        and (age := row.get("connectionAgeSeconds")) is not None
+    ):
         result.append(f" · {age} с назад" if age < 60 else f" · {age // 60} мин назад")
     result.append("\nОтчёт ПК · ")
     result.append(report, report_color)

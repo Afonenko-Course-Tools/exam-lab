@@ -1761,10 +1761,14 @@ index 6f53902..937156c 100644
 +            $plan = Get-ExamLabGuestPolicyPlan
              Assert-StrictBinaries $plan.AllowedExe
 diff --git a/bundle/windows/runtime/modules/Observation.ps1 b/bundle/windows/runtime/modules/Observation.ps1
-index 2d9d5b8..91319e5 100644
+index 2d9d5b8..bbe793d 100644
 --- a/bundle/windows/runtime/modules/Observation.ps1
 +++ b/bundle/windows/runtime/modules/Observation.ps1
-@@ -173,2 +173,9 @@ function Get-ExamLabControllerObservation($Configuration, $Snapshot, [DateTime]$
+@@ -103,2 +103,3 @@ function Confirm-StrictObservation($Assignment, $Guest) {
+             Timer=[Diagnostics.Stopwatch]::StartNew(); Message=$_.Exception.Message
++            ApplicationUnverified=($_.Exception.Data['GuestIssue'] -ceq 'application-unverified')
+         }
+@@ -173,2 +174,9 @@ function Get-ExamLabControllerObservation($Configuration, $Snapshot, [DateTime]$
 
 +        # Диагностика изменений служб и заданий не влияет на допуск.
 +        try {
@@ -1774,8 +1778,32 @@ index 2d9d5b8..91319e5 100644
 +        catch { Write-Verbose 'Не удалось обновить диагностику Wazuh.' }
 +
          $guestSessionId = $null
+@@ -279,2 +287,18 @@ function Get-ExamLabPrimaryAdministratorName {
+
++# Только фиксированные коды. Путь, имя программы и текст исключения остаются на ПК.
++function Get-ExamLabGuestIssue($Observation, [string]$ConsoleState) {
++    $r = $Observation.Readiness
++    if ($ConsoleState -cne 'guest-present' -or -not $r -or $r.machineReady -ne $false -or
++        $null -ne $r.guestSessionId -or -not $Observation.PSObject.Properties['GuestObservation']) { return }
++    switch ($Observation.GuestObservation) {
++        'StrictGuestNotReady' {
++            if ($script:FailedStrictGuest -and $script:FailedStrictGuest.ApplicationUnverified) { return 'application-unverified' }
++            return 'strict-guest-not-ready'
++        }
++        'GuestBrowserNotReady' { return 'guest-browser-not-ready' }
++        'GuestBrowserPolicyUnavailable' { return 'guest-browser-not-ready' }
++        'WazuhNotRunning' { return 'wazuh-not-running' }
++    }
++}
++
+ function Get-ExamLabControllerClientReport($Observation, [switch]$SupportSnapshot, [string]$PrimaryAdministrator) {
+@@ -312,2 +336,4 @@ function Get-ExamLabControllerClientReport($Observation, [switch]$SupportSnapsho
+         }
++        $issue = Get-ExamLabGuestIssue $Observation $consoleState
++        if ($issue) { $support.guestIssue = $issue }
+         if ($PrimaryAdministrator) { $support.adminName = $PrimaryAdministrator }
 diff --git a/bundle/windows/runtime/modules/StrictGuest.ps1 b/bundle/windows/runtime/modules/StrictGuest.ps1
-index 753b42a..ecd9308 100644
+index 753b42a..8f2b34a 100644
 --- a/bundle/windows/runtime/modules/StrictGuest.ps1
 +++ b/bundle/windows/runtime/modules/StrictGuest.ps1
 @@ -1,36 +1,172 @@
@@ -1795,27 +1823,8 @@ index 753b42a..ecd9308 100644
 +        } catch { return $true }
 +    }
 +    return $true
- }
-
--function Get-StrictGuestPlan($Assignment, [string]$GuestSid) {
--    $path = Join-Path $script:DataRoot 'strict-seat.json'
--    Assert-SafePath $script:DataRoot
--    Assert-SafePath $path
--    $seat = [IO.File]::ReadAllText($path) | ConvertFrom-Json -DateKind String
--    if (!$seat.PSObject.Properties['AllowedExe']) {
--        $seat | Add-Member -NotePropertyName AllowedExe -NotePropertyValue @(Get-GuestExamExecutables)
--    }
--    if ($seat.DeviceId -cne $Assignment.deviceId -or $seat.ComputerName -ine $env:COMPUTERNAME -or
--        !$seat.VolumeId -or $seat.AllowedExe -isnot [array] -or !$seat.AllowedExe.Count -or
--        $seat.DeniedPaths -isnot [array] -or !$seat.DeniedPaths.Count) {
--        throw 'Не подтверждён профиль строгих ограничений этого места.'
--    }
--    $root = Get-ExamLabApprovedDataVolumeRoot $seat.VolumeId
--    if ($root -ine 'D:\') { throw 'Изменилась буква тома данных.' }
--    $profiles = @(Get-CimInstance Win32_UserProfile -ErrorAction Stop | Where-Object {
--        !$_.Special -and $_.SID -cne $GuestSid
--    } | Sort-Object SID)
--    if (!$profiles.Count) { throw 'Не подтверждены обычные профили.' }
++}
++
 +function Get-StrictGuestStorage {
 +    $volumes = @(Get-CimInstance Win32_Volume -Filter 'DriveType=3' -ErrorAction Stop)
 +    $system = @($volumes | Where-Object DriveLetter -ieq 'C:')
@@ -1854,8 +1863,27 @@ index 753b42a..ecd9308 100644
 +        }
 +    }
 +    [pscustomobject]@{VolumeId=$volumeId; DataRoot=$root}
-+}
-+
+ }
+
+-function Get-StrictGuestPlan($Assignment, [string]$GuestSid) {
+-    $path = Join-Path $script:DataRoot 'strict-seat.json'
+-    Assert-SafePath $script:DataRoot
+-    Assert-SafePath $path
+-    $seat = [IO.File]::ReadAllText($path) | ConvertFrom-Json -DateKind String
+-    if (!$seat.PSObject.Properties['AllowedExe']) {
+-        $seat | Add-Member -NotePropertyName AllowedExe -NotePropertyValue @(Get-GuestExamExecutables)
+-    }
+-    if ($seat.DeviceId -cne $Assignment.deviceId -or $seat.ComputerName -ine $env:COMPUTERNAME -or
+-        !$seat.VolumeId -or $seat.AllowedExe -isnot [array] -or !$seat.AllowedExe.Count -or
+-        $seat.DeniedPaths -isnot [array] -or !$seat.DeniedPaths.Count) {
+-        throw 'Не подтверждён профиль строгих ограничений этого места.'
+-    }
+-    $root = Get-ExamLabApprovedDataVolumeRoot $seat.VolumeId
+-    if ($root -ine 'D:\') { throw 'Изменилась буква тома данных.' }
+-    $profiles = @(Get-CimInstance Win32_UserProfile -ErrorAction Stop | Where-Object {
+-        !$_.Special -and $_.SID -cne $GuestSid
+-    } | Sort-Object SID)
+-    if (!$profiles.Count) { throw 'Не подтверждены обычные профили.' }
 +function Get-StrictUserRoots([string]$GuestSid) {
 +    $profiles = @(Get-CimInstance Win32_UserProfile -ErrorAction Stop | Where-Object { !$_.Special })
 +    $owners = @{}
@@ -1886,8 +1914,7 @@ index 753b42a..ecd9308 100644
 +            if ($item.LinkType -in 'Junction','SymbolicLink' -and
 +                $item.LinkTarget -in 'C:\ProgramData',"$users\Default") { continue }
 +            throw 'Неизвестная ссылка в каталоге профилей.'
-         }
--        $seat.DeniedPaths += $profile.LocalPath
++        }
 +        if ($item.FullName -ieq $public -and $item.PSIsContainer) { $foundPublic = $true; continue }
 +        if ($item.Name -in 'Default','desktop.ini') { continue }
 +        if ($owners.ContainsKey($item.FullName)) {
@@ -1925,7 +1952,8 @@ index 753b42a..ecd9308 100644
 +            if ($item.Name -ieq 'Documents and Settings' -and $item.LinkType -eq 'Junction' -and
 +                $item.LinkTarget -ieq 'C:\Users') { continue }
 +            throw 'Неизвестная ссылка в корне системного диска.'
-+        }
+         }
+-        $seat.DeniedPaths += $profile.LocalPath
 +        if ($item.PSIsContainer -and $item.Name -in $reserved) { continue }
 +        if (!$item.PSIsContainer -and $item.Name -in 'DumpStack.log.tmp','DumpStack.log','bootmgr','BOOTNXT',
 +            'swapfile.sys','pagefile.sys','hiberfil.sys','appverifUI.dll','vfcompat.dll') { continue }
@@ -1992,13 +2020,101 @@ index 753b42a..ecd9308 100644
 +            throw 'Процесс обслуживает службу Windows. Завершение запрещено.'
 +        }
          Assert-StrictAppsGuest $ValidateGuest
-@@ -150,3 +290,4 @@ function Assert-StrictGuest($Assignment, $Target, [switch]$Apply) {
+@@ -79,2 +219,72 @@ function Close-StrictGuestApp($Row, $Guest, [string[]]$AllowedExe, [scriptblock]
+
++# У защищённых процессов CIM может скрыть ExecutablePath. Читаем только
++# ограниченные сведения ядра, без прав чтения памяти или остановки.
++function Initialize-StrictDefenderApi {
++    if ('ExamLabDefenderImage' -as [type]) { return }
++    Add-Type -ErrorAction Stop -TypeDefinition @'
++using System;
++using System.Runtime.InteropServices;
++using System.Text;
++using Microsoft.Win32.SafeHandles;
++public sealed class ExamLabDefenderImage {
++    [DllImport("kernel32.dll")] static extern SafeProcessHandle OpenProcess(int access, bool inherit, int id);
++    [DllImport("kernel32.dll")] static extern bool GetProcessInformation(SafeProcessHandle h, int kind, out int level, int size);
++    [DllImport("kernel32.dll")] static extern bool GetProcessTimes(SafeProcessHandle h, out long born, out long exit, out long kernel, out long user);
++    [DllImport("kernel32.dll")] static extern bool ProcessIdToSessionId(int id, out int session);
++    [DllImport("kernel32.dll", CharSet=CharSet.Unicode)] static extern bool QueryFullProcessImageName(SafeProcessHandle h, int flags, StringBuilder image, ref int length);
++    public int Session, Level;
++    public long Born;
++    public string Path;
++    public static ExamLabDefenderImage Read(int id) {
++        using (var h = OpenProcess(0x1000, false, id)) {
++            var x = new ExamLabDefenderImage();
++            var name = new StringBuilder(32768);
++            int length = name.Capacity;
++            long exit, kernel, user;
++            if (h.IsInvalid || !GetProcessInformation(h, 7, out x.Level, 4) ||
++                !QueryFullProcessImageName(h, 0, name, ref length) ||
++                !ProcessIdToSessionId(id, out x.Session) ||
++                !GetProcessTimes(h, out x.Born, out exit, out kernel, out user) || exit != 0)
++                throw new InvalidOperationException();
++            x.Path = name.ToString();
++            return x;
++        }
++    }
++}
++'@
++}
++
++function Get-StrictDefenderImage([int]$ProcessId) {
++    Initialize-StrictDefenderApi
++    [ExamLabDefenderImage]::Read($ProcessId)
++}
++
++function Test-StrictDefenderSessionHelper($Process, [int]$Session) {
++    try {
++        if ($Process.Name -ine 'DefenderSessionHelper.exe' -or $Session -le 0 -or
++            $Process.SessionId -ne $Session -or !$Process.ProcessId -or !$Process.ParentProcessId) { return $false }
++        $service = Get-CimInstance Win32_Service -Filter "Name='WinDefend'" -ErrorAction Stop
++        if ($service.State -ne 'Running' -or $service.ProcessId -ne $Process.ParentProcessId) { return $false }
++        $child = Get-StrictDefenderImage $Process.ProcessId
++        $parent = Get-StrictDefenderImage $service.ProcessId
++        # PROTECTION_LEVEL_ANTIMALWARE_LIGHT. CIM хранит время с точностью до микросекунды.
++        if ($child.Level -ne 3 -or $parent.Level -ne 3 -or $child.Session -ne $Session -or
++            $parent.Session -ne 0 -or $parent.Born -ge $child.Born -or
++            [Math]::Abs($child.Born - $Process.CreationDate.ToFileTimeUtc()) -ge 10 -or
++            ($Process.ExecutablePath -and $Process.ExecutablePath -ine $child.Path) -or
++            $child.Path -notmatch '\A(C:\\ProgramData\\Microsoft\\Windows Defender\\Platform\\[0-9]+(?:\.[0-9]+){3}-[0-9]+\\)DefenderSessionHelper\.exe\z') { return $false }
++        if ($parent.Path -ine ($Matches[1] + 'MsMpEng.exe')) { return $false }
++        foreach ($image in $child,$parent) {
++            $signature = Get-AuthenticodeSignature -LiteralPath $image.Path -ErrorAction Stop
++            if ($signature.Status -ne 'Valid' -or
++                $signature.SignerCertificate.Subject -notmatch '(?:^|,\s*)CN=Microsoft Windows(?: Publisher)?(?:,|$)' -or
++                $signature.SignerCertificate.Subject -notmatch '(?:^|,\s*)O=Microsoft Corporation(?:,|$)') { return $false }
++        }
++        $file = Get-Item -LiteralPath $child.Path -Force -ErrorAction Stop
++        if ($file.VersionInfo.OriginalFilename -ine 'DefenderSessionHelper.exe') { return $false }
++        return ((Get-StrictDefenderImage $service.ProcessId).Born -eq $parent.Born -and
++            (Get-StrictDefenderImage $Process.ProcessId).Born -eq $child.Born)
++    } catch { return $false }
++}
++
+ # AppLocker проверяет только новые запуски. Не выдавать допуск, если
+@@ -103,3 +313,6 @@ function Assert-StrictRunningApps([string]$GuestSid, [string[]]$AllowedExe, [scr
+         $seen++
+-        $decision = Get-GuestAppDecision $process.ExecutablePath $AllowedExe
++        if ($process.PSObject.Properties['Name'] -and $process.Name -ieq 'DefenderSessionHelper.exe') {
++            if (Test-StrictDefenderSessionHelper $process $session) { continue }
++            $decision = 'review'
++        } else { $decision = Get-GuestAppDecision $process.ExecutablePath $AllowedExe }
+         if ($decision -eq 'allow') { continue }
+@@ -111,3 +324,5 @@ function Assert-StrictRunningApps([string]$GuestSid, [string[]]$AllowedExe, [scr
+         if ($decision -eq 'close' -and $CloseDuringSetup) { $pending += $process; continue }
+-        throw "В сеансе уже работает приложение вне списка: $($process.Name)"
++        $failure = [InvalidOperationException]::new("В сеансе уже работает приложение вне списка: $($process.Name)")
++        $failure.Data['GuestIssue'] = 'application-unverified'
++        throw $failure
+     }
+@@ -150,3 +365,4 @@ function Assert-StrictGuest($Assignment, $Target, [switch]$Apply) {
          $sid = $Target.GuestSid
 -        $seat = Get-StrictGuestPlan $Assignment $sid
 +        Assert-StrictStartup
 +        $seat = Get-ExamLabGuestPolicyPlan $sid
          if (!(& $validate)) { throw 'Guest сменился.' }
-@@ -176,2 +317,9 @@ function Assert-StrictGuest($Assignment, $Target, [switch]$Apply) {
+@@ -176,2 +392,9 @@ function Assert-StrictGuest($Assignment, $Target, [switch]$Apply) {
              Enable-StrictGuestFiles @files -ValidateGuest $sameConsole
 +            # Первый обход может быть длительным. Перед допуском нужно
 +            # повторно обнаружить новые тома, каталоги и смену буквы.

@@ -11,6 +11,7 @@ from textual.widgets import Button, Input, Static
 
 from exam_tui.presentation.labels import ASSIGNMENT_RESULT, RED
 from exam_tui.presentation.places import (
+    guest_issue,
     place_guidance,
     place_information,
     place_label,
@@ -158,11 +159,13 @@ class PlaceDialog(Dialog):
         network_pending = row.get("networkPhasePending") or row.get(
             "networkLoginPending"
         )
+        pending = network_pending or guest_issue(row)
         guest_confirmable = (
-            row["guestState"] == "present" and bool(student) and not network_pending
+            row["guestState"] == "present" and bool(student) and not pending
         )
-        can_submit = (row["guestReady"] and student and not network_pending) or (
+        can_submit = (row["guestReady"] and student and not pending) or (
             row.get("canSubmitAfterExit")
+            and not pending
             and visible_guest_exit(row, manual=self.manual)
         )
         with Vertical(classes="dialog"):
@@ -228,7 +231,9 @@ class GroupDialog(MessageDialog):
         report = Text()
         if not fresh:
             report.append(
-                "Нет связи с контроллером. Последняя сводка устарела.\n\n", RED
+                "Нет связи с контроллером. Последняя сводка устарела. "
+                "Не входите в Guest.\n\n",
+                RED,
             )
         for entry in self.results:
             device = entry["deviceId"]
@@ -237,6 +242,8 @@ class GroupDialog(MessageDialog):
             report.append(f"{name} · ", "bold")
             if entry["status"] == "blocked":
                 report.append(f"{label} · {entry['reason']}", color)
+            elif not fresh:
+                report.append("Сводка устарела", RED)
             else:
                 row = rows.get(device)
                 if (

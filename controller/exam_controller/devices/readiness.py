@@ -7,7 +7,7 @@ from exam_controller.contracts.constants import (
     READINESS_TIMEOUT,
     RESULT_FIELDS,
 )
-from exam_controller.devices.registry import current_assignment, device_row
+from exam_controller.devices.registry import assignment_boot, current_assignment, device_row
 from exam_controller.contracts.validation import iso_utc, parse_utc
 
 
@@ -78,7 +78,7 @@ def read_readiness(db, device_id):
     ).fetchone()
 
 
-def record_readiness(db, device_id, active, latest_report, result, readiness, now):
+def record_readiness(db, device_id, active, latest_report, result, readiness, now, *, client=None):
     row = read_readiness(db, device_id)
     previous = json.loads(row["observation"]) if row else None
     if (
@@ -117,6 +117,17 @@ def record_readiness(db, device_id, active, latest_report, result, readiness, no
         "receivedUtc": received,
         "proofObservedUtc": result["observedUtc"] if machine_ready else None,
     }
+    # Сохраняем только код из того же принятого опроса. Новый опрос
+    # не наследует неполадки предыдущего Guest даже при той же ревизии.
+    support = client.get("support") if client else None
+    if (
+        support and support["console"] == "guest-present"
+        and client["guestState"] in (None, "unknown")
+        and not readiness["machineReady"] and readiness["guestSessionId"] is None
+        and machine_report_matches(result, active) and machine_report_matches(latest_report, active)
+        and assignment_boot(db, device_id, active["revision"]) == readiness["bootUtc"]
+    ):
+        observation["guestIssue"] = support.get("guestIssue", "guest-unconfirmed")
     machine_confirmation = row["last_machine_confirmation"] if row else None
     if machine_ready:
         machine_confirmation = json.dumps(
@@ -148,20 +159,21 @@ def record_readiness(db, device_id, active, latest_report, result, readiness, no
     )
 
 
-def readiness_status(row, active, latest_report, now, stale_after):
+def readiness_status(row, active, latest_report, now, stale_after, last_seen):
     observation = json.loads(row["observation"]) if row else None
     current = (
         observation
         if observation and observation["revision"] == active["revision"]
         else None
     )
+    fresh = current and fresh_observation(current, now, min(stale_after, READINESS_TIMEOUT))
     machine_ready = bool(
-        current
-        and current["machineReady"]
-        and observation_matches_report(current, latest_report, active)
-        and fresh_observation(current, now, min(stale_after, READINESS_TIMEOUT))
+        fresh and current["machineReady"] and observation_matches_report(current, latest_report, active)
     )
     return {
+        "guestIssue": current.get("guestIssue") if (
+            fresh and current["receivedUtc"] == last_seen and machine_report_matches(latest_report, active)
+        ) else None,
         "machineReady": machine_ready,
         "guestReady": machine_ready and bool(row["guest_confirmed"]),
         "bootUtc": current["bootUtc"] if current else None,
@@ -197,7 +209,7 @@ def device_status(db, device, now, stale_after):
         else ("fresh" if age < stale_after else "stale"),
         "connectionAgeSeconds": age,
         "readiness": readiness_status(
-            read_readiness(db, device_id), active, latest_report, now, stale_after
+            read_readiness(db, device_id), active, latest_report, now, stale_after, last_seen
         ),
     }
 
@@ -210,12 +222,47 @@ def status(db, device_id, stale_after):
     return device_status(db, device, clock.utc_now(), stale_after)
 
 
+# Только подсказка для панели. Не меняет свежесть связи и условий допуска.
+PREPARATION_DISPLAY_SECONDS = 120
+
+
+def preparation_pending(db, snapshot):
+    active = snapshot["assignment"]
+    age = snapshot["connectionAgeSeconds"]
+    latest = snapshot["latestReport"]
+    if (
+        active["mode"] != "exam" or age is None or age >= PREPARATION_DISPLAY_SECONDS
+        or not latest or latest["revision"] >= active["revision"]
+        or latest["outcome"] in ("blocked", "error")
+        or snapshot["readiness"]["bootUtc"] is not None
+    ):
+        return False
+    # Последний опрос подтвердил загрузку, к которой привязана команда.
+    # Получение команды клиентом до первого ответа не гарантировано.
+    return db.execute(
+        """SELECT 1 FROM assignment_boots a
+           JOIN device_boots b USING (device_id, boot_utc)
+           JOIN device_campaign c USING (device_id)
+           WHERE a.device_id = ? AND a.revision = ? AND b.received_utc = ?
+             AND c.report_seen = b.received_utc
+             AND json_extract(c.report_observation, '$.revision') < a.revision
+             AND json_extract(c.report_observation, '$.outcome') NOT IN ('blocked', 'error')
+             AND NOT EXISTS (
+                 SELECT 1 FROM device_alerts d WHERE d.device_id = a.device_id
+                 AND json_extract(d.report, '$.revision') = a.revision
+             )""",
+        (snapshot["deviceId"], active["revision"], snapshot["lastSeenUtc"]),
+    ).fetchone() is not None
+
+
 def readiness_snapshots(db, now):
     db.execute("BEGIN")
-    return [
-        device_status(db, device, now, READINESS_TIMEOUT)
-        for device in db.execute("SELECT * FROM devices ORDER BY device_id")
-    ]
+    snapshots = []
+    for device in db.execute("SELECT * FROM devices ORDER BY device_id"):
+        snapshot = device_status(db, device, now, READINESS_TIMEOUT)
+        snapshot["preparationPending"] = preparation_pending(db, snapshot)
+        snapshots.append(snapshot)
+    return snapshots
 
 
 def confirm_guest(db, device_id, revision, boot_utc, guest_session_id):

@@ -163,6 +163,83 @@ class CampaignTest(TestCase):
         self.assertEqual("expired", self.current()["alerts"][0]["status"])
         self.assertLess(issued["expiresUtc"], iso_utc(self.clock.return_value))
 
+    def test_guest_issue_is_scoped_to_accepted_observation_not_previous_result(self):
+        from exam_controller.devices.readiness import readiness_snapshots
+        from exam_controller.presentation.readiness import readiness_html
+
+        assignment = self.assign()
+        result = self.applied(assignment)
+        self.send(result, guest="absent")
+        self.advance(1)
+        self.send(self.applied(assignment), guest="absent")
+        support = {"computerName": "PC-01", "console": "guest-present", "autoLogon": "disabled"}
+
+        def observe(issue, *, boot=None, offset=0):
+            body = {
+                "deviceId": "pc-01", "result": result,
+                "readiness": {"revision": assignment["revision"], "bootUtc": boot or self.boot,
+                              "observedUtc": iso_utc(self.clock.return_value + timedelta(seconds=offset)),
+                              "machineReady": False, "guestSessionId": None},
+                "client": {"installation": self.installation, "alert": None, "guestState": None,
+                           "support": {**support, "guestIssue": issue} if issue else support},
+            }
+            device_id, old_result, readiness, client = parse_poll(json.dumps(body).encode())
+            with closing(connect(self.path)) as db, db:
+                poll(db, device_id, self.token, old_result, readiness, client)
+
+        for issue in ("application-unverified", "strict-guest-not-ready", "guest-browser-not-ready",
+                      "wazuh-not-running", None):
+            self.advance(1)
+            observe(issue)
+            row = self.action("list")["places"][0]
+            self.assertEqual("pending", row["reportStatus"])
+            self.assertEqual("unknown", row["guestState"])
+            self.assertEqual(issue or "guest-unconfirmed", row["guestIssue"])
+            self.assertEqual(row["guestIssue"], self.current()["guestIssue"])
+            self.assertFalse(row["preparationPending"] or row["machineReady"] or row["guestReady"])
+            self.assertFalse(self.current()["canRecoverNormal"])
+            if issue == "application-unverified":
+                with closing(connect(self.path)) as db, db:
+                    page = readiness_html(readiness_snapshots(db, self.clock.return_value), self.clock.return_value)
+                self.assertIn("Нет · В Guest обнаружено непроверенное приложение", page)
+                self.assertNotIn("application-unverified", page)
+        self.advance(READINESS_TIMEOUT)
+        self.assertIsNone(self.current()["guestIssue"])
+        observe("application-unverified", offset=10)
+        self.assertIsNone(self.current()["guestIssue"])
+        observe("application-unverified", boot="2026-11-23T11:59:00.000Z")
+        self.assertIsNone(self.current()["guestIssue"])
+        self.advance(1)
+        observe("application-unverified")
+        self.assertEqual("application-unverified", self.current()["guestIssue"])
+        self.advance(1)
+        observe("strict-guest-not-ready", offset=-10)
+        self.assertIsNone(self.current()["guestIssue"])
+        self.assertNotIn("guestIssue", self.current()["support"])
+        self.advance(1)
+        self.send(self.applied(assignment), guest="present", session=self.session)
+        self.assertIsNone(self.current()["guestIssue"])
+        self.assertTrue(self.current()["machineReady"])
+        observe("application-unverified", offset=-1)
+        self.assertIsNone(self.current()["guestIssue"])
+
+    def test_guest_issue_rejects_free_text_and_contradictory_evidence(self):
+        from exam_controller.contracts.errors import RequestError
+        from exam_controller.contracts.validation import parse_client
+
+        support = {"computerName": "PC-01", "console": "guest-present", "autoLogon": "disabled",
+                   "guestIssue": "strict-guest-not-ready"}
+        client = {"installation": None, "alert": None, "guestState": "unknown", "support": support}
+        observed = {"machineReady": False, "guestSessionId": None}
+        for issue in ("filename.exe", "C:/user/private", "guest-unconfirmed", "", None, 2, []):
+            with self.subTest(issue=issue), self.assertRaises(RequestError):
+                parse_client({**client, "support": {**support, "guestIssue": issue}}, observed)
+        for invalid in (None, {**observed, "machineReady": True}, {**observed, "guestSessionId": self.session}):
+            with self.assertRaises(RequestError):
+                parse_client(client, invalid)
+        with self.assertRaises(RequestError):
+            parse_client({**client, "support": {**support, "console": "guest-absent"}}, observed)
+
     def test_group_keeps_offline_distinct_and_normal_requires_submitted_guest_exit(self):
         self.send(install=self.installation)
         self.action("bind", deviceId="pc-01", student="Учебный Студент")

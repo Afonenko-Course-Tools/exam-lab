@@ -3,12 +3,15 @@
 from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase
 
-from textual.widgets import Button, Input
-
 from exam_tui.presentation.labels import RED, SELECTED_SCOPE
-from exam_tui.presentation.places import place_guidance, place_information
+from exam_tui.presentation.places import (
+    place_guidance,
+    place_information,
+    visible_report,
+)
 from exam_tui.ui.app import ExamTUI
-from exam_tui.ui.dialogs import ConfirmDialog, MessageDialog, PlaceDialog
+from exam_tui.ui.dialogs import ConfirmDialog, GroupDialog, MessageDialog, PlaceDialog
+from textual.widgets import Button, Input, Static
 
 
 def computer(number, *, blocked=False):
@@ -39,6 +42,21 @@ def computer(number, *, blocked=False):
             "code": "clock-behind" if blocked else "ready",
         },
     }
+
+
+def assigned_pc(**fields):
+    row = computer(1)
+    row.update(
+        assignedMode="exam",
+        examId=SELECTED_SCOPE,
+        examAdmission={"ready": True, "code": "assigned"},
+        guestState=None,
+        reportStatus="pending",
+        reportReason=None,
+        connectionAgeSeconds=3,
+    )
+    row.update(fields)
+    return row
 
 
 class OfflinePanel(ExamTUI):
@@ -72,6 +90,103 @@ def screen_text(app):
 
 
 class TeacherPanelTests(IsolatedAsyncioTestCase):
+    async def test_preparation_does_not_authorize_guest(self):
+        app = OfflinePanel()
+        row = assigned_pc(preparationPending=True)
+        app.sample = [row]
+        async with app.run_test(size=(80, 24)) as pilot:
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            self.assertIn("Ждём ответ ПК", screen_text(app))
+            self.assertIn("Не входите в Guest", screen_text(app))
+            row.update(
+                connection="stale", reportStatus="offline", connectionAgeSeconds=58
+            )
+            app.reload()
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            self.assertEqual("Ждём", app.table.get_cell("record-1", "connection").plain)
+            self.assertIn("Ждём ответ ПК 58 с", screen_text(app))
+            self.assertNotIn("Проверьте питание", screen_text(app))
+            self.assertNotIn("Можно входить", screen_text(app))
+            group = GroupDialog(
+                "exam", [{"deviceId": "record-1", "status": "pending"}], SELECTED_SCOPE
+            )
+            await app.push_screen(group)
+            group.update_reports(app.rows)
+            message = group.query_one("#message", Static)
+            self.assertIn("Последний опрос 58 с назад", message.content.plain)
+            row.update(preparationPending=False, connectionAgeSeconds=120)
+            group.update_reports(app.rows)
+            self.assertIn("Нет свежей связи", message.content.plain)
+            row.update(
+                connection="fresh",
+                connectionAgeSeconds=2,
+                guestState="absent",
+                reportStatus="source-applied",
+                reportReason="machine-policies-only",
+                machineReady=True,
+            )
+            group.update_reports(app.rows)
+            self.assertIn("Можно входить", message.content.plain)
+            group.update_reports(app.rows, fresh=False)
+            self.assertIn("Нет связи с контроллером", message.content.plain)
+            self.assertNotIn("Можно входить", message.content.plain)
+            self.assertFalse(app.commands)
+
+    async def test_unknown_guest_invalidates_open_permission(self):
+        app = OfflinePanel()
+        row = assigned_pc(
+            machineReady=True,
+            guestState="absent",
+            reportStatus="source-applied",
+            reportReason="machine-policies-only",
+        )
+        app.sample = [row]
+        async with app.run_test(size=(80, 24)) as pilot:
+            await app.workers.wait_for_complete()
+            await pilot.press("enter")
+            await app.workers.wait_for_complete()
+            self.assertIsInstance(app.screen, PlaceDialog)
+            self.assertIn("Можно входить", screen_text(app))
+            app.sample = [
+                assigned_pc(guestState="unknown", guestIssue="application-unverified")
+            ]
+            app.reload()
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            self.assertIs(app.screen, app.screen_stack[0])
+            self.assertIn("Проверить ПО", screen_text(app))
+            self.assertIn("Не начинайте работу", screen_text(app))
+            self.assertNotIn("Можно входить", screen_text(app))
+            self.assertFalse(app.commands)
+
+    def test_guest_issues_are_localized_and_never_expose_raw_detail(self):
+        for issue, text in (
+            ("application-unverified", "непроверенное приложение"),
+            ("strict-guest-not-ready", "Защита Guest не подтверждена"),
+            ("guest-browser-not-ready", "Браузер Guest не готов"),
+            ("wazuh-not-running", "не запущена служба Wazuh"),
+            ("guest-unconfirmed", "Состояние Guest не подтверждено"),
+            (None, "Состояние Guest не подтверждено"),
+            ("untrusted.exe", "Состояние Guest не подтверждено"),
+        ):
+            row = assigned_pc(guestState="unknown", guestIssue=issue)
+            info = place_information(row, SELECTED_SCOPE).plain
+            self.assertIn(text, info)
+            self.assertIn("Не начинайте работу", info)
+            self.assertNotIn("untrusted.exe", info)
+            self.assertNotIn("untrusted.exe", str(visible_report({"support": row})))
+            self.assertNotIn("Можно входить", info)
+            row["alert"] = {"current": True, "status": "shown"}
+            self.assertEqual(
+                ("Позвать владельца.", RED), place_guidance(row, SELECTED_SCOPE)
+            )
+            row.update(reportStatus="blocked", reportReason="full-not-ready")
+            self.assertEqual(
+                ("Нет допуска", RED), place_guidance(row, SELECTED_SCOPE, brief=True)
+            )
+
     async def test_clock_and_safe_confirmation(self):
         app = OfflinePanel()
         async with app.run_test(size=(80, 24)) as pilot:
