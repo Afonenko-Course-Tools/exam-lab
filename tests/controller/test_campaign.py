@@ -188,7 +188,7 @@ class CampaignTest(TestCase):
                 poll(db, device_id, self.token, old_result, readiness, client)
 
         for issue in ("application-unverified", "strict-guest-not-ready", "guest-browser-not-ready",
-                      "wazuh-not-running", None):
+                      "wazuh-not-running", None, "files-checking", "files-unverified"):
             self.advance(1)
             observe(issue)
             row = self.action("list")["places"][0]
@@ -198,11 +198,23 @@ class CampaignTest(TestCase):
             self.assertEqual(row["guestIssue"], self.current()["guestIssue"])
             self.assertFalse(row["preparationPending"] or row["machineReady"] or row["guestReady"])
             self.assertFalse(self.current()["canRecoverNormal"])
-            if issue == "application-unverified":
+            if issue in ("application-unverified", "files-checking", "files-unverified"):
                 with closing(connect(self.path)) as db, db:
                     page = readiness_html(readiness_snapshots(db, self.clock.return_value), self.clock.return_value)
-                self.assertIn("Нет · В Guest обнаружено непроверенное приложение", page)
-                self.assertNotIn("application-unverified", page)
+                if issue == "application-unverified":
+                    self.assertIn("Нет · В Guest обнаружено непроверенное приложение", page)
+                    self.assertNotIn("application-unverified", page)
+                else:
+                    self.assertIn(f'class="{issue}"', page)
+                    text = "Проверка файлов" if issue == "files-checking" else "Ограничения доступа к файлам"
+                    self.assertIn(f"Нет · {text}", page)
+        for _ in range(24):
+            self.advance(15)
+            observe("files-checking")
+            row = self.current()
+            self.assertEqual("files-checking", row["guestIssue"])
+            self.assertEqual("fresh", row["connection"])
+            self.assertFalse(row["machineReady"] or row["guestReady"])
         self.advance(READINESS_TIMEOUT)
         self.assertIsNone(self.current()["guestIssue"])
         observe("application-unverified", offset=10)

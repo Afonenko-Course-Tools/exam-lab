@@ -29,6 +29,8 @@ from exam_controller.exams.sessions import (
 
 
 GUEST_ISSUE_LABELS = {
+    "files-checking": "Проверка файлов. Дождитесь завершения",
+    "files-unverified": "Ограничения доступа к файлам не подтверждены",
     "strict-guest-not-ready": "Защита Guest не подтверждена",
     "application-unverified": "В Guest обнаружено непроверенное приложение",
     "guest-browser-not-ready": "Браузер Guest не готов",
@@ -111,8 +113,10 @@ def readiness_html(snapshots, now):
             guest["confirmedUtc"] if guest else "—",
         )
         cells = "".join(f"<td>{escape(value)}</td>" for value in values)
+        phase = readiness.get("guestIssue")
+        style = f' class="{phase}"' if phase in ("files-checking", "files-unverified") else ""
         rows.append(
-            f'<tr><th scope="row">{escape(snapshot["deviceId"])}</th>{cells}</tr>'
+            f'<tr{style}><th scope="row">{escape(snapshot["deviceId"])}</th>{cells}</tr>'
         )
     table = (
         "".join(rows)

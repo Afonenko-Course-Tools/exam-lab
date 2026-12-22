@@ -3,7 +3,7 @@
 from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase
 
-from exam_tui.presentation.labels import RED, SELECTED_SCOPE
+from exam_tui.presentation.labels import RED, SELECTED_SCOPE, YELLOW
 from exam_tui.presentation.places import (
     place_guidance,
     place_information,
@@ -160,6 +160,25 @@ class TeacherPanelTests(IsolatedAsyncioTestCase):
             self.assertIn("Не начинайте работу", screen_text(app))
             self.assertNotIn("Можно входить", screen_text(app))
             self.assertFalse(app.commands)
+
+    def test_file_check_is_waiting_until_verified_or_failed(self):
+        row = assigned_pc(guestState="unknown", guestIssue="files-checking")
+        self.assertEqual(
+            ("Проверка файлов", YELLOW), place_guidance(row, SELECTED_SCOPE, brief=True)
+        )
+        info = place_information(row, SELECTED_SCOPE).plain
+        self.assertIn("Дождитесь", info)
+        for phrase in ("администратора", "проблема", "Можно входить", "Можно начинать"):
+            self.assertNotIn(phrase, info)
+        row.update(connection="stale", reportStatus="offline", connectionAgeSeconds=45)
+        self.assertIn("Нет свежей связи", place_guidance(row, SELECTED_SCOPE)[0])
+        row.update(connection="fresh", reportStatus="pending", guestIssue="files-unverified")
+        message, color = place_guidance(row, SELECTED_SCOPE)
+        self.assertEqual(RED, color)
+        self.assertIn("Ограничения доступа к файлам не подтверждены", message)
+        self.assertIn("Не начинайте работу", message)
+        row["alert"] = {"current": True, "status": "shown"}
+        self.assertEqual(("Позвать владельца.", RED), place_guidance(row, SELECTED_SCOPE))
 
     def test_guest_issues_are_localized_and_never_expose_raw_detail(self):
         for issue, text in (

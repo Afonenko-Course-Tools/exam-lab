@@ -66,6 +66,49 @@ if (!(Test-StrictAssignment $assignment)) {throw 'Пропуск нового з
 }
 'PASS: проверка обоих компонентов, смены сеанса и независимой очистки.'
 
+& {
+    $script:running='one'
+    $script:files=$script:apps=$true
+    $script:polls=$script:stages=0
+    $script:binding=$targetGuest.PSObject.Copy()
+    function Get-ExamLabControllerGuestBinding { $script:binding }
+    function Set-PreparationProgress($Target,$Phase) {
+        if ($Phase -eq 'Files') {
+            if ($Target.GuestSessionId -cne 'session') { throw 'Чужой экран' }
+            $script:stages++
+        }
+    }
+    function Invoke-ExamLabFileProgress($Poll,$Guest) {
+        if ($Poll.Client -cne 'fixture' -or $Guest.GuestSid -cne 'sid') { throw 'Потерян контекст опроса' }
+        $script:polls++
+        if ($fault -eq 'changed') { $script:binding.Revision++ }
+        if ($fault -eq 'network') { throw 'controller-unreachable' }
+    }
+    function Enable-StrictGuestFiles([scriptblock]$ValidateGuest, [scriptblock]$Progress) {
+        if (!$Progress -or !(& $ValidateGuest)) { throw 'Не передан обработчик' }
+        if ($fault -eq 'session') { $script:binding.GuestSessionId='other' }
+        foreach ($i in 1,2) { $null = & $Progress }
+        if ($fault -eq 'acl') { throw 'Ошибка ACL' }
+    }
+    $context=@{Client='fixture'}
+    $fault=''
+    Assert-StrictGuest $assignment $targetGuest -Apply -FilePoll $context
+    Assert-StrictGuest $assignment $targetGuest
+    if ($script:polls -ne 2 -or $script:stages -ne 2) {throw 'Нет промежуточного опроса или он вызван вне установки'}
+    foreach ($fault in 'acl','network','session','changed') {
+        $script:binding=$targetGuest.PSObject.Copy()
+        $script:polls=0
+        try { Assert-StrictGuest $assignment $targetGuest -Apply -FilePoll $context; throw 'Ложный допуск' }
+        catch {
+            if ($fault -eq 'acl') {
+                if ($_.Exception.Data['GuestIssue'] -cne 'files-unverified' -or $script:polls -ne 2) {throw}
+            } elseif (!$_.Exception.Data['FilePollFailure'] -or $_.Exception.Data['GuestIssue'] -or
+                $script:polls -ne [int]($fault -ne 'session')) { throw }
+        }
+    }
+}
+'PASS: опрос только при установке ACL, смена Guest, отказ контроллера и отдельный код ошибки ACL.'
+
 # Даже совпадение временного имени с шаблоном при наличии в ordinary не даёт прав на изменение.
 . "$PSScriptRoot/../../../windows/runtime/modules/Observation.ps1"
 $script:ConfigFile=Join-Path $PSScriptRoot '../../../examples/pc.example.json'
@@ -181,38 +224,105 @@ if ($IsWindows) {
 
 # Ожидание штатного входа возможно только до выдачи допуска.
 & {
-    $script:scans=0
-    $script:loginReads=0
-    $script:neverLeaves=$false
-    $script:spoof=$false
+    $allow=@('C:\Windows\explorer.exe')
+    $login=[pscustomobject]@{Name='userinit.exe';ExecutablePath='C:\Windows\System32\userinit.exe';SessionId=4}
+    $hostDll=[pscustomobject]@{Name='rundll32.exe';ExecutablePath='C:\Windows\System32\rundll32.exe';SessionId=4}
+    $other=[pscustomobject]@{Name='extra.exe';ExecutablePath='C:\Temp\extra.exe';SessionId=4}
+    $first=@($login)
+    $during=$after=@()
+    $trusted=$true
+    $signatureStatus='Valid'
+    $publisher='CN=Microsoft Windows Publisher, O=Microsoft Corporation, C=US'
+    function Reset-TestLogon {
+        $script:scans=$script:loginReads=$script:tick=0L
+        $script:protected=@()
+        $script:signed=@()
+    }
+    function Get-StrictLogonTick { $script:tick }
+    function Start-Sleep([int]$Milliseconds) {
+        $script:tick+=$Milliseconds
+        if ($script:tick -gt 20000) {throw 'Превышен бюджет'}
+    }
     function Get-ExamLabControllerGuestBinding { $targetGuest }
-    function Assert-StrictTrustedFiles($Paths) { if($Paths[0] -ine 'C:\Windows\System32\userinit.exe'){throw 'Неверный образ'} }
+    function Assert-StrictTrustedFiles($Paths) {
+        if (!$trusted) { throw 'Изменяемый файл' }
+        $script:protected += $Paths
+    }
+    function Get-AuthenticodeSignature($LiteralPath) {
+        $script:signed+=$LiteralPath
+        @{Status=$signatureStatus;SignerCertificate=@{Subject=$publisher}}
+    }
     function Assert-StrictAppsGuest($check) {if(!(& $check)){throw 'Смена входа'}}
     function Invoke-CimMethod { [pscustomobject]@{ReturnValue=0;Sid='sid'} }
     function Get-CimInstance($ClassName,$Filter) {
-        if ($Filter -like "*Name='userinit.exe'*") { $script:loginReads++; return }
+        if ($Filter -ceq "SessionId=4 AND (Name='userinit.exe' OR Name='rundll32.exe')") {
+            $script:loginReads++
+            if ($script:loginReads -eq 1) { $during } else { $after }
+            return
+        }
+        if ($Filter -ne 'SessionId=4') { throw 'Неверный фильтр' }
         $script:scans++
         [pscustomobject]@{Name='explorer.exe';ExecutablePath='C:\Windows\explorer.exe'}
-        if ($script:scans -eq 1 -or $script:neverLeaves) {
-            $image=if($script:spoof){'C:\Temp\userinit.exe'}else{'C:\Windows\System32\userinit.exe'}
-            [pscustomobject]@{Name='userinit.exe';ExecutablePath=$image}
+        if ($script:scans -eq 1) { $first } else { $after }
+    }
+    function Close-StrictGuestApp { throw 'Попытка остановки процесса входа' }
+    function Expect-Refusal([string]$Reason, [scriptblock]$Validate={ $true }) {
+        Reset-TestLogon
+        try {
+            Assert-StrictRunningApps sid $allow -CloseDuringSetup $Validate
+            throw 'Получен ложный допуск'
+        } catch {
+            if ($_.Exception.Message -notmatch $Reason) { throw }
+            if ($Reason -eq '20 секунд' -and $_.Exception.Data['GuestIssue'] -cne 'application-unverified') { throw }
         }
     }
-    function Close-StrictGuestApp { throw 'Попытка остановки userinit' }
-    $allow=@('C:\Windows\explorer.exe')
+    Reset-TestLogon
     Assert-StrictRunningApps sid $allow -CloseDuringSetup {$true}
     if ($script:scans -ne 2 -or $script:loginReads -ne 1) {throw 'Нет повторной проверки после входа'}
-    $script:neverLeaves=$true
-    try { Assert-StrictRunningApps sid $allow -CloseDuringSetup {$true}; throw 'Допуск при возврате userinit' }
-    catch {if ($_.Exception.Message -notmatch 'вне списка'){throw}}
-    try { Assert-StrictRunningApps sid $allow -CloseDuringSetup {$false}; throw 'Пропущена смена входа' }
-    catch {if ($_.Exception.Message -ne 'Смена входа'){throw}}
-    $before=$script:loginReads
-    try { Assert-StrictRunningApps sid $allow; throw 'Ожидание после подготовки' }
-    catch {if ($_.Exception.Message -notmatch 'вне списка'){throw}}
-    $script:spoof=$true
-    try { Assert-StrictRunningApps sid $allow -CloseDuringSetup {$true}; throw 'Допуск подмены' }
-    catch {if ($_.Exception.Message -notmatch 'вне списка'){throw}}
-    if ($script:loginReads -ne $before) {throw 'Ожидание вне подготовки или чужого приложения'}
+    $during=@($hostDll)
+    foreach ($pair in @(@($login,$hostDll),@($hostDll,$login))) {
+        $first=$pair
+        Reset-TestLogon
+        Assert-StrictRunningApps sid $allow -CloseDuringSetup {$true}
+        if ($script:scans -ne 2 -or $script:loginReads -ne 2 -or
+            ($script:protected -join '|') -ne ($first.ExecutablePath -join '|') -or
+            ($script:signed -join '|') -ne ($first.ExecutablePath -join '|')) { throw 'Пропуск проверки образа' }
+    }
+    $after=@($hostDll)
+    Expect-Refusal '20 секунд'
+    if ($script:tick -ne 20000 -or $script:scans -ne 1) { throw 'Повтор ожидания либо пропуск таймаута' }
+    $during=$after=@()
+    foreach ($process in $login,$hostDll) {
+        $first=@($process)
+        $after=@($process)
+        Expect-Refusal 'вне списка'
+        $after=@($other)
+        Expect-Refusal 'вне списка'
+        $after=@()
+        Expect-Refusal 'Смена входа' { $script:loginReads -eq 0 }
+        Reset-TestLogon
+        try { Assert-StrictRunningApps sid $allow; throw 'Ожидание после подготовки' }
+        catch {if ($_.Exception.Message -notmatch 'вне списка'){throw}}
+        if ($script:loginReads -or $script:tick) { throw 'Ожидание вне подготовки' }
+        $first=@($process.PSObject.Copy())
+        $first[0].ExecutablePath="C:\Temp\$($process.Name)"
+        Expect-Refusal 'вне списка'
+        if ($script:tick) { throw 'Ожидание подмены' }
+    }
+    $first=@($hostDll,$other)
+    Expect-Refusal 'вне списка'
+    if ($script:tick) { throw 'Ожидание при наличии постороннего процесса' }
+    $first=@($hostDll)
+    $trusted=$false
+    Expect-Refusal 'Изменяемый файл'
+    $trusted=$true
+    $signatureStatus='HashMismatch'
+    Expect-Refusal 'подпись'
+    $signatureStatus='Valid'
+    $publisher='CN=Microsoft Windows Publisher, O=Other'
+    Expect-Refusal 'подпись'
+    if ((Get-GuestAppDecision $hostDll.ExecutablePath @(Get-GuestExamExecutables)) -ne 'review') {
+        throw 'Изменены разрешения rundll32'
+    }
 }
-'PASS: завершение userinit и обязательная повторная проверка в том же Guest.'
+'PASS: защищённые процессы входа, общий таймаут и повторная проверка в том же Guest.'

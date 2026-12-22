@@ -200,6 +200,7 @@ def parse_alert(obj):
 
 
 GUEST_ISSUES = (
+    "files-checking", "files-unverified",
     "strict-guest-not-ready", "application-unverified", "guest-browser-not-ready", "wazuh-not-running",
 )
 

@@ -240,6 +240,8 @@ def place_guidance(row, exam_id, *, brief=False, owner=False, manual=False):
         )
     if row["examId"] == exam_id and (issue := guest_issue(row)):
         short, reason, color = issue
+        if row.get("guestIssue") == "files-checking":
+            return label(short, reason, color)
         return label(
             short,
             f"{reason} Не начинайте работу. Если после обновления проблема "
