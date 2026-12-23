@@ -128,6 +128,8 @@ def record_readiness(db, device_id, active, latest_report, result, readiness, no
         and assignment_boot(db, device_id, active["revision"]) == readiness["bootUtc"]
     ):
         observation["guestIssue"] = support.get("guestIssue", "guest-unconfirmed")
+        if "fileProgress" in support:
+            observation["fileProgress"] = support["fileProgress"]
     machine_confirmation = row["last_machine_confirmation"] if row else None
     if machine_ready:
         machine_confirmation = json.dumps(
@@ -157,6 +159,7 @@ def record_readiness(db, device_id, active, latest_report, result, readiness, no
                last_machine_confirmation = excluded.last_machine_confirmation, guest_confirmed = excluded.guest_confirmed""",
         (device_id, json.dumps(observation), machine_confirmation, guest_confirmed),
     )
+    return True
 
 
 def readiness_status(row, active, latest_report, now, stale_after, last_seen):
@@ -170,7 +173,9 @@ def readiness_status(row, active, latest_report, now, stale_after, last_seen):
     machine_ready = bool(
         fresh and current["machineReady"] and observation_matches_report(current, latest_report, active)
     )
+    progress = current.get("fileProgress") if current and current["receivedUtc"] == last_seen else None
     return {
+        **({"fileProgress": {**progress, "stale": not fresh, "age": elapsed_seconds(last_seen, now)}} if progress else {}),
         "guestIssue": current.get("guestIssue") if (
             fresh and current["receivedUtc"] == last_seen and machine_report_matches(latest_report, active)
         ) else None,

@@ -47,6 +47,11 @@ def materialize(root, old):
         target.write_bytes(data)
     subprocess.run(["git", "apply", "--whitespace=error", HERE / "classroom.patch"],
                    cwd=root, check=True)
+    subprocess.run(["git", "apply", "--whitespace=error", HERE / "guest-20261223.patch"],
+                   cwd=root / "bundle", check=True)
+
+    for name in ("setup/Prepare-ExamLab.ps1", "setup/software/modules/Inventory.ps1"):
+        shutil.copyfile(root / "bundle" / name, root / "bootstrap" / name)
 
 
 def test(root):
@@ -81,6 +86,19 @@ def build(root, old, revision):
     members[path] = members[path].replace(OLD.encode(), revision.encode())
     if f"'{CAB}' = '{PIN}'".encode() not in members[path]:
         raise ValueError("Нет закреплённого CAB в установщике")
+    # Отдельный список для сравнения проверенного ZIP с реальной установкой.
+    runtime = {"windows/ExamLab.psm1", "windows/ExamLab.Controller.psm1", "windows/exam-lab.ps1",
+               "windows/ExamLab.LtiClient.ps1", "windows/ExamLab.LtiCertificate.ps1",
+               "windows/ExamLab.LocalAccounts.ps1", "windows/ExamLab.AutoLogon.ps1",
+               "windows/ExamLab.Usb.psm1", "windows/ExamNetwork.psm1"}
+    runtime.update(name for name in members["setup/installed-dependencies.txt"].decode("utf-8-sig").splitlines()
+                   if name.startswith("windows/"))
+    runtime.update(name for name in members if name.startswith("setup/installer/modules/"))
+    runtime.update((path, "setup/Install-ExamLabIdea.ps1", "setup/Prepare-ExamLab.ps1",
+                    "setup/software/modules/Inventory.ps1"))
+    members["setup/guest-build.json"] = json.dumps({
+        "Release": revision, "Files": {name: digest(members[name]).upper() for name in sorted(runtime)}
+    }, sort_keys=True).encode()
     bundle = pack(members)
     expanded = sum(map(len, members.values()))
     entry = replace_once(old[ENTRY].decode(), OLD, revision)
@@ -140,6 +158,9 @@ def main():
         materialize(root, old)
         files = build(root, old, args.revision)
         if args.test:
+            # Испытываем содержимое готового архива после подстановки ревизии.
+            with ZipFile(BytesIO(files[BUNDLE.replace(OLD, args.revision)])) as package:
+                package.extractall(root / "bundle")
             test(root)
     args.output.mkdir()
     (args.output / "bootstrap").mkdir()

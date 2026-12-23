@@ -190,6 +190,7 @@ class PollHandler(BaseHTTPRequestHandler):
                 response = poll(
                     db, device_id, bearer[1], result, readiness, client,
                     compatibility=getattr(self.server, "installation_compatibility", None),
+                    route_dir=getattr(self.server, "route_dir", None),
                 )
                 bound_boot = (
                     assignment_boot(db, device_id, response["revision"])
@@ -372,6 +373,7 @@ class PollHandler(BaseHTTPRequestHandler):
                 result = record_lti_binding(
                     db,
                     payload,
+                    route_dir=getattr(self.server, "route_dir", None),
                     automatic_issuance_exams=(
                         self.server.automatic_lti_exams
                         if getattr(self.server, "lti_issuer", None)

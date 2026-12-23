@@ -42,6 +42,7 @@ def record_campaign(db, device_id, client, result, readiness, active, now):
         }
         # Код отказа публикуем только вместе с принятым наблюдением.
         scoped.pop("guestIssue", None)
+        scoped.pop("fileProgress", None)
         if readiness is not None:
             scoped["bootUtc"] = readiness["bootUtc"]
             scoped["observedUtc"] = readiness["observedUtc"]
@@ -52,6 +53,10 @@ def record_campaign(db, device_id, client, result, readiness, active, now):
         )
     else:
         db.execute("DELETE FROM device_support WHERE device_id = ?", (device_id,))
+    if support and support.get("recovery"):
+        # Сохранить принадлежность списку после сброса. Не освежать квитанцию.
+        db.execute("UPDATE device_campaign SET installation_seen = NULL WHERE device_id = ?", (device_id,))
+        return None
     if client is None:
         return None
     install = client["installation"]
@@ -91,6 +96,8 @@ def record_campaign(db, device_id, client, result, readiness, active, now):
                 previous, accepted, ("revision", "bootUtc")
             )
             state = client["guestState"] or "unknown"
+            if state == "absent" and not accepted["machineReady"]:
+                state = "unknown"
             last_session = (
                 accepted["guestSessionId"]
                 if state == "present"
@@ -137,6 +144,10 @@ def record_campaign(db, device_id, client, result, readiness, active, now):
                 # Подтверждение относится лишь к этому свежему readiness, не наследуется.
                 "networkPhase": client.get("networkPhase") if state == "present" else None,
             }
+            if same_guest and state != "absent":
+                for field in ("routeIssue", "networkRequestedUtc"):
+                    if field in previous:
+                        observation[field] = previous[field]
             if previous_cert and (not same_guest or state == "absent"):
                 db.execute(
                     "UPDATE lti_guest_bindings SET closed = 1 WHERE cert_id = ? AND closed = 0",
@@ -174,11 +185,8 @@ def record_campaign(db, device_id, client, result, readiness, active, now):
                             "UPDATE device_alerts SET cancelled = 1 WHERE device_id = ? AND alert_id = ?",
                             (device_id, row["alert_id"]),
                         )
-            if previous and not same_guest:
-                db.execute(
-                    "UPDATE exam_places SET submission = NULL WHERE device_id = ? AND exam_id = ?",
-                    (device_id, active["examId"]),
-                )
+            if state == "absent":
+                observation.update(confirmedStudent=None, ltiCertId=None, networkWorkStarted=False)
 
     alert = None
     alert_report = client["alert"]
@@ -229,6 +237,7 @@ def installation_status(db, device_id, expected_version, now, compatibility=None
     if (
         row
         and row["installation"]
+        and row["installation_seen"]
         and elapsed_seconds(row["installation_seen"], now) < READINESS_TIMEOUT
     ):
         report = json.loads(row["installation"])

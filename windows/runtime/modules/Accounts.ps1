@@ -109,13 +109,48 @@ function Test-ExamLabInactiveGuestAccount($Account) {
         $sid.Success -and [uint32]::TryParse($sid.Groups['Rid'].Value, [ref]$rid) -and $rid -ge 1000)
 }
 
-function Test-ExamLabInactiveGuestEvidence($Account, [object[]]$Profiles, [int]$CreationCount) {
-    if ($CreationCount -ne 1 -or $Profiles.Count -ne 1) { return $false }
+function Test-ExamLabInactiveGuestEvidence($Account, [object[]]$Profiles, [int]$CreationCount, [switch]$RemovalConfirmed) {
+    if ($CreationCount -ne 1 -or !(Test-ExamLabInactiveGuestAccount $Account)) { return $false }
+    if ($Profiles.Count -eq 0) { return $RemovalConfirmed.IsPresent }
+    if ($Profiles.Count -ne 1) { return $false }
     $profile = $Profiles[0]
     $loaded = $profile.PSObject.Properties['Loaded']
     $special = $profile.PSObject.Properties['Special']
     return ($profile.SID -ceq $Account.SID.Value -and $loaded -and $loaded.Value -is [bool] -and -not $loaded.Value -and
         $special -and $special.Value -is [bool] -and -not $special.Value)
+}
+
+# Ноль профилей допустим только после отдельной проверки следов очистки.
+function Test-ExamLabProfileRegistryEmpty([string]$sid) {
+    $list = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList')
+    if (!$list) { return $false }
+    try {
+        $names = $list.GetSubKeyNames()
+        if ($sid -in $names -or $names -like "$sid.*") { return $false }
+    } finally { $list.Dispose() }
+    $hives = [Microsoft.Win32.Registry]::Users.GetSubKeyNames()
+    if ($sid -in $hives -or $hives -like "${sid}_*") { return $false }
+    return $true
+}
+
+function Test-ExamLabProfileRemoved($Account, $Creation) {
+    $sid = $Account.SID.Value
+    if (!(Test-ExamLabInactiveGuestAccount $Account) -or !$Creation.RecordId) { return $false }
+    $filter = "*[System[Provider[@Name='Microsoft-Windows-Security-Auditing'] and EventID=4725] and " +
+        "EventData[Data[@Name='TargetSid']='$sid' and Data[@Name='TargetUserName']='$($Account.Name)' and Data[@Name='SubjectUserSid']='S-1-5-18']]"
+    $disabled = @(Get-WinEvent -LogName Security -FilterXPath $filter -MaxEvents 2 -ErrorAction Stop)
+    if ($disabled.Count -ne 1 -or $disabled[0].RecordId -le $Creation.RecordId) { return $false }
+    if (!(Test-ExamLabProfileRegistryEmpty $sid)) { return $false }
+    $groups = @(Get-LocalGroup -ErrorAction Stop)
+    if (!$groups.Count) { return $false }
+    foreach ($group in $groups) {
+        if ($group.SID.Value -in 'S-1-5-32-545','S-1-5-32-546') { continue }
+        foreach ($member in Get-LocalGroupMember -Group $group -ErrorAction Stop) {
+            if ($member.SID.Value -ceq $sid) { return $false }
+        }
+    }
+    $live = Get-LocalUser -SID $Account.SID -ErrorAction Stop
+    return ($live.Name -ceq $Account.Name -and $live.SID.Value -ceq $sid -and (Test-ExamLabInactiveGuestAccount $live))
 }
 
 function Test-ExamLabElevatedNonSystemAdministrator {
@@ -158,7 +193,10 @@ function Get-ExamLabGuestRosterEvidence([object[]]$LocalAccounts, [object[]]$Ord
                     if ($exemption) { $exemption.Dispose(); continue }
                     $profiles = @($profileSnapshot | Where-Object SID -ceq $sid)
                     $creations = @(Get-ExamLabGuestCreationEvent $sid $account.Name 2)
-                    if (Test-ExamLabInactiveGuestEvidence $account $profiles $creations.Count) { $sid }
+                    $removed = !$profiles.Count -and $creations.Count -eq 1 -and
+                        (Test-ExamLabProfileRemoved $account $creations[0]) -and
+                        (Test-ControllerNoGuestSession $ObservedGuest $observedName)
+                    if (Test-ExamLabInactiveGuestEvidence $account $profiles $creations.Count -RemovalConfirmed:$removed) { $sid }
                 })
             }
         } catch { $verified = @() }

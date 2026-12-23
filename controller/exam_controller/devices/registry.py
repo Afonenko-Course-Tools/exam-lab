@@ -53,7 +53,7 @@ def register(db, device_id, rotate=False):
             (token_digest(token), device_id),
         )
         db.execute(
-            """UPDATE lti_guest_bindings SET state = 'revoked', closed = 1, submission = NULL
+            """UPDATE lti_guest_bindings SET state = 'revoked', closed = 1
                WHERE device_id = ? AND closed = 0""",
             (device_id,),
         )

@@ -1,0 +1,1524 @@
+diff --git a/setup/Install-ExamLabIdea.ps1 b/setup/Install-ExamLabIdea.ps1
+index d664cd5..099509e 100644
+--- a/setup/Install-ExamLabIdea.ps1
++++ b/setup/Install-ExamLabIdea.ps1
+@@ -20,4 +20,5 @@ $utf8 = [Text.UTF8Encoding]::new($false)
+ # These published launchers use the same schema and Start-ExamLabIdea behavior.
+ $compatibleLauncherHashes = @(
++    '67892864784453266b56b74afdd85fb3bbd2eaa3f80478b6e4b47f5a59545c95' # d556568
+     'a83948fc317c678bc50004acace7c5e70cc6cce5570580be318db0f04ba9c6e0' # 6ee9951
+     '420ea4cf21e4e453ca304d3be6f91e11bcce2b113910f5b3bc440e225285c8c2' # c9d5719
+@@ -56,4 +57,59 @@ function ConvertTo-JavaPropertyPath([string]$Path) {
+ }
+
++# Только перед первым запуском в отдельном профиле ExamLab. Не правим
++# настройки уже работающей IDEA или каталог другого пользователя.
++function Initialize-ExamLabIdeaSdk([string]$UserRoot, [string]$JdkHome) {
++    $configDir = Join-Path $UserRoot 'config'
++    if (Test-Path -LiteralPath $configDir) { return }
++    foreach ($name in 'system','log') {
++        if (Test-Path -LiteralPath (Join-Path $UserRoot $name)) { return }
++    }
++    $releaseText = [IO.File]::ReadAllText((Join-Path $JdkHome 'release'))
++    $version = [regex]::Match($releaseText,'(?m)^JAVA_VERSION="(25(?:\.\d+){0,3})(?:[+"-])').Groups[1].Value
++    $modules = [regex]::Match($releaseText,'(?m)^MODULES="([a-zA-Z0-9._ ]+)"\r?$').Groups[1].Value.Split(' ')
++    if (!$version -or 'java.base' -cnotin $modules -or 'jdk.compiler' -cnotin $modules -or
++        @($modules | Where-Object { $_ -cnotmatch '^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)*$' }).Count -or
++        @($modules | Sort-Object -Unique).Count -ne $modules.Count) { throw 'Не подтверждены версия и модули JDK 25.' }
++    foreach ($file in 'lib/modules','lib/jrt-fs.jar','lib/src.zip') {
++        if (![IO.File]::Exists((Join-Path $JdkHome $file))) { throw "Недоступен компонент JDK $file" }
++    }
++    $jdkPath = [Security.SecurityElement]::Escape($JdkHome.Replace('\','/'))
++    $classes = foreach ($module in $modules) { "<root url=`"jrt://$jdkPath!/$module`" type=`"simple`" />" }
++    $archive = [IO.Compression.ZipFile]::OpenRead((Join-Path $JdkHome 'lib/src.zip'))
++    try {
++        $included = @{}
++        foreach ($entry in $archive.Entries) { $included[$entry.FullName.Split('/',2)[0]] = $true }
++        foreach ($name in 'String','IO') {
++            if (!$archive.GetEntry("java.base/java/lang/$name.java")) { throw "В JDK нет исходника $name." }
++        }
++        $sources = foreach ($module in $modules) {
++            if ($included.ContainsKey($module)) { "<root url=`"jar://$jdkPath/lib/src.zip!/$module`" type=`"simple`" />" }
++        }
++    } finally { $archive.Dispose() }
++    $xml = @"
++<application>
++  <component name="ProjectJdkTable">
++    <jdk version="2">
++      <name value="temurin-25" />
++      <type value="JavaSDK" />
++      <version value="Java $version" />
++      <homePath value="$jdkPath" />
++      <roots>
++        <annotationsPath><root type="composite" /></annotationsPath>
++        <classPath><root type="composite">$($classes -join '')</root></classPath>
++        <javadocPath><root type="composite" /></javadocPath>
++        <sourcePath><root type="composite">$($sources -join '')</root></sourcePath>
++      </roots>
++    </jdk>
++  </component>
++</application>
++"@
++    $staged = Join-Path $UserRoot ('sdk-' + [guid]::NewGuid().ToString('N'))
++    $options = [IO.Directory]::CreateDirectory((Join-Path $staged 'options'))
++    [IO.File]::WriteAllText((Join-Path $options.FullName 'jdk.table.xml'), $xml, [Text.UTF8Encoding]::new($false))
++    # Атомарно публикуем новый каталог. При гонке существующий config сохраняется.
++    [IO.Directory]::Move($staged, $configDir)
++}
++
+ function Start-ExamLabIdea {
+     $config = Get-Content -LiteralPath (Join-Path $PSScriptRoot $configName) -Raw -Encoding UTF8 | ConvertFrom-Json -DateKind String
+@@ -71,4 +127,5 @@ function Start-ExamLabIdea {
+     $lock = [IO.File]::Open($lockPath, 'OpenOrCreate', 'ReadWrite', 'None')
+     try {
++        Initialize-ExamLabIdeaSdk $userRoot $config.JdkHome
+         $archive = Join-Path $wrapper $distribution
+         $marker = "$archive.ok"
+@@ -249,5 +306,5 @@ if ($shortcutExists) {
+
+ $integrationExists = Test-Path -LiteralPath $installation
+-$launcherRecognized = $archiveValid = $configManaged = $configMatches = $false
++$legacyLauncher = $launcherRecognized = $archiveValid = $configManaged = $configMatches = $false
+ if ($integrationExists) {
+     Assert-ProtectedItem $installation $true
+@@ -255,5 +312,7 @@ if ($integrationExists) {
+         Assert-ProtectedItem $entry $false
+         $launcherHash = (Get-FileHash -LiteralPath $entry -Algorithm SHA256).Hash
+-        $launcherRecognized = $launcherHash -in ($compatibleLauncherHashes + (Get-FileHash -LiteralPath $PSCommandPath).Hash)
++        $currentHash = (Get-FileHash -LiteralPath $PSCommandPath).Hash
++        $launcherRecognized = $launcherHash -ceq $currentHash
++        $legacyLauncher = $launcherHash -in $compatibleLauncherHashes
+     }
+     if (Test-Path -LiteralPath $installedArchive) {
+@@ -273,5 +332,6 @@ if ($integrationExists) {
+     Write-Host "IDEA integration: recognized launcher=$launcherRecognized; current Gradle archive=$archiveValid; managed configuration=$configManaged; current configuration=$configMatches."
+ }
+-$repair = Get-IdeaIntegrationRepair $integrationExists $launcherRecognized $archiveValid $configManaged $configMatches
++$repair = Get-IdeaIntegrationRepair $integrationExists ($launcherRecognized -or $legacyLauncher) $archiveValid $configManaged $configMatches
++$repair.Launcher = !$launcherRecognized
+ if ($Verify) {
+     if ($repair.Launcher -or $repair.Archive -or $repair.Config -or -not $shortcutExists) {
+diff --git a/setup/Install-FromHttps.ps1 b/setup/Install-FromHttps.ps1
+index a87166d..b049e98 100644
+--- a/setup/Install-FromHttps.ps1
++++ b/setup/Install-FromHttps.ps1
+@@ -55,4 +55,5 @@
+         Get-SideIdeaCheck
+         Get-GuestPolicyCheck $runtimeModule
++        Get-PilotAccountCheck $runtimeModule
+         Get-PilotInitialPolicyCheck $runtimeModule $machinePolicy (Join-Path $examLabStatePath 'mode.json')
+
+@@ -186,4 +187,9 @@
+             if ($Action -in 'Check','Apply' -and $plan.Status -in 'Ready','Repair') {
+                 try {
++                    if ($Action -eq 'Check' -and $ownership.Version -ceq $release) {
++                        $null = Assert-GuestBuild $runtimeModule -Installed
++                        Assert-ExamLabInactive
++                        Assert-InstalledGuestPolicy $runtimeModule
++                    }
+                     $reuse = Test-ExamLabReusableInstallation $plan $ownership
+                     if ($reuse) {
+@@ -201,4 +207,5 @@
+                         Assert-ExamLabInactive
+                         Assert-ExamLabArp $ownership
++                        $null = Assert-GuestBuild $runtimeModule -Installed
+                         if ($Action -eq 'Apply') {
+                             Add-InstallPhase 'Проверка установленной среды перед повторным Apply'
+@@ -211,4 +218,8 @@
+                     $reuse = $false
+                     Write-Warning "Действующая установка требует восстановления: $_"
++                    if ($Action -eq 'Check' -and $ownership.Version -ceq $release) {
++                        $plan.Status = if ($_.Exception.Data['GuestBlocked']) { 'Blocked' } else { 'Incomplete' }
++                        $plan.Checks += New-ExamLabPreflightCheck 'Guest' $plan.Status $null 'Не подтверждён установленный выпуск.' '' $_.Exception.Message
++                    }
+                 }
+                 if ($reuse) {
+@@ -552,5 +563,5 @@
+         }
+         Add-InstallPhase 'configure-sign-in-visibility'
+-        Set-PilotSignInPolicy $lgpo.FullName $machinePolicy (Join-Path $systemPath 'gpupdate.exe')
++        Confirm-PilotSignInPolicy
+         Add-InstallPhase 'configure-guest-audit'
+         Enable-PilotGuestAudit $auditpolPath $auditPolicyPath
+@@ -560,5 +571,5 @@
+         $ownership = Read-ExamLabOwnership
+         Install-PilotMoodleShortcut $ownership
+-        Assert-InstalledGuestPolicy $runtimeModule
++        Assert-InstalledGuestPolicy $runtimeModule -AllowRestart
+         Save-ExamLabOwnedTree $ownership $examLabCodePath $verifiedCode
+         Save-ExamLabAlertTree $ownership
+@@ -603,4 +614,10 @@
+         Save-InstallReport 'install-completed.json' @{ Release=$release; Action='Apply'; AlertVerified=$true }
+         $installationComplete = $true
++        if ($prepared.AccountManager -ceq 'Restart') {
++            $rebootRequested = $true
++            Write-Host 'Настройки входа сохранены. Перезагрузите Windows для проверки службы Guest и повторите Verify.'
++            $WorkerResult.Value = 3010
++            return
++        }
+         Write-Host 'ExamLab installation and Shared PC preparation completed.'
+         $WorkerResult.Value = 0
+diff --git a/setup/Prepare-ExamLab.ps1 b/setup/Prepare-ExamLab.ps1
+index c7d68ee..cca25bd 100644
+--- a/setup/Prepare-ExamLab.ps1
++++ b/setup/Prepare-ExamLab.ps1
+@@ -91,5 +91,5 @@ function Invoke-Native([string]$Executable, [string[]]$Arguments, [string]$Worki
+         $info.EnvironmentVariables['GIT_OPTIONAL_LOCKS'] = '0'
+     }
+-    if ([IO.Path]::GetFileName($Executable) -in @('java.exe','javac.exe')) {
++    if ([IO.Path]::GetFileName($Executable) -in @('java.exe','javac.exe','jimage.exe')) {
+         foreach ($name in @('JAVA_TOOL_OPTIONS','_JAVA_OPTIONS','JDK_JAVA_OPTIONS','JDK_JAVAC_OPTIONS','CLASSPATH')) { $info.EnvironmentVariables.Remove($name) }
+     }
+diff --git a/setup/installer/modules/Policies.ps1 b/setup/installer/modules/Policies.ps1
+index a4f11d3..4ffb3c6 100644
+--- a/setup/installer/modules/Policies.ps1
++++ b/setup/installer/modules/Policies.ps1
+@@ -123,5 +123,5 @@ function Get-OrdinarySignInPlan($Accounts,$Local,$HiddenNames,$SignIn,[bool]$Leg
+         if ($match[0].Enabled -eq $true -and $account.Name -notin $HiddenNames) { $account.Sid }
+     })
+-    $allow = $Legacy -or ($SignIn.LastUser -in 'NotConfigured','Shown' -and $SignIn.LocalUsers -in 'NotConfigured','Shown')
++    $allow = ($SignIn.LastUser -in 'NotConfigured','Shown' -and $SignIn.LocalUsers -in 'NotConfigured','Shown')
+     [pscustomobject]@{
+         Source=if ($Legacy) { 'PreparedRoster' } else { 'BeforeSharedPC' }
+@@ -156,85 +156,37 @@ function Save-OrdinarySignInPlan {
+ }
+
+-function Set-PilotSignInPolicy([string]$LgpoPath, [string]$PolicyPath, [string]$GpupdatePath) {
++function Confirm-PilotSignInPolicy {
+     $settings = Read-ExamLabSettingChanges
+-    $shared = $settings.Values.PSObject.Properties['SharedPC.EnableSharedPCMode']
+-    if (-not $settings.PSObject.Properties['OrdinarySignIn']) {
+-        Save-InstallReport 'sign-in-policy.json' @{Status='NeedsReview';Error='Происхождение параметров входа не установлено.';ScreenProbed=$false}
+-        return
+-    }
+-    $plan = $settings.OrdinarySignIn
+-    $policy = [ordered]@{
+-        Before=(Get-ExamLabSignInSummary); After=$null; Status='NeedsReview'; Error=$null
+-        Source=$plan.Source; OrdinaryCount=@($plan.LocalSids).Count
+-        ScreenProbed=$false; GuestSignOutProbed=$false
++    $after=Get-ExamLabSignInSummary
++    $result=@{After=$after;Status='Preserved';ScreenProbed=$false;GuestSignOutProbed=$false}
++    if ($settings.PSObject.Properties['OrdinarySignIn'] -and $settings.OrdinarySignIn.ShowLocalUsers -and
++        ($after.LastUser -notin 'Shown','NotConfigured' -or $after.LocalUsers -notin 'Shown','NotConfigured')) {
++        $result.Status='NeedsReview'
++        Write-Warning 'Сохранена действующая политика входа. Проверьте видимость обычных пользователей.'
+     }
++    Save-InstallReport 'sign-in-policy.json' $result
++}
++
++function Get-PilotAccountCheck($Module) {
+     try {
+-        if (-not $shared -or $shared.Value.Before.Present -or $shared.Value.Applied.Value -ne $true) {
+-            throw 'Не подтверждено владение настройкой Shared PC.'
+-        }
+-        if ($plan.ShowLocalUsers -ne $true) { $policy.Status='Preserved'; return }
+-        Assert-ExamLabProtectedPath $LgpoPath -Readable
+-        if ((Get-FileHash -LiteralPath $LgpoPath -Algorithm SHA256).Hash -cne '0C97F29543418B30340C4FF5D930D31E6196DD59C2CC74B6B890FA7B90C910C7') {
+-            throw 'Не подтверждён файл LGPO.exe.'
+-        }
+-        $signature = Get-AuthenticodeSignature -LiteralPath $LgpoPath
+-        if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation') {
+-            throw 'Не подтверждена подпись Microsoft LGPO.exe.'
+-        }
+-        $changes = @(foreach ($name in 'DontDisplayLastUserName','EnumerateLocalUsers') {
+-            $enumerate = $name -eq 'EnumerateLocalUsers'
+-            $key = if ($enumerate) { 'Software\Policies\Microsoft\Windows\System' }
+-                else { 'Software\Microsoft\Windows\CurrentVersion\Policies\System' }
+-            $id = if ($enumerate) { 'SignIn.EnumerationPolicy' } else { 'SignIn.LocalPolicy' }
+-            $value = [int]$enumerate
+-            $before = Get-ExamLabSignInPolicy $name
+-            $source = Get-ExamLabOwnedSignInSource $LgpoPath $PolicyPath $key $name
+-            if ($source -eq 'NotConfigured' -and $before.Status -in 'Shown','NotConfigured') { continue }
+-            if ($source -eq "DWORD:$value" -and $before.Status -eq 'Shown') { continue }
+-            $refresh = $source -eq "DWORD:$value" -and $settings.Values.PSObject.Properties[$id] -and
+-                $settings.Values.$id.Applied.Value -eq $value
+-            if ((-not $refresh -and $source -ne "DWORD:$(1-$value)") -or $before.Status -notin 'Hidden','Shown','NotConfigured') {
+-                throw "Конфликт источника и действующей политики $name. Проверьте управление Windows."
++        $manager=Get-Service -Name shpamsvc -ErrorAction Stop
++        $modePath=Join-Path $examLabStatePath 'mode.json'
++        $record=Read-ExamLabSettingChanges
++        $state='New'
++        if ((Test-Path -LiteralPath $modePath) -and (Read-ExamLabProtectedJson $modePath).Prepared) {
++            $state=& $Module { param($r) Get-ExamLabAccountModeOwner $r } $record
++            if ($state -eq 'AccountManager') {
++                $saved=Read-ExamLabProtectedJson (Join-Path $examLabStatePath 'pc.json')
++                & $Module { param($r,$a) Assert-ExamLabProfileEvidence $r.AccountMode $a } $record $saved.OrdinaryAccounts
++                if ($record.AccountMode.ChangedBoot -and $record.AccountMode.ChangedBoot -eq (& $Module { Get-ExamLabBootKey })) {
++                    return New-ExamLabPreflightCheck 'Guest service' 'NeedsRestart' $state 'Перезагрузите ПК для проверки управления Guest.'
++                }
+             }
+-            [pscustomobject]@{Name=$name; Key=$key; Id=$id; Value=$value; Before=$before; Refresh=$refresh}
+-        })
+-        if (-not $changes.Count) { $policy.Status='Unchanged'; return }
+-        $lines = foreach ($item in $changes) {
+-            if ($item.Refresh) { continue }
+-            $target = [pscustomobject]@{Present=$true; Value=$item.Value}
+-            Save-ExamLabSettingChange $item.Id ([pscustomobject]@{Present=$true; Value=(1-$item.Value)}) $target
+-            Save-ExamLabSettingChange "SignIn.$($item.Name)" ([pscustomobject]@{
+-                Present=($item.Before.Status -ne 'NotConfigured'); Value=$item.Before.Value
+-            }) $target
+-            'Computer'; $item.Key; $item.Name; "DWORD:$($item.Value)"; ''
+-        }
+-        $PSNativeCommandUseErrorActionPreference = $false
+-        if ($lines) {
+-            $template = Join-Path $stage 'sign-in-visibility.txt'
+-            [IO.File]::WriteAllLines($template,[string[]]$lines,[Text.Encoding]::Unicode)
+-            Add-ExamLabInstallResidual 'Local sign-in visibility' 'Verify the Windows sign-in setting after interruption.'
+-            & $LgpoPath /t $template 2>&1 | ForEach-Object { [string]$_ } |
+-                Tee-Object -FilePath (Join-Path $diagnosticReport 'sign-in-lgpo.log') | Out-Null
+-            if ($LASTEXITCODE -ne 0) { throw "LGPO returned exit code $LASTEXITCODE." }
+         }
+-        if (@($changes | Where-Object { (Get-ExamLabSignInPolicy $_.Name).Status -ne 'Shown' }).Count) {
+-            & $GpupdatePath /target:computer /wait:30 2>&1 | ForEach-Object { [string]$_ } |
+-                Tee-Object -FilePath (Join-Path $diagnosticReport 'sign-in-gpupdate.log') | Out-Null
+-            if ($LASTEXITCODE -ne 0) { throw "Обновление политики входа вернуло код $LASTEXITCODE." }
+-        }
+-        foreach ($item in $changes) {
+-            if ((Get-ExamLabOwnedSignInSource $LgpoPath $PolicyPath $item.Key $item.Name) -ne "DWORD:$($item.Value)" -or
+-                (Get-ExamLabSignInPolicy $item.Name).Status -ne 'Shown') {
+-                throw "Изменение $($item.Name) не подтверждено."
+-            }
++        if ($manager.StartType -eq 'Disabled' -and $state -ne 'New') {
++            return New-ExamLabPreflightCheck 'Guest service' 'Blocked' $state 'Служба очистки Guest отключена.'
+         }
+-        $policy.Status = 'Applied'
+-        Write-Host 'Windows разрешает показ обычных пользователей. Проверьте плитки после выхода.'
+-    } catch {
+-        $policy.Error = $_.Exception.Message
+-        Write-Warning "Sign-in policy needs review. $($policy.Error)"
+-    } finally {
+-        $policy.After = Get-ExamLabSignInSummary
+-        Save-InstallReport 'sign-in-policy.json' $policy
+-    }
++        $status=if ($state -ne 'AccountManager' -or $manager.Status -ne 'Running') {'Repair'} else {'Ready'}
++        New-ExamLabPreflightCheck 'Guest service' $status $state "Очистка Guest: $($manager.Status). Режим: $state." 'Проверить службу и исключения через SYSTEM prepare.' 'Экран входа не проверялся.'
++    } catch { New-ExamLabPreflightCheck 'Guest service' 'Incomplete' $null 'Не подтверждены настройки Guest.' '' $_.Exception.Message }
+ }
+diff --git a/setup/installer/modules/Verify.ps1 b/setup/installer/modules/Verify.ps1
+index 27c89bb..3ef9304 100644
+--- a/setup/installer/modules/Verify.ps1
++++ b/setup/installer/modules/Verify.ps1
+@@ -46,8 +46,35 @@ function Test-LocalInstallation($TaskChecks, [string]$ExpectedVersion = $release
+ }
+
++# Файл с контрольными суммами извлечён из того же проверенного ZIP.
++function New-GuestBuildViolation([string]$Message) {
++    $failure = [InvalidOperationException]::new($Message)
++    $failure.Data['GuestBlocked'] = $true
++    return $failure
++}
++
++function Assert-GuestBuild($Module, [switch]$Installed) {
++    $manifest = [IO.File]::ReadAllText((Join-Path $package 'setup/guest-build.json')) | ConvertFrom-Json -AsHashtable
++    if ($manifest.Release -cne $release -or $Module.Path -ine (Join-Path $package 'windows\ExamLab.psm1')) {
++        throw (New-GuestBuildViolation 'Выпуск или путь загруженного модуля не совпадает с пакетом.')
++    }
++    & $Module { Assert-ExamLabRuntimeSourcesUnchanged }
++    foreach ($pair in $manifest.Files.GetEnumerator()) {
++        $path = Join-Path $package $pair.Key
++        if ((Get-FileHash -LiteralPath $path).Hash -cne $pair.Value) { throw (New-GuestBuildViolation "Изменён модуль пакета $($pair.Key)") }
++        if ($Installed -and $pair.Key.StartsWith('windows/')) {
++            $dest = Join-Path $examLabCodePath $pair.Key.Substring(8)
++            if ((Get-ExamLabProtectedFileHash $dest $true) -cne $pair.Value) {
++                throw (New-GuestBuildViolation "Установленный модуль отличается от поставки $($pair.Key)")
++            }
++        }
++    }
++    $manifest
++}
++
+ # Check не требует уже установленных инструментов. Verify и завершение
+ # Apply сверяют те же защищённые EXE и скрипты, что и при реальном входе.
+ function Get-GuestPolicyCheck($Module, [switch]$Installed) {
+     try {
++        $build = Assert-GuestBuild $Module -Installed:$Installed
+         $summary = & $Module {
+             param($verify)
+@@ -57,21 +84,41 @@ function Get-GuestPolicyCheck($Module, [switch]$Installed) {
+             if ($verify) { Assert-StrictBinaries $policy.AllowedExe }
+             elseif (@($missing | Where-Object { $_ -like 'C:\Windows\*' }).Count) {
+-                throw 'Отсутствуют системные приложения из списка Guest.'
++                throw (New-StrictPolicyViolation 'Отсутствуют системные приложения из списка Guest.')
+             }
+             $data = if ($policy.DataRoot) { $policy.DataRoot } else { 'нет' }
+-            [pscustomobject]@{Missing=$missing.Count; Text="Том данных — $data, корней на C — $($policy.DeniedPaths.Count), EXE — $($policy.AllowedExe.Count), отсутствует файлов — $($missing.Count)."}
++            [pscustomobject]@{Plan=(Get-StrictPreview $policy); Missing=$missing.Count; Text="Том данных — $data, корней на C — $($policy.DeniedPaths.Count), EXE — $($policy.AllowedExe.Count), отсутствует файлов — $($missing.Count)."}
+         } ([bool]$Installed)
+         $status = if ($summary.Missing) { 'Repair' } else { 'Ready' }
+         $actionText = if ($summary.Missing) { 'После подготовки проверить наличие программ и скриптов по точным путям.' } else { '' }
+-        New-ExamLabPreflightCheck 'Guest' $status $summary.Text "План рассчитан. $($summary.Text)" $actionText 'Полный обход NTFS и фактический запуск проверяются при входе Guest.'
++        $null = Assert-GuestBuild $Module -Installed:$Installed
++        $reason = "План проверен. Применение прав подтвердится при входе Guest. Объектов $($summary.Plan.Objects), целей $($summary.Plan.Targets). $($summary.Text)"
++        New-ExamLabPreflightCheck 'Guest' $status @{Plan=$summary.Plan; Build=$build; Admitted=$false} $reason $actionText $summary.Plan.Deferred
+     } catch {
+-        New-ExamLabPreflightCheck 'Guest' 'Incomplete' $null 'План Guest не подтверждён.' '' $_.Exception.Message
++        $status = if ($_.Exception.Data['GuestBlocked']) { 'Blocked' } else { 'Incomplete' }
++        New-ExamLabPreflightCheck 'Guest' $status $null 'План Guest не подтверждён.' '' $_.Exception.Message
+     }
+ }
+
+-function Assert-InstalledGuestPolicy($Module) {
++function Assert-InstalledGuestPolicy($Module,[switch]$AllowRestart) {
+     $result = Get-GuestPolicyCheck $Module -Installed
+     Save-InstallReport 'guest-policy.json' $result
+     if ($result.Status -ne 'Ready') { throw "$($result.Reason) $($result.Limitation)" }
++    $system = Invoke-ExamLabSystemTask 'check'
++    Save-InstallReport 'guest-policy-system.json' $system.FilePlan
++    if (!$system.Prepared -or !$system.SharedPCTargetMatches -or $system.IdentityUnconfirmed -or
++        $system.Conflicts.Count -or ($system.AccountManager -cne 'Running' -and
++        !($AllowRestart -and $system.AccountManager -ceq 'Restart'))) {
++        throw "Не подтверждён режим учётных записей и службы Guest: $($system.AccountManager)"
++    }
++    $plan = $result.Observation.Plan
++    if ($system.FilePlan.Context -cne 'S-1-5-18' -or $system.FilePlan.Volume -ine $plan.Volume -or
++        ($system.FilePlan.Roots.Root -join '|') -ine ($plan.Roots.Root -join '|') -or
++        ($system.FilePlan.Roots.Targets -join '|') -cne ($plan.Roots.Targets -join '|')) {
++        throw 'Расчёты SYSTEM и администратора расходятся. Сравните guest-policy и guest-policy-system.'
++    }
++    if ($system.FilePlan.Objects -ne $plan.Objects) {
++        Write-Warning "Число объектов в двух обходах различается. Администратор $($plan.Objects), SYSTEM $($system.FilePlan.Objects)."
++    }
++    $null = Assert-GuestBuild $Module -Installed
+     Write-Host $result.Reason
+ }
+diff --git a/setup/software/modules/Inventory.ps1 b/setup/software/modules/Inventory.ps1
+index de54114..ecfd95b 100644
+--- a/setup/software/modules/Inventory.ps1
++++ b/setup/software/modules/Inventory.ps1
+@@ -51,4 +51,25 @@ function Test-TrustedExecutable([string]$Path, [switch]$ParentTrusted) {
+ }
+
++function Assert-ExamLabJavaBase([string]$Jdk) {
++    $image = Join-Path $Jdk 'lib/modules'
++    $tool = Join-Path $Jdk 'bin/jimage.exe'
++    $sources = Join-Path $Jdk 'lib/src.zip'
++    foreach ($file in $image,$tool,$sources,(Join-Path $Jdk 'lib/jrt-fs.jar')) {
++        if (!(Test-TrustedExecutable $file)) { throw "Не защищён компонент JDK $file" }
++    }
++    $run = Invoke-Native $tool @('list','--include','glob:/java.base/java/lang/String.class,glob:/java.base/java/lang/IO.class',$image)
++    $lines = @($run.Output -split '\r?\n' | ForEach-Object { $_.Trim() })
++    if ($run.ExitCode -ne 0 -or 'Module: java.base' -cnotin $lines -or
++        'java/lang/String.class' -cnotin $lines -or 'java/lang/IO.class' -cnotin $lines) {
++        throw 'В образе JDK 25 не подтверждены java.base, String и IO.'
++    }
++    $archive = [IO.Compression.ZipFile]::OpenRead($sources)
++    try {
++        foreach ($name in 'String','IO') {
++            if (!$archive.GetEntry("java.base/java/lang/$name.java")) { throw "В JDK нет исходника $name." }
++        }
++    } finally { $archive.Dispose() }
++}
++
+ function Get-Tool([string]$Kind, [string]$ExplicitPath, [object[]]$Entries, [switch]$VerifyVersion) {
+     if ($UsePublishedInstallers) { Write-Host "Checking $Kind..." }
+@@ -171,4 +192,6 @@ function Get-Tool([string]$Kind, [string]$ExplicitPath, [object[]]$Entries, [swi
+                         $compatible = $true
+                         if ($VerifyVersion) {
++                            $compatible = $false
++                            Assert-ExamLabJavaBase $path
+                             $run = Invoke-Native $java @('--version')
+                             $compile = Invoke-Native $javac @('--version')
+diff --git a/windows/exam-lab.ps1 b/windows/exam-lab.ps1
+index d458eba..23fa654 100644
+--- a/windows/exam-lab.ps1
++++ b/windows/exam-lab.ps1
+@@ -27,5 +27,10 @@ try {
+         'file-trace' { Invoke-ExamLabFileTraceProbe $TraceRunId }
+         'prepare' { Initialize-ExamLab -Trace $prepareTrace | ConvertTo-Json -Depth 6 }
+-        'check' { Get-ExamLabStatus | ConvertTo-Json -Depth 6 }
++        'check' {
++            $status = Get-ExamLabStatus
++            $preview = & (Get-Module ExamLab) { Get-StrictPreview (Get-ExamLabGuestPolicyPlan) }
++            $status | Add-Member -NotePropertyName FilePlan -NotePropertyValue $preview
++            $status | ConvertTo-Json -Depth 8
++        }
+         'exam' { Set-ExamLabMode -Mode exam | ConvertTo-Json -Depth 6 }
+         'normal' {
+diff --git a/windows/policies/files/StrictGuestFiles.ps1 b/windows/policies/files/StrictGuestFiles.ps1
+index 086789a..820da4b 100644
+--- a/windows/policies/files/StrictGuestFiles.ps1
++++ b/windows/policies/files/StrictGuestFiles.ps1
+@@ -1,17 +1,23 @@
+ ﻿# Кандидат для стенда. Вызывается под общей блокировкой смены режима.
+ # GuestFileDeny.ps1 и функции учёта состояния загружены доверенным runtime.
++function New-StrictPolicyViolation([string]$Message) {
++    $errorRecord = [InvalidOperationException]::new($Message)
++    $errorRecord.Data['GuestBlocked'] = $true
++    return $errorRecord
++}
++
+ function Get-StrictFileRoots([string]$VolumeId, [string[]]$DeniedPaths) {
+     $roots = @()
+     if ($VolumeId) { $roots += Get-ExamLabApprovedDataVolumeRoot $VolumeId }
+-    elseif (!$DeniedPaths.Count) { throw 'Пустая область файловой политики.' }
++    elseif (!$DeniedPaths.Count) { throw (New-StrictPolicyViolation 'Пустая область файловой политики.') }
+     foreach ($path in $DeniedPaths) {
+         if ($path -notmatch '^[a-z]:\\[^:*?"<>|/]+$' -or
+             $path.Substring(0,2) -ine $env:SystemDrive -or
+             $path -ine [IO.Path]::GetFullPath($path) -or $path -match '[. ](\\|$)|\\$') {
+-            throw "Ожидался канонический дополнительный путь на системном томе: $path"
++            throw (New-StrictPolicyViolation "Ожидался канонический дополнительный путь на системном томе: $path")
+         }
+         foreach ($other in $roots) {
+             if ($other -ieq $path -or $other.StartsWith($path+'\','OrdinalIgnoreCase') -or
+-                $path.StartsWith($other+'\','OrdinalIgnoreCase')) { throw 'Пересечение корней файловой политики.' }
++                $path.StartsWith($other+'\','OrdinalIgnoreCase')) { throw (New-StrictPolicyViolation 'Пересечение корней файловой политики.') }
+         }
+         $roots += $path
+@@ -21,11 +27,17 @@ function Get-StrictFileRoots([string]$VolumeId, [string[]]$DeniedPaths) {
+
+ function Initialize-StrictFileIdentity {
++    $source = [IO.File]::ReadAllBytes((Join-Path $PSScriptRoot 'native/ExamLabFileIdentity.cs'))
++    $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($source))
+     if (!('ExamLab.FileIdentity' -as [type])) {
+-        Add-Type -TypeDefinition ([IO.File]::ReadAllText((Join-Path $PSScriptRoot 'native/ExamLabFileIdentity.cs')))
++        Add-Type -TypeDefinition ([Text.Encoding]::UTF8.GetString($source))
++        $script:IdentitySource = $hash
++    }
++    if (!(Get-Variable IdentitySource -Scope Script -ErrorAction Ignore) -or $script:IdentitySource -cne $hash) {
++        throw 'Изменился исходник FileIdentity. Запустите новый процесс PowerShell.'
+     }
+ }
+
+ function Get-StrictFileIdentity([string]$Path) {
+-    Initialize-StrictFileIdentity
++    if (!('ExamLab.FileIdentity' -as [type])) { Initialize-StrictFileIdentity }
+     try { [ExamLab.FileIdentity]::Read($Path) }
+     catch { throw "Не получен идентификатор NTFS для ${Path}: $_" }
+@@ -35,7 +47,7 @@ function Get-StrictFileIdentity([string]$Path) {
+ # опередить унаследованное Deny, даже если наследование не отключено.
+ function Get-StrictFileCoverage($Acl, [string]$GuestSid, [bool]$Root, [string]$Path) {
+-    if (-not $Acl.AreAccessRulesCanonical -or
+-        $Acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -ceq $GuestSid) {
+-        throw "Неканоническая DACL или объект принадлежит текущему Guest: $Path"
++    $owner = $Acl.GetOwner([Security.Principal.SecurityIdentifier])
++    if (!$owner -or -not $Acl.AreAccessRulesCanonical -or ($GuestSid -and $owner.Value -ceq $GuestSid)) {
++        throw (New-StrictPolicyViolation "Неканоническая DACL или объект принадлежит текущему Guest: $Path")
+     }
+     $boundary = $Root -or $Acl.AreAccessRulesProtected
+@@ -45,5 +57,10 @@ function Get-StrictFileCoverage($Acl, [string]$GuestSid, [bool]$Root, [string]$P
+     $read = [Security.AccessControl.FileSystemRights]::ReadData -bor
+         [Security.AccessControl.FileSystemRights]::ExecuteFile
+-    foreach ($ace in $Acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])) {
++    $rules = $Acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])
++    $raw = [Security.AccessControl.RawSecurityDescriptor]::new($Acl.GetSecurityDescriptorBinaryForm(),0)
++    if (!$raw.DiscretionaryAcl -or $raw.DiscretionaryAcl.Count -ne $rules.Count) {
++        throw (New-StrictPolicyViolation "Неподдерживаемая DACL: $Path")
++    }
++    foreach ($ace in $rules) {
+         if ($ace.AccessControlType -eq 'Allow') {
+             if (-not $ace.IsInherited) { $boundary = $true }
+@@ -103,5 +120,5 @@ function Test-StrictRecycleMetadata([IO.FileSystemInfo]$Item, [string]$GuestSid,
+     }
+     $acl = Read-StrictTreeAcl $Item
+-    if (!$acl.AreAccessRulesCanonical) { throw "Неканоническая DACL корзины: $($Item.FullName)" }
++    if (!$acl.AreAccessRulesCanonical) { throw (New-StrictPolicyViolation "Неканоническая DACL корзины: $($Item.FullName)") }
+     if ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -cne $GuestSid) { return $false }
+     if ($OwnFolder) {
+@@ -146,7 +163,11 @@ function Test-StrictOfficeLink($Item, [string]$Root) {
+
+ # Сигнал посылает только первичная установка при фактическом продвижении.
+-function Update-StrictFileProgress($Pulse) {
+-    if ($Pulse -and $Pulse.Timer.ElapsedMilliseconds -ge 12000) {
+-        $null = & $Pulse.Action
++function Update-StrictFileProgress($Pulse, [switch]$Force) {
++    if ($Pulse -and $Pulse.Action -and ($Force -or $Pulse.Timer.ElapsedMilliseconds -ge 12000)) {
++        $message = if ($Pulse['Stage']) {
++            [ordered]@{stage=$Pulse.Stage; done=$Pulse.Done; total=$Pulse.Total
++                seconds=[long][math]::Floor($Pulse.Clock.Elapsed.TotalSeconds)}
++        }
++        $null = & $Pulse.Action $message
+         $Pulse.Timer.Restart()
+     }
+@@ -157,8 +178,11 @@ function Update-StrictFileProgress($Pulse) {
+ function Get-StrictFileTree([string[]]$Roots, [string]$GuestSid, [bool]$Verify=$false, $Pulse=$null) {
+     Initialize-StrictFileIdentity
+-    $guest = [Security.Principal.SecurityIdentifier]::new($GuestSid)
++    if (!$GuestSid -and $Verify) { throw 'Сверка требует SID Guest.' }
++    $guest = if ($GuestSid) { [Security.Principal.SecurityIdentifier]::new($GuestSid) }
+     $timer = [Diagnostics.Stopwatch]::StartNew()
+     $scanned = 0
+     foreach ($root in $Roots) {
++        $start = $timer.ElapsedMilliseconds
++        $before = $scanned
+         $bin = $root + '$RECYCLE.BIN'
+         $own = $bin + '\' + $GuestSid
+@@ -170,5 +194,8 @@ function Get-StrictFileTree([string[]]$Roots, [string]$GuestSid, [bool]$Verify=$
+             $metadata = $false
+             $scanned++
+-            if ($Pulse -and ($scanned % 1024) -eq 0) { Update-StrictFileProgress $Pulse }
++            if ($Pulse) {
++                $Pulse.Done = $scanned
++                if (($scanned % 512) -eq 0) { Update-StrictFileProgress $Pulse }
++            }
+             if ($GuestSid -and $root -match '^[a-z]:\\\z' -and ($item.FullName -ieq $bin -or $item.FullName -ieq $own)) {
+                 $ownFolder = $item.FullName -ieq $own
+@@ -182,5 +209,5 @@ function Get-StrictFileTree([string[]]$Roots, [string]$GuestSid, [bool]$Verify=$
+                 if ($item -isnot [IO.FileInfo] -or $item.FullName -ieq $root -or
+                     $root -notmatch '^C:\\Users\\(?!Public\z|Default\z)[^\\]+\z') {
+-                    throw "Обнаружена точка повторной обработки: $($item.FullName)"
++                    throw (New-StrictPolicyViolation "Обнаружена точка повторной обработки: $($item.FullName)")
+                 }
+                 $metadata = $true
+@@ -200,4 +227,9 @@ function Get-StrictFileTree([string[]]$Roots, [string]$GuestSid, [bool]$Verify=$
+             }
+         }
++        if ($Pulse -and $Pulse.Stage -eq 'scan') {
++            $Pulse.RootStats.Add([ordered]@{Root=$root; Objects=$scanned-$before
++                Targets=$Pulse.TargetCount; Milliseconds=$timer.ElapsedMilliseconds-$start})
++            $Pulse.TargetCount = 0
++        }
+     }
+     Write-Verbose "Проверено объектов: $scanned, время обхода и обработки: $($timer.ElapsedMilliseconds) мс."
+@@ -263,4 +295,5 @@ function Test-StrictGuestFiles([string]$GuestSid, [string]$VolumeId, [string[]]$
+             $path = $_.FullName
+             $acl = Read-StrictTreeAcl $_
++            if ($Pulse) { $Pulse.Path=$path; $Pulse.Acl=$acl }
+             $coverage = Get-StrictFileCoverage $acl $GuestSid ($path -in $roots) $path
+             if (-not $coverage.Covered) { throw "Нет действующего запрета: $path" }
+@@ -283,5 +316,5 @@ function Test-StrictGuestFiles([string]$GuestSid, [string]$VolumeId, [string[]]$
+ }
+
+-function Disable-StrictGuestFiles([string]$StatePath) {
++function Disable-StrictGuestFiles([string]$StatePath, $Pulse=$null) {
+     $script:CheckedFilePlan = $null
+     $ErrorActionPreference = 'Stop'
+@@ -289,4 +322,8 @@ function Disable-StrictGuestFiles([string]$StatePath) {
+     if (-not $record) { return }
+     $errors = @()
++    if ($Pulse) {
++        $Pulse.Stage='rollback'; $Pulse.Done=0; $Pulse.Total=$record.Entries.Count
++        try { Update-StrictFileProgress $Pulse -Force } catch { $Pulse.Action=$null }
++    }
+     # Сначала дочерние записи. При частичной очистке повторный normal идемпотентен.
+     for ($i=$record.Entries.Count-1; $i -ge 0; $i--) {
+@@ -305,5 +342,11 @@ function Disable-StrictGuestFiles([string]$StatePath) {
+                     throw "Изменена учтённая ACE: $path"
+                 }
++                $watch = [Diagnostics.Stopwatch]::StartNew()
+                 Remove-ExamLabGuestFileDeny $path $record.GuestSid
++                if ($Pulse) { Add-StrictTiming $Pulse $entry.Id $watch.ElapsedMilliseconds }
++            }
++            if ($Pulse) {
++                $Pulse.Done++
++                try { Update-StrictFileProgress $Pulse } catch { $Pulse.Action=$null }
+             }
+         } catch { $errors += $_.Exception.Message }
+@@ -318,18 +361,53 @@ function Assert-StrictFileGuest([scriptblock]$ValidateGuest) {
+ }
+
+-function Enable-StrictGuestFiles([string]$GuestSid, [string]$VolumeId, [string[]]$DeniedPaths,
+-    [string]$StatePath, [scriptblock]$ValidateGuest, [string]$SessionKey, [scriptblock]$Progress) {
+-    $ErrorActionPreference = 'Stop'
+-    Assert-StrictFileGuest $ValidateGuest
+-    if (Read-StrictFileState $StatePath) {
+-        if (Test-StrictGuestFiles $GuestSid $VolumeId $DeniedPaths $StatePath $SessionKey) { Assert-StrictFileGuest $ValidateGuest; return }
+-        throw 'Нужна очистка прежней файловой политики через normal.'
++function Get-StrictAclSummary($Acl) {
++    # SDDL сохраняет порядок, маски и наследование. Локально, с ограничением размера.
++    $sddl = $Acl.GetSecurityDescriptorSddlForm([Security.AccessControl.AccessControlSections]'Owner,Access')
++    @{Utc=[DateTime]::UtcNow.ToString('o'); Protected=$Acl.AreAccessRulesProtected
++      Hash=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($Acl.GetSecurityDescriptorBinaryForm()))
++      Sddl=$sddl.Substring(0,[math]::Min(4096,$sddl.Length))}
++}
++
++function Add-StrictTiming($Pulse, $Id, $Milliseconds) {
++    if ($Milliseconds -ge 1000 -and $Pulse.Timings.Count -lt 100) {
++        $Pulse.Timings.Add(@{Stage=$Pulse.Stage; Id=$Id; Milliseconds=$Milliseconds})
+     }
++}
++
++function Save-StrictFileEvidence($Pulse, $StatePath, [string]$VolumeId, [switch]$Mismatch) {
++    try {
++        $folder = [IO.Path]::GetDirectoryName($StatePath)
++        Assert-SafePath $folder
++        if ($Mismatch -and $Pulse.Failures.Count -lt 2) {
++            $path = $Pulse.Path
++            $sample = @{Stage=$Pulse.Stage; Path=$path; Utc=[DateTime]::UtcNow.ToString('o')}
++            if ($path) {
++                $sample.Target = $Pulse.Evidence[$path]
++                try { $sample.Id = Get-StrictFileIdentity $path } catch {}
++                if ($Pulse.Acl) { $sample.Actual = Get-StrictAclSummary $Pulse.Acl }
++            }
++            $Pulse.Failures.Add($sample)
++        }
++        $name = if ($Pulse.Failures.Count) { 'strict-mismatch.json' } else { 'strict-timings.json' }
++        $out = Join-Path $folder $name
++        if (Test-ExistingFile $out) { Assert-SafePath $out }
++        Write-ControllerJson $out @{Schema=1; Cycle=$Pulse.Cycle; Volume=$VolumeId; Timings=$Pulse.Timings
++            Failures=$Pulse.Failures; Objects=$Pulse.Objects; Targets=$Pulse.Targets; Verified=$Pulse.Verified}
++    } catch { Write-Warning 'Не удалось сохранить локальную диагностику файлов.' }
++}
++
++function New-StrictFilePulse([scriptblock]$Progress) {
++    @{Action=$Progress; Timer=[Diagnostics.Stopwatch]::StartNew(); Clock=[Diagnostics.Stopwatch]::StartNew()
++      Stage='scan'; Done=0; Total=0; TargetCount=0; Verified=$false; Path=$null; Acl=$null; Cycle=[guid]::NewGuid().ToString('N')
++      RootStats=[Collections.Generic.List[object]]::new(); Evidence=@{}
++      Timings=[Collections.Generic.List[object]]::new(); Failures=[Collections.Generic.List[object]]::new()}
++}
++
++function Get-StrictFilePlan([string]$VolumeId, [string[]]$DeniedPaths, $Pulse, [string]$GuestSid, [switch]$Preview) {
++    $ErrorActionPreference = 'Stop'
++    if ($Preview.IsPresent -eq [bool]$GuestSid) { throw 'Нужен SID Guest либо явный предварительный расчёт.' }
+     $roots = @(Get-StrictFileRoots $VolumeId $DeniedPaths)
+-    foreach ($root in $roots) { $null = Get-ExamLabGuestFileDenyRule $root $GuestSid }
+-    $pulse = if ($Progress) {
+-        $null = & $Progress
+-        @{ Action=$Progress; Timer=[Diagnostics.Stopwatch]::StartNew() }
+-    }
++    if (!$Preview) { foreach ($root in $roots) { $null = Get-ExamLabGuestFileDenyRule $root $GuestSid } }
++    Update-StrictFileProgress $Pulse -Force
+     $targets = [Collections.Generic.List[object]]::new()
+     $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+@@ -338,11 +416,48 @@ function Enable-StrictGuestFiles([string]$GuestSid, [string]$VolumeId, [string[]
+         $acl = Read-StrictTreeAcl $_
+         $coverage = Get-StrictFileCoverage $acl $GuestSid ($path -in $roots) $path
+-        if ($coverage.ExplicitDeny) { throw "Чужой явный запрет для Guest: $path" }
++        if ($coverage.ExplicitDeny) { throw (New-StrictPolicyViolation "Чужой явный запрет для Guest: $path") }
+         if ($coverage.Boundary) {
+             $id = Get-StrictFileIdentity $path
+-            if (-not $seen.Add([IO.Path]::GetPathRoot($path)+$id)) { throw "Повторная ссылка на объект: $path" }
++            if (-not $seen.Add([IO.Path]::GetPathRoot($path)+$id)) { throw (New-StrictPolicyViolation "Повторная ссылка на объект: $path") }
+             $targets.Add([ordered]@{Path=$path; Id=$id})
++            $Pulse.TargetCount++
++            if ($GuestSid) { $Pulse.Evidence[$path] = @{Id=$id; Plan=(Get-StrictAclSummary $acl)} }
+         }
+     }
++    $Pulse.Objects = $Pulse.Done
++    $Pulse.Targets = $targets.Count
++    $current = Get-ExamLabGuestPolicyPlan $GuestSid
++    if ($current.VolumeId -ine $VolumeId -or
++        (@(Get-StrictFileRoots $current.VolumeId $current.DeniedPaths) -join '|') -ine ($roots -join '|')) {
++        throw 'Область файловой политики изменилась во время расчёта.'
++    }
++    [pscustomobject]@{Roots=$roots; Targets=$targets}
++}
++
++function Get-StrictPreview($Policy) {
++    $pulse = New-StrictFilePulse
++    $plan = Get-StrictFilePlan $Policy.VolumeId $Policy.DeniedPaths $pulse -Preview
++    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
++    try {
++        [pscustomobject]@{Volume=$Policy.VolumeId; Roots=$pulse.RootStats; Objects=$pulse.Objects; Targets=$plan.Targets.Count
++            Context=$identity.User.Value; PowerShell=$PSVersionTable.PSVersion.ToString(); OS=[Environment]::OSVersion.VersionString
++            Deferred='Владелец и конфликты ACE для SID, профиль и корзина Guest, запись и сверка прав, запуск программ и сеть'}
++    } finally { $identity.Dispose() }
++}
++
++function Enable-StrictGuestFiles([string]$GuestSid, [string]$VolumeId, [string[]]$DeniedPaths,
++    [string]$StatePath, [scriptblock]$ValidateGuest, [string]$SessionKey, [scriptblock]$Progress) {
++    $ErrorActionPreference = 'Stop'
++    Assert-StrictFileGuest $ValidateGuest
++    if (Read-StrictFileState $StatePath) {
++        if (Test-StrictGuestFiles $GuestSid $VolumeId $DeniedPaths $StatePath $SessionKey) { Assert-StrictFileGuest $ValidateGuest; return }
++        throw 'Нужна очистка прежней файловой политики через normal.'
++    }
++    $pulse = New-StrictFilePulse $Progress
++    $plan = Get-StrictFilePlan $VolumeId $DeniedPaths $pulse $GuestSid
++    $roots = $plan.Roots
++    $targets = $plan.Targets
++    $pulse.Stage='apply'; $pulse.Done=0; $pulse.Total=$targets.Count
++    Update-StrictFileProgress $pulse -Force
+     $record = [ordered]@{Schema='GuestFileDeny-1'; GuestSid=$GuestSid; VolumeId=$VolumeId; Roots=$roots; Entries=@()}
+     if (!$VolumeId) { $record.Schema = 'GuestFileDeny-System-1' }
+@@ -352,4 +467,6 @@ function Enable-StrictGuestFiles([string]$GuestSid, [string]$VolumeId, [string[]
+             if ($pulse) { Update-StrictFileProgress $pulse }
+             $path = $entry.Path
++            $pulse.Path=$path; $pulse.Acl=$null
++            $evidence=$pulse.Evidence[$path]
+             $null = Get-ExamLabGuestFileDenyRule $path $GuestSid
+             if ((Get-StrictFileIdentity $path) -cne $entry.Id) { throw "Изменился объект: $path" }
+@@ -357,8 +474,17 @@ function Enable-StrictGuestFiles([string]$GuestSid, [string]$VolumeId, [string[]
+             $acl = Get-Acl -LiteralPath $path -ErrorAction Stop
+             if ((Get-StrictFileCoverage $acl $GuestSid $true $path).ExplicitDeny) { throw "Конфликт ACE: $path" }
++            $pulse.Acl=$acl
++            $evidence.BeforeWrite = Get-StrictAclSummary $acl
+             $record.Entries += $entry
+             Write-ControllerJson $StatePath $record
+             if ((Get-StrictFileIdentity $path) -cne $entry.Id) { throw "Подмена объекта: $path" }
++            $evidence.Journaled=$true
++            $watch=[Diagnostics.Stopwatch]::StartNew()
+             Add-ExamLabGuestFileDeny $path $GuestSid
++            Add-StrictTiming $pulse $entry.Id $watch.ElapsedMilliseconds
++            if ((Get-StrictFileIdentity $path) -cne $entry.Id) { throw "Подмена объекта: $path" }
++            $pulse.Acl=Get-Acl -LiteralPath $path -ErrorAction Stop
++            $evidence.Written=Get-StrictAclSummary $pulse.Acl
++            $pulse.Done++
+         }
+         # Один повтор чтения без записи ACL. При ошибке кэш сброшен, поэтому
+@@ -369,4 +495,7 @@ function Enable-StrictGuestFiles([string]$GuestSid, [string]$VolumeId, [string[]
+             Assert-StrictFileGuest $ValidateGuest
+             try {
++                $pulse.Stage=if ($attempt) { 'retry' } else { 'verify' }
++                $pulse.Done=0; $pulse.Total=$pulse.Objects; $pulse.Path=$pulse.Acl=$null
++                Update-StrictFileProgress $pulse -Force
+                 $matched = Test-StrictGuestFiles $GuestSid $VolumeId $DeniedPaths $StatePath $SessionKey -RequireMatch -Pulse $pulse
+                 if ($matched -isnot [bool] -or !$matched) { throw 'Не получено подтверждение файловой политики.' }
+@@ -374,4 +503,5 @@ function Enable-StrictGuestFiles([string]$GuestSid, [string]$VolumeId, [string[]
+             } catch {
+                 if ($_.Exception.Data['FilePollFailure']) { throw }
++                Save-StrictFileEvidence $pulse $StatePath $VolumeId -Mismatch
+                 if ($attempt) { throw "Сверка файловой политики Guest не прошла дважды. Первая проверка: $initial. Повтор: $($_.Exception.Message)" }
+                 $initial = $_.Exception.Message
+@@ -380,6 +510,12 @@ function Enable-StrictGuestFiles([string]$GuestSid, [string]$VolumeId, [string[]
+         }
+         Assert-StrictFileGuest $ValidateGuest
++        $pulse.Verified=$true
++        Save-StrictFileEvidence $pulse $StatePath $VolumeId
+     } catch {
+-        Disable-StrictGuestFiles $StatePath
++        if (!$pulse.Failures.Count -and !$_.Exception.Data['FilePollFailure']) {
++            Save-StrictFileEvidence $pulse $StatePath $VolumeId -Mismatch
++        }
++        try { Disable-StrictGuestFiles $StatePath $pulse }
++        finally { Save-StrictFileEvidence $pulse $StatePath $VolumeId }
+         throw
+     }
+diff --git a/windows/policies/files/native/ExamLabFileIdentity.cs b/windows/policies/files/native/ExamLabFileIdentity.cs
+index 36091c9..b9a9efa 100644
+--- a/windows/policies/files/native/ExamLabFileIdentity.cs
++++ b/windows/policies/files/native/ExamLabFileIdentity.cs
+@@ -84,4 +84,10 @@ namespace ExamLab {
+                 !(acl.GetOwner(typeof(SecurityIdentifier)) is SecurityIdentifier owner) || owner.Equals(guest))
+                 return false;
++            // Не полагаемся только на проекцию .NET FileSystemAccessRule.
++            // Даже нестандартная явная ACE требует полного разбора.
++            var raw = new RawSecurityDescriptor(acl.GetSecurityDescriptorBinaryForm(), 0);
++            if (raw.DiscretionaryAcl == null) return false;
++            foreach (GenericAce ace in raw.DiscretionaryAcl)
++                if ((ace.AceFlags & AceFlags.Inherited) == 0) return false;
+             const FileSystemRights rights = FileSystemRights.ReadData | FileSystemRights.ExecuteFile;
+             bool allowed = false, covered = false;
+diff --git a/windows/runtime/modules/Accounts.ps1 b/windows/runtime/modules/Accounts.ps1
+index a41531c..b58c10a 100644
+--- a/windows/runtime/modules/Accounts.ps1
++++ b/windows/runtime/modules/Accounts.ps1
+@@ -110,6 +110,8 @@ function Test-ExamLabInactiveGuestAccount($Account) {
+ }
+
+-function Test-ExamLabInactiveGuestEvidence($Account, [object[]]$Profiles, [int]$CreationCount) {
+-    if ($CreationCount -ne 1 -or $Profiles.Count -ne 1) { return $false }
++function Test-ExamLabInactiveGuestEvidence($Account, [object[]]$Profiles, [int]$CreationCount, [switch]$RemovalConfirmed) {
++    if ($CreationCount -ne 1 -or !(Test-ExamLabInactiveGuestAccount $Account)) { return $false }
++    if ($Profiles.Count -eq 0) { return $RemovalConfirmed.IsPresent }
++    if ($Profiles.Count -ne 1) { return $false }
+     $profile = $Profiles[0]
+     $loaded = $profile.PSObject.Properties['Loaded']
+@@ -119,4 +121,37 @@ function Test-ExamLabInactiveGuestEvidence($Account, [object[]]$Profiles, [int]$
+ }
+
++# Ноль профилей допустим только после отдельной проверки следов очистки.
++function Test-ExamLabProfileRegistryEmpty([string]$sid) {
++    $list = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList')
++    if (!$list) { return $false }
++    try {
++        $names = $list.GetSubKeyNames()
++        if ($sid -in $names -or $names -like "$sid.*") { return $false }
++    } finally { $list.Dispose() }
++    $hives = [Microsoft.Win32.Registry]::Users.GetSubKeyNames()
++    if ($sid -in $hives -or $hives -like "${sid}_*") { return $false }
++    return $true
++}
++
++function Test-ExamLabProfileRemoved($Account, $Creation) {
++    $sid = $Account.SID.Value
++    if (!(Test-ExamLabInactiveGuestAccount $Account) -or !$Creation.RecordId) { return $false }
++    $filter = "*[System[Provider[@Name='Microsoft-Windows-Security-Auditing'] and EventID=4725] and " +
++        "EventData[Data[@Name='TargetSid']='$sid' and Data[@Name='TargetUserName']='$($Account.Name)' and Data[@Name='SubjectUserSid']='S-1-5-18']]"
++    $disabled = @(Get-WinEvent -LogName Security -FilterXPath $filter -MaxEvents 2 -ErrorAction Stop)
++    if ($disabled.Count -ne 1 -or $disabled[0].RecordId -le $Creation.RecordId) { return $false }
++    if (!(Test-ExamLabProfileRegistryEmpty $sid)) { return $false }
++    $groups = @(Get-LocalGroup -ErrorAction Stop)
++    if (!$groups.Count) { return $false }
++    foreach ($group in $groups) {
++        if ($group.SID.Value -in 'S-1-5-32-545','S-1-5-32-546') { continue }
++        foreach ($member in Get-LocalGroupMember -Group $group -ErrorAction Stop) {
++            if ($member.SID.Value -ceq $sid) { return $false }
++        }
++    }
++    $live = Get-LocalUser -SID $Account.SID -ErrorAction Stop
++    return ($live.Name -ceq $Account.Name -and $live.SID.Value -ceq $sid -and (Test-ExamLabInactiveGuestAccount $live))
++}
++
+ function Test-ExamLabElevatedNonSystemAdministrator {
+     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+@@ -159,5 +194,8 @@ function Get-ExamLabGuestRosterEvidence([object[]]$LocalAccounts, [object[]]$Ord
+                     $profiles = @($profileSnapshot | Where-Object SID -ceq $sid)
+                     $creations = @(Get-ExamLabGuestCreationEvent $sid $account.Name 2)
+-                    if (Test-ExamLabInactiveGuestEvidence $account $profiles $creations.Count) { $sid }
++                    $removed = !$profiles.Count -and $creations.Count -eq 1 -and
++                        (Test-ExamLabProfileRemoved $account $creations[0]) -and
++                        (Test-ControllerNoGuestSession $ObservedGuest $observedName)
++                    if (Test-ExamLabInactiveGuestEvidence $account $profiles $creations.Count -RemovalConfirmed:$removed) { $sid }
+                 })
+             }
+diff --git a/windows/runtime/modules/Context.ps1 b/windows/runtime/modules/Context.ps1
+index e8dbf95..46c92e9 100644
+--- a/windows/runtime/modules/Context.ps1
++++ b/windows/runtime/modules/Context.ps1
+@@ -103,15 +103,117 @@ function Get-ComponentStatus {
+ }
+
+-function Test-SharedPCTarget {
+-    param($Shared)
+-    if ($Shared.State -ne 'Observed') { return $false }
++function Test-SharedPCTarget($Shared,[switch]$Legacy) {
++    if ($Shared.State -cne 'Observed' -or $Shared.Count -ne 1) { return $false }
+     $i=$Shared.Instance
+-    return ($i.EnableSharedPCMode -eq $true -and $i.EnableAccountManager -eq $true -and
+-        [int]$i.AccountModel -eq 2 -and $null -ne $i.DeletionPolicy -and [int]$i.DeletionPolicy -eq 0 -and
+-        $i.SetEduPolicies -eq $false -and $i.SetPowerPolicies -eq $false -and $i.RestrictLocalStorage -eq $false)
++    foreach ($field in 'EnableSharedPCMode','EnableAccountManager','SetEduPolicies','SetPowerPolicies','RestrictLocalStorage') {
++        if ($i.$field -isnot [bool]) { return $false }
++    }
++    foreach ($field in 'AccountModel','DeletionPolicy') {
++        if ($i.$field -isnot [int] -and $i.$field -isnot [uint32]) { return $false }
++    }
++    return ($i.EnableSharedPCMode -eq $Legacy.IsPresent -and $i.EnableAccountManager -and
++        $i.AccountModel -eq 2 -and $i.DeletionPolicy -eq 0 -and
++        !$i.SetEduPolicies -and !$i.SetPowerPolicies -and !$i.RestrictLocalStorage)
++}
++
++function Get-ExamLabAccountModeOwner($Record) {
++    $expected=@{AccountModel=2; DeletionPolicy=0; EnableAccountManager=$true
++        SetEduPolicies=$false; SetPowerPolicies=$false; RestrictLocalStorage=$false; EnableSharedPCMode=$false}
++    foreach ($field in $expected.Keys) {
++        $entry=$Record.Values.PSObject.Properties["SharedPC.$field"]
++        if (!$entry -or $entry.Value.Before.Present -isnot [bool] -or $entry.Value.Before.Present -or
++            $entry.Value.Applied.Present -isnot [bool] -or !$entry.Value.Applied.Present) { throw 'Не подтверждено владение Shared PC.' }
++        $value=$entry.Value.Applied.Value
++        if ($field -eq 'EnableSharedPCMode' -and $value -is [bool]) { continue }
++        if (($value | ConvertTo-Json -Compress) -cne ($expected[$field] | ConvertTo-Json -Compress)) {
++            throw "Конфликт владения Shared PC ($field)."
++        }
++    }
++    if ($Record.Values.'SharedPC.EnableSharedPCMode'.Applied.Value) { return 'Legacy' }
++    'AccountManager'
++}
++
++function Get-ExamLabProfileEvidence($Accounts) {
++    $profiles=@(Get-CimInstance Win32_UserProfile -OperationTimeoutSec 20 -ErrorAction Stop)
++    foreach ($account in $Accounts) {
++        $match=@($profiles | Where-Object SID -ceq $account.Sid)
++        if ($match.Count -gt 1) { throw 'Дублируется профиль обычного пользователя.' }
++        if ($match.Count) {
++            $path=$match[0].LocalPath
++            if ($match[0].Special -or !$path -or !(Test-Path -LiteralPath (Join-Path $path 'NTUSER.DAT') -PathType Leaf -ErrorAction Stop)) {
++                throw 'Не подтверждён профиль обычного пользователя.'
++            }
++            [pscustomobject]@{Sid=$account.Sid;Path=$path}
++        }
++    }
++}
++
++function Get-ExamLabHiddenUsers {
++    $list=[Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon\SpecialAccounts\UserList')
++    if (!$list) { return }
++    try {
++        foreach ($name in $list.GetValueNames()) {
++            if ($list.GetValueKind($name) -ne 'DWord' -or $list.GetValue($name) -ne 1) { $name }
++        }
++    } finally { $list.Dispose() }
++}
++
++function Get-ExamLabEnabledUsers($Accounts) {
++    foreach ($account in $Accounts) {
++        $user=Get-LocalUser -SID $account.Sid -ErrorAction Stop
++        if ($user.Name -cne $account.Name -or $user.Enabled -isnot [bool]) { throw 'Изменена локальная учётная запись.' }
++        "$($account.Sid)=$($user.Enabled)"
++    }
++}
++
++function Assert-ExamLabProfileEvidence($Baseline,$Accounts) {
++    $enabled=@(Get-ExamLabEnabledUsers $Accounts)
++    if (!$enabled.Count -or (Compare-Object @($Baseline.Enabled) $enabled)) { throw 'Изменена доступность обычной учётной записи.' }
++    $current=@(Get-ExamLabProfileEvidence $Accounts)
++    foreach ($previous in $Baseline.Profiles) {
++        if (@($current | Where-Object { $_.Sid -ceq $previous.Sid -and $_.Path -ieq $previous.Path }).Count -ne 1) {
++            throw 'Изменился профиль обычного пользователя.'
++        }
++    }
++    $hidden=@(Get-ExamLabHiddenUsers)
++    if ($hidden.Count -ne @($Baseline.Hidden).Count) { throw 'Изменено число скрытых пользователей.' }
++    foreach ($name in $Baseline.Hidden) {
++        if ($name -notin $hidden) { throw 'Изменён список скрытых пользователей.' }
++    }
++}
++
++function Get-ExamLabAccountService([switch]$Start) {
++    $service=Get-Service -Name shpamsvc -ErrorAction Stop
++    if ($service.StartType -eq 'Disabled') { return 'Disabled' }
++    if ($Start -and $service.Status -in 'Stopped','StartPending') {
++        if ($service.Status -eq 'Stopped') { Start-Service -Name shpamsvc -ErrorAction Stop }
++        (Get-Service -Name shpamsvc -ErrorAction Stop).WaitForStatus('Running',[TimeSpan]::FromSeconds(15))
++        $service=Get-Service -Name shpamsvc -ErrorAction Stop
++    }
++    [string]$service.Status
++}
++
++function Get-ExamLabAccountReadiness($Accounts,[switch]$Start) {
++    try {
++        $path=Join-Path $script:DataRoot 'settings-owned.json'
++        Assert-SafePath $path
++        $settings=[IO.File]::ReadAllText($path) | ConvertFrom-Json -DateKind String
++        if ($settings.Schema -ne 1 -or (Get-ExamLabAccountModeOwner $settings) -cne 'AccountManager' -or
++            !$settings.PSObject.Properties['AccountMode']) { return 'Migration' }
++        $baseline=$settings.AccountMode
++        Assert-ExamLabProfileEvidence $baseline $Accounts
++        if ($baseline.ChangedBoot -and $baseline.ChangedBoot -eq (Get-ExamLabBootKey)) { return 'Restart' }
++        Get-ExamLabAccountService -Start:$Start
++    } catch { 'Unknown' }
++}
++
++function Get-ExamLabBootKey {
++    $event=Get-WinEvent -FilterHashtable @{LogName='System'; ProviderName='Microsoft-Windows-Kernel-General'; Id=12} -MaxEvents 1 -ErrorAction Stop
++    if (!$event.RecordId -or !$event.TimeCreated) { throw 'Не установлена загрузка Windows.' }
++    "$($event.RecordId)-$($event.TimeCreated.ToUniversalTime().Ticks)"
+ }
+
+ function Test-SharedPCGuestRosterReady($Shared, [switch]$AllowRecordedPreparation) {
+-    if (Test-SharedPCTarget $Shared) { return $true }
++    if ((Test-SharedPCTarget $Shared) -or (Test-SharedPCTarget $Shared -Legacy)) { return $true }
+     # Закрытый SYSTEM-раздел WMI Bridge отвечает повышенному администратору
+     # отказом доступа или пустым успешным результатом.
+@@ -159,4 +261,7 @@ function Get-Status {
+     $configured=(Test-SharedPCTarget $shared) -and @($exemptions | Where-Object {-not $_.Exempt}).Count -eq 0
+     [pscustomobject]@{
++        AccountManager=if ($configured -and !$Context.IdentityUnconfirmed) {
++            Get-ExamLabAccountReadiness $Context.Config.OrdinaryAccounts
++        } else { 'Unconfirmed' }
+         Prepared=($null -ne $Context.Metadata -and $Context.Metadata.Prepared -and $configured)
+         LastCompletedMode=if ($Context.Metadata) { $Context.Metadata.LastCompletedMode } else { $null }
+diff --git a/windows/runtime/modules/Loop.ps1 b/windows/runtime/modules/Loop.ps1
+index 9726d1e..e5ea20c 100644
+--- a/windows/runtime/modules/Loop.ps1
++++ b/windows/runtime/modules/Loop.ps1
+@@ -18,9 +18,53 @@ function Invoke-ExamLabBootNormal([string]$BootUtc) {
+         ($normal.EffectiveMode -cne 'normal' -and -not $readbackPending) -or
+         $normal.Normal.Collection.Errors.Count -or $normal.Normal.AutoLogon -cnotin @('NotPending','Restored')) {
+-        throw 'Восстановление normal при загрузке не подтверждено.'
++        $failure = [InvalidOperationException]::new('Восстановление normal при загрузке не подтверждено.')
++        if ($normal.IdentityUnconfirmed -and $normal.PSObject.Properties['UnlistedAccounts'] -and
++            @($normal.UnlistedAccounts | Where-Object Name -CMatch $script:SharedPcGuestName).Count) {
++            $failure.Data['PreviousGuest'] = $true
++        }
++        throw $failure
++    }
++    if ($normal.PSObject.Properties['AccountManager']) {
++        $manager=Get-ExamLabAccountReadiness $normal.OrdinaryAccounts -Start
++        if ($manager -cne 'Running') {
++            $problem=[InvalidOperationException]::new("Состояние службы очистки Guest: $manager")
++            $problem.Data['AccountManager']=$manager
++            throw $problem
++        }
+     }
+     Write-ControllerJson $path ([ordered]@{ BootUtc=$BootUtc; Completed=$true })
+ }
+
++# Самостоятельная попытка связи после локального normal. Не читаем старое
++# назначение, не исполняем ответ и не записываем маркер успешной загрузки.
++function Send-ExamLabRecoveryStatus($BootUtc, $Failure) {
++    $now = Get-ControllerUtc
++    $reason = if ($Failure.Data['PreviousGuest']) { 'previous-guest' }
++        elseif ($Failure.Data['AccountManager'] -ceq 'Restart') { 'account-restart' }
++        elseif ($Failure.Data['AccountManager']) { 'account-manager' }
++        else { 'boot-normal-pending' }
++    $health = [ordered]@{
++        BootUtc=$BootUtc; FirstAttemptUtc=$now; LastAttemptUtc=$now
++        FirstValidContactUtc=$null; LastValidContactUtc=$null; Status='LocalError'; Reason=$reason
++        ActionDetail=$Failure.Message; Readiness=$null; GuestObservation=$null; LtiStatus=$null
++    }
++    $client = $null
++    try {
++        Assert-SafePath $script:ControllerConfigurationFile
++        $config = Read-ControllerConfiguration $script:ControllerConfigurationFile
++        $client = New-ExamLabHttpClient
++        $report = @{
++            installation=$null; guestState=$null; alert=$null
++            support=@{computerName=$env:COMPUTERNAME; autoLogon='unknown'; console='unknown'
++                recovery=@{bootUtc=$BootUtc; observedUtc=$now; reason=$reason}}
++        }
++        $null = Invoke-ControllerRequest $client $config $null $null -ClientReport $report -ResponseEnvelope
++        $health.FirstValidContactUtc = $health.LastValidContactUtc = Get-ControllerUtc
++    } catch { $health.Status='Unavailable' }
++    finally { if ($client) { $client.Dispose() } }
++    if (Test-ExistingFile $script:ControllerHealthFile) { Assert-SafePath $script:ControllerHealthFile }
++    Write-ControllerJson $script:ControllerHealthFile $health
++}
++
+ function Invoke-ExamLabControllerLoop {
+     Assert-Host
+@@ -37,4 +81,6 @@ function Invoke-ExamLabControllerLoop {
+         catch {
+             Write-Warning ('Локальный normal при загрузке будет повторён: ' + $_.Exception.Message)
++            try { Send-ExamLabRecoveryStatus $bootUtc $_.Exception }
++            catch { Write-Warning 'Отчёт восстановления недоступен.' }
+             Start-Sleep -Milliseconds 15000
+         }
+@@ -79,5 +125,6 @@ function Invoke-ExamLabControllerLoop {
+                 $health.Status='LocalError'; $health.Reason='boot-normal-pending'
+                 $health.ActionDetail=$_.Exception.Message
+-                Write-ControllerJson $script:ControllerHealthFile $health
++                try { Send-ExamLabRecoveryStatus $bootUtc $_.Exception }
++                catch { Write-Warning 'Отчёт восстановления недоступен.' }
+                 Start-Sleep -Milliseconds 15000
+                 continue
+diff --git a/windows/runtime/modules/Mode.ps1 b/windows/runtime/modules/Mode.ps1
+index 937156c..6d0f712 100644
+--- a/windows/runtime/modules/Mode.ps1
++++ b/windows/runtime/modules/Mode.ps1
+@@ -132,5 +132,5 @@ function Invoke-ExamLabNormalUnderLock {
+         Usb=$usb; Network=$net
+         EffectiveReadbackPending=$true
+-        Reason='Сняты только собственные source entries; USB effective readback требует входа пользователя. SharedPC не выключается.'
++        Reason='Сняты только собственные source entries; USB effective readback требует входа пользователя. Управление учётными записями сохраняется.'
+     })
+     return $status
+@@ -173,5 +173,5 @@ function Invoke-ExamLabControllerPolicyProbe {
+         $registration = Read-ControllerConfiguration $script:ControllerConfigurationFile
+         $url = [Uri]$registration.url
+-        if (-not $status.Prepared -or -not $endpoint -or -not $endpoint.Value -or
++        if (-not $status.Prepared -or $status.AccountManager -cne 'Running' -or -not $endpoint -or -not $endpoint.Value -or
+             $endpoint.Value.IP -cne $url.Host -or $endpoint.Value.Port -ne $url.Port) {
+             throw 'Проба требует подтверждённой Shared PC и одинакового сетевого и регистрационного адреса контроллера.'
+diff --git a/windows/runtime/modules/Observation.ps1 b/windows/runtime/modules/Observation.ps1
+index a00439a..fb92a53 100644
+--- a/windows/runtime/modules/Observation.ps1
++++ b/windows/runtime/modules/Observation.ps1
+@@ -39,5 +39,5 @@ function Get-ExamLabControllerPolicyReadback($Guest) {
+     $status = Get-Status $context
+     $usb = $status.Components.Usb
+-    if ($status.Prepared -and $usb.State -ceq 'Applied' -and $usb.OwnSourceEntries -eq 1 -and
++    if ($status.Prepared -and $status.AccountManager -ceq 'Running' -and $usb.State -ceq 'Applied' -and $usb.OwnSourceEntries -eq 1 -and
+         $usb.MetadataRevisionMatches -and -not $status.Conflicts.Count -and $status.Components.Network.EffectiveApplied) {
+         $context | Add-Member -NotePropertyName NetworkReadback -NotePropertyValue $status.Components.Network -Force
+@@ -112,5 +112,5 @@ function Confirm-StrictObservation($Assignment, $Guest, $FilePoll) {
+ # Пока идёт первичная установка ACL, сообщаем только об отсутствии допуска.
+ # Результат исходного применения машинных политик не становится свежее.
+-function Invoke-ExamLabFileProgress($Poll, $Guest) {
++function Invoke-ExamLabFileProgress($Poll, $Guest, $Counters=$null) {
+     $snapshot = $Poll.Snapshot
+     if (!(Test-ControllerActiveExam $snapshot) -or $snapshot.Assignment.revision -ne $Guest.Revision -or
+@@ -129,5 +129,14 @@ function Invoke-ExamLabFileProgress($Poll, $Guest) {
+         throw 'Сеанс Guest для отчёта о проверке файлов не подтверждён.'
+     }
+-    $reply = Invoke-ControllerRequest $Poll.Client $Poll.Configuration $snapshot.Result $r -ClientReport $report -ResponseEnvelope
++    if ($Counters) { $report.support | Add-Member -NotePropertyName fileProgress -NotePropertyValue $Counters }
++    try {
++        $reply = Invoke-ControllerRequest $Poll.Client $Poll.Configuration $snapshot.Result $r -ClientReport $report -ResponseEnvelope
++    } catch {
++        # Потеря промежуточного сообщения не отменяет локальный план.
++        # Обычный опрос с актуальной ревизией нужен до выдачи LTI.
++        if ($_.Exception.Message -cnotin 'controller-unreachable','http-502','http-503','http-504') { throw }
++        Write-Warning 'Нет ответа на промежуточный отчёт о проверке файлов.'
++        return
++    }
+     if ((Compare-ControllerAssignment $reply.Assignment $snapshot.Assignment) -cne 'repeat' -or
+         $reply.AssignmentBootUtc -cne $Guest.BootUtc) {
+@@ -159,5 +168,8 @@ function Get-ExamLabControllerObservation($Configuration, $Snapshot, [DateTime]$
+         }
+
+-        if (-not (Test-ExamLabControllerPolicyProbeEnabled)) { return $observation }
++        if (-not (Test-ExamLabControllerPolicyProbeEnabled)) {
++            if (Test-ControllerNoGuestSession) { Clear-ExamLabExitedGuest $BootUtc }
++            return $observation
++        }
+         $guest = $null
+         try {
+@@ -169,5 +181,5 @@ function Get-ExamLabControllerObservation($Configuration, $Snapshot, [DateTime]$
+             try {
+                 $browserGuest=[pscustomobject]@{
+-                    GuestSid=$guest.Sid;SessionId=$guest.SessionId;AuthenticationId=$guest.AuthenticationId
++                    DeviceId=$Configuration.deviceId;GuestSid=$guest.Sid;SessionId=$guest.SessionId;AuthenticationId=$guest.AuthenticationId
+                     GuestSessionId=(Get-ControllerGuestSessionId $Configuration.token $BootUtc $guest)
+                     BootUtc=$BootUtc;ExamId=$state.Assignment.examId;Revision=$state.Assignment.revision
+@@ -178,4 +190,5 @@ function Get-ExamLabControllerObservation($Configuration, $Snapshot, [DateTime]$
+                     return $observation
+                 }
++                Confirm-ExamLabGuestProofOwner $browserGuest
+                 try { Confirm-StrictObservation $state.Assignment $browserGuest $FilePoll }
+                 catch { $observation.GuestObservation='StrictGuestNotReady'; Write-Warning $_.Exception.Message; return $observation }
+@@ -185,4 +198,8 @@ function Get-ExamLabControllerObservation($Configuration, $Snapshot, [DateTime]$
+             } catch { $observation.GuestObservation='GuestBrowserPolicyUnavailable';return $observation }
+         }
++        if (!$guest) {
++            try { Clear-ExamLabExitedGuest $BootUtc }
++            catch { $observation.GuestObservation='GuestCleanupPending'; Write-Warning $_.Exception.Message; return $observation }
++        }
+         $context = Get-ExamLabControllerPolicyReadback $guest
+         if (-not $context) { return $observation }
+@@ -235,4 +252,5 @@ function Get-ExamLabControllerObservation($Configuration, $Snapshot, [DateTime]$
+             }
+         }
++        if (!$guestSessionId -and ($guest -or !(Test-ControllerNoGuestSession))) { return $observation }
+         $observed = Get-ControllerUtc
+         if ([StringComparer]::Ordinal.Compare($observed, $BootUtc) -lt 0) { return $observation }
+@@ -257,4 +275,41 @@ function Get-ExamLabControllerObservation($Configuration, $Snapshot, [DateTime]$
+ }
+
++function Clear-ExamLabExitedGuest([string]$BootUtc) {
++    $ErrorActionPreference='Stop'
++    if (!(Test-ControllerNoGuestSession)) { throw 'Выход Guest не подтверждён.' }
++    $failures=@()
++    try { Clear-StrictGuest } catch { $failures += $_.Exception.Message }
++    try { Clear-ExamLabGuestBrowserPolicies -All | Out-Null } catch { $failures += $_.Exception.Message }
++    if ($script:LtiClientLoaded) { Clear-ExamLabLtiProofsUnderLock $BootUtc -GuestAbsent }
++    if (Get-ChildItem -LiteralPath $script:DataRoot -Filter 'lti-proof-*.json' -Force) {
++        $failures += 'Осталась запись сертификата Guest.'
++    }
++    if ($failures.Count) { throw ($failures -join ' | ') }
++    if (!(Test-ControllerNoGuestSession)) { throw 'Изменился сеанс Guest.' }
++}
++
++function Confirm-ExamLabGuestProofOwner($Guest) {
++    $ErrorActionPreference='Stop'
++    if ($script:LtiClientLoaded) { Clear-ExamLabLtiProofsUnderLock $Guest.BootUtc $Guest }
++    foreach ($file in Get-ChildItem -LiteralPath $script:DataRoot -Filter 'lti-proof-*.json' -Force) {
++        if (!$script:LtiClientLoaded -or !(Test-ExamLabLtiProofOwner (Read-ExamLabLtiProof $file.FullName) $Guest)) {
++            throw 'Не подтверждена очистка сертификата прежнего Guest.'
++        }
++    }
++}
++
++function Clear-PreviousStrictGuest($Candidate) {
++    # Выход и новый вход могли произойти между двумя опросами.
++    $files = Read-StrictFileState (Join-Path $script:DataRoot 'strict-files.json')
++    $apps = Read-StrictAppsState (Join-Path $script:DataRoot 'strict-apps.json')
++    $owners = @($files,$apps | Where-Object { $_ } | ForEach-Object { $_.GuestSid } | Sort-Object -Unique)
++    if (!$owners.Count -or ($owners.Count -eq 1 -and $owners[0] -ceq $Candidate.Logon.Sid)) { return }
++    if ($owners.Count -ne 1 -or !$owners[0] -or !(Test-ControllerNoGuestSession $Candidate.Logon $Candidate.Name)) {
++        throw 'Не подтверждён выход прежнего Guest.'
++    }
++    Clear-StrictGuest
++    if (!(Test-ControllerNoGuestSession $Candidate.Logon $Candidate.Name)) { throw 'Изменился вход Guest.' }
++}
++
+ function Update-ExamLabGuestBrowserPolicy($Configuration, $Snapshot, [DateTime]$Boot, [string]$BootUtc) {
+     if (-not (Test-ControllerActiveExam $Snapshot)) { return }
+@@ -264,6 +319,9 @@ function Update-ExamLabGuestBrowserPolicy($Configuration, $Snapshot, [DateTime]$
+         $state=Read-ControllerState $script:ControllerStateFile $Configuration.deviceId
+         if ($state.LocalGeneration -cne $Snapshot.LocalGeneration -or -not (Test-ControllerActiveExam $state)) { return }
+-        $guest=(Get-ExamLabActiveGuest $Boot).Logon
++        $candidate=Get-ExamLabActiveGuest $Boot
++        $guest=$candidate.Logon
+         if ($guest) {
++            $context=Read-Context -ObservedGuest $guest
++            if (Test-StrictAssignment $state.Assignment) { Clear-PreviousStrictGuest $candidate }
+             $browserGuest=[pscustomobject]@{GuestSid=$guest.Sid
+                 SessionId=$guest.SessionId;GuestSessionId=(Get-ControllerGuestSessionId $Configuration.token $BootUtc $guest)
+@@ -273,8 +331,7 @@ function Update-ExamLabGuestBrowserPolicy($Configuration, $Snapshot, [DateTime]$
+                 catch { Write-Warning "Экран подготовки недоступен: $_" }
+             }
+-            $context=Read-Context -ObservedGuest $guest
+             Clear-ExamLabGuestBrowserPolicies $browserGuest | Out-Null
+             $null=Set-ExamLabGuestBrowserPolicy $browserGuest $context.Config.Network
+-        } elseif (Test-ControllerNoGuestSession) { Clear-StrictGuest; Clear-ExamLabGuestBrowserPolicies | Out-Null }
++        }
+     } finally { $lock.Dispose() }
+ }
+diff --git a/windows/runtime/modules/Preparation.ps1 b/windows/runtime/modules/Preparation.ps1
+index 7f81807..2cf0ed5 100644
+--- a/windows/runtime/modules/Preparation.ps1
++++ b/windows/runtime/modules/Preparation.ps1
+@@ -42,6 +42,7 @@ function Get-PreparationContext([scriptblock]$Trace) {
+     if ($status.Conflicts.Count) { throw ($status.Conflicts -join '; ') }
+     if ($context.Metadata -and $context.Metadata.Prepared) {
+-        if (-not $status.Prepared) { throw 'Permanent SharedPC/exemptions изменены; чужие настройки не исправляются.' }
+-        return [pscustomobject]@{Context=$context; Status=$status; Shared=$null; AlreadyPrepared=$true}
++        if ((!$status.Prepared -and !(Test-SharedPCTarget $shared -Legacy)) -or
++            @($status.OrdinaryAccounts | Where-Object { !$_.Exempt }).Count) { throw 'Permanent SharedPC/exemptions изменены; чужие настройки не исправляются.' }
++        return [pscustomobject]@{Context=$context; Status=$status; Shared=$shared; AlreadyPrepared=$true}
+     }
+     & $Trace 'checking local Administrators and loaded profiles'
+@@ -108,4 +109,48 @@ function Get-PreparationContext([scriptblock]$Trace) {
+ }
+
++function Initialize-ExamLabProfileEvidence($record,$Context) {
++    if (!$record.PSObject.Properties['AccountMode']) {
++        $baseline=[pscustomobject]@{Profiles=@(Get-ExamLabProfileEvidence $Context.Config.OrdinaryAccounts)
++            Enabled=@(Get-ExamLabEnabledUsers $Context.Config.OrdinaryAccounts)
++            Hidden=@(Get-ExamLabHiddenUsers); ChangedBoot=$null}
++        $record | Add-Member -NotePropertyName AccountMode -NotePropertyValue $baseline
++    }
++    Assert-ExamLabProfileEvidence $record.AccountMode $Context.Config.OrdinaryAccounts
++}
++
++# Только SYSTEM prepare под operation.lock. На подготовленной машине
++# допустим ровно один переход собственного флага, без повторного включения.
++function Set-ExamLabAccountMode($Context,$Shared,$Status) {
++    if (!$Status.OwnSourceNormal -or $Status.IdentityUnconfirmed -or $Status.Conflicts.Count -or
++        @($Status.OrdinaryAccounts | Where-Object { !$_.Exempt }).Count -or !(Test-ControllerNoGuestSession)) {
++        throw 'До перехода требуется normal, подтверждённый список SID и отсутствие Guest.'
++    }
++    $record=Read-ExamLabSettingChanges
++    $owner=Get-ExamLabAccountModeOwner $record
++    $legacy=Test-SharedPCTarget $Shared -Legacy
++    if (($legacy -and $owner -ne 'Legacy') -or (!$legacy -and !(Test-SharedPCTarget $Shared))) {
++        throw 'Изменены управляемые параметры Shared PC.'
++    }
++    $settingsPath=Join-Path $script:DataRoot 'settings-owned.json'
++    Initialize-ExamLabProfileEvidence $record $Context
++    if ($legacy) {
++        $record.AccountMode.ChangedBoot=Get-ExamLabBootKey
++        Write-ExamLabMaintenanceJson $settingsPath $record
++        $latest=Get-SharedPCState
++        if (!(Test-SharedPCTarget $latest -Legacy) -or !(Test-ControllerNoGuestSession)) { throw 'Изменились условия перехода.' }
++        $latest.Instance | Set-CimInstance -OperationTimeoutSec 60 -Property @{EnableSharedPCMode=$false} -ErrorAction Stop | Out-Null
++    }
++    $after=Get-SharedPCState
++    if (!(Test-SharedPCTarget $after)) { throw 'Не подтверждено управление учётными записями без общего режима.' }
++    $check=Get-Status $Context -Shared $after
++    if (!$check.SharedPCTargetMatches -or !$check.OwnSourceNormal -or $check.IdentityUnconfirmed -or $check.Conflicts.Count) {
++        throw 'Изменены исключения обычных пользователей или исходные ограничения.'
++    }
++    Assert-ExamLabProfileEvidence $record.AccountMode $Context.Config.OrdinaryAccounts
++    $record.Values.'SharedPC.EnableSharedPCMode'.Applied.Value=$false
++    Write-ExamLabMaintenanceJson $settingsPath $record
++    if ((Get-ExamLabAccountService -Start) -cne 'Running') { throw 'Не запущена служба очистки Guest.' }
++}
++
+ function Initialize-ExamLab([scriptblock]$Trace = {}) {
+     $preflight=Get-PreparationContext $Trace
+@@ -121,8 +166,12 @@ function Initialize-ExamLab([scriptblock]$Trace = {}) {
+         $context=$preflight.Context; $shared=$preflight.Shared
+         if ($preflight.AlreadyPrepared) {
++            $settingsCore = Join-Path $script:CodeRoot 'ExamLabMaintenance.Core.ps1'
++            Assert-SafePath $settingsCore -Readable
++            . $settingsCore
++            Set-ExamLabAccountMode $context $shared $preflight.Status
+             if ($script:AutoLogonLoaded -and $preflight.Status.OwnSourceNormal -and (Test-ControllerNoGuestSession)) {
+                 Initialize-ExamLabAutoLogonBaseline $context.Config.OrdinaryAccounts
+             }
+-            return $preflight.Status
++            return Get-ExamLabStatus
+         }
+         if (-not $script:AutoLogonLoaded) { throw 'Проверка исходного автовхода Windows недоступна.' }
+@@ -136,33 +185,53 @@ function Initialize-ExamLab([scriptblock]$Trace = {}) {
+         Assert-SafePath $settingsCore -Readable
+         . $settingsCore
+-        foreach ($account in @($context.Config.OrdinaryAccounts)) {
+-            $exemptionPath = 'SOFTWARE\Microsoft\Windows\CurrentVersion\SharedPC\Exemptions\'+$account.Sid
+-            $existingExemption = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($exemptionPath)
+-            try { Save-ExamLabSharedPCExemption -Sid $account.Sid -Present ($null -ne $existingExemption) }
+-            finally { if ($existingExemption) { $existingExemption.Dispose() } }
+-            $key=[Microsoft.Win32.Registry]::LocalMachine.CreateSubKey($exemptionPath)
+-            $key.Dispose()
+-        }
+-        $instance=$shared.Instance
+-        $appliedSharedPC = [ordered]@{
+-            AccountModel=2; DeletionPolicy=0; EnableAccountManager=$true
+-            SetEduPolicies=$false; SetPowerPolicies=$false; RestrictLocalStorage=$false; EnableSharedPCMode=$true
+-        }
+-        foreach ($name in $appliedSharedPC.Keys) {
+-            Save-ExamLabSettingChange -Id ('SharedPC.' + $name) `
+-                -Before ([pscustomobject]@{ Present=($null -ne $instance.$name); Value=$instance.$name }) `
+-                -Applied ([pscustomobject]@{ Present=$true; Value=$appliedSharedPC[$name] })
++        # Повтор после прерывания между CSP и записью Prepared.
++        if (!(Test-SharedPCTarget $shared) -and !(Test-SharedPCTarget $shared -Legacy)) {
++            if (!(Test-SharedPCUnset $shared.Instance)) {
++                $ledger=Read-ExamLabSettingChanges
++                if ((Get-ExamLabAccountModeOwner $ledger) -ne 'Legacy' -or
++                    $null -ne $shared.Instance.EnableSharedPCMode) { throw 'Неизвестный этап подготовки CSP.' }
++                foreach ($name in 'AccountModel','DeletionPolicy','EnableAccountManager','SetEduPolicies','SetPowerPolicies','RestrictLocalStorage') {
++                    if ($null -ne $shared.Instance.$name -and
++                        ($shared.Instance.$name | ConvertTo-Json) -cne ($ledger.Values."SharedPC.$name".Applied.Value | ConvertTo-Json)) {
++                        throw 'Конфликт частичной подготовки CSP.'
++                    }
++                }
++            }
++            foreach ($account in @($context.Config.OrdinaryAccounts)) {
++                $exemptionPath = 'SOFTWARE\Microsoft\Windows\CurrentVersion\SharedPC\Exemptions\'+$account.Sid
++                $existingExemption = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($exemptionPath)
++                try { Save-ExamLabSharedPCExemption -Sid $account.Sid -Present ($null -ne $existingExemption) }
++                finally { if ($existingExemption) { $existingExemption.Dispose() } }
++                $key=[Microsoft.Win32.Registry]::LocalMachine.CreateSubKey($exemptionPath)
++                $key.Dispose()
++            }
++            $instance=$shared.Instance
++            $appliedSharedPC = [ordered]@{
++                AccountModel=2; DeletionPolicy=0; EnableAccountManager=$true
++                SetEduPolicies=$false; SetPowerPolicies=$false; RestrictLocalStorage=$false; EnableSharedPCMode=$true
++            }
++            foreach ($name in $appliedSharedPC.Keys) {
++                Save-ExamLabSettingChange -Id ('SharedPC.' + $name) `
++                    -Before ([pscustomobject]@{ Present=($null -ne $instance.$name); Value=$instance.$name }) `
++                    -Applied ([pscustomobject]@{ Present=$true; Value=$appliedSharedPC[$name] })
++            }
++            $ledger=Read-ExamLabSettingChanges
++            Initialize-ExamLabProfileEvidence $ledger $context
++            Write-ExamLabMaintenanceJson (Join-Path $script:DataRoot 'settings-owned.json') $ledger
++            # Только выбранная подготовка; эти настройки не переключаются normal/exam.
++            & $Trace 'applying Shared PC account management'
++            $instance | Set-CimInstance -OperationTimeoutSec 60 -Property @{
++                AccountModel=2; DeletionPolicy=0; EnableAccountManager=$true
++                SetEduPolicies=$false; SetPowerPolicies=$false; RestrictLocalStorage=$false
++            } | Out-Null
++            & $Trace 'reading Shared PC after account management'
++            $instance=Get-CimInstance -Namespace $script:Namespace -ClassName MDM_SharedPC -OperationTimeoutSec 60
++            if (@($instance).Count -ne 1) { throw 'SharedPC instance после настройки Unknown; partial prepare сохранён.' }
++            & $Trace 'enabling Shared PC'
++            $instance | Set-CimInstance -OperationTimeoutSec 60 -Property @{EnableSharedPCMode=$true} | Out-Null
+         }
+-        # Только выбранная подготовка; эти настройки не переключаются normal/exam.
+-        & $Trace 'applying Shared PC account management'
+-        $instance | Set-CimInstance -OperationTimeoutSec 60 -Property @{
+-            AccountModel=2; DeletionPolicy=0; EnableAccountManager=$true
+-            SetEduPolicies=$false; SetPowerPolicies=$false; RestrictLocalStorage=$false
+-        } | Out-Null
+-        & $Trace 'reading Shared PC after account management'
+-        $instance=Get-CimInstance -Namespace $script:Namespace -ClassName MDM_SharedPC -OperationTimeoutSec 60
+-        if (@($instance).Count -ne 1) { throw 'SharedPC instance после настройки Unknown; partial prepare сохранён.' }
+-        & $Trace 'enabling Shared PC'
+-        $instance | Set-CimInstance -OperationTimeoutSec 60 -Property @{EnableSharedPCMode=$true} | Out-Null
++        & $Trace 'confirming account management and restoring local sign-in'
++        $activated=Get-SharedPCState
++        Set-ExamLabAccountMode $context $activated (Get-Status $context -Shared $activated)
+         & $Trace 'verifying effective Shared PC configuration'
+         $readback=Get-Status $context
+diff --git a/windows/runtime/modules/Show-StrictPreparation.ps1 b/windows/runtime/modules/Show-StrictPreparation.ps1
+index 7591206..6e74f12 100644
+--- a/windows/runtime/modules/Show-StrictPreparation.ps1
++++ b/windows/runtime/modules/Show-StrictPreparation.ps1
+@@ -29,4 +29,18 @@ function Get-PreparationDisplayPhase($State) {
+ }
+
++$script:fileText = $script:lastFileText = ''
++function Get-FileProgressText($Counters, $Age) {
++    $titles = @{scan='Обход'; apply='Запреты'; verify='Сверка'; retry='Повтор сверки'; rollback='Снятие запретов'}
++    $text = "$($titles[$Counters.stage]) · $($Counters.done)"
++    if ($Counters.total -gt 0) {
++        $approx = if ($Counters.stage -in 'verify','retry') { '≈' } else { '' }
++        $percent = [math]::Min(99.0,[math]::Floor(100.0*$Counters.done/$Counters.total))
++        $text += " из $($Counters.total) ($approx$percent%)"
++    }
++    $text += " · $([long]$Counters.seconds + $Age) с"
++    if ($Age -ge 45) { $text += " · данные $Age с назад" }
++    $text
++}
++
+ function Read-Phase {
+     $raw = [Microsoft.Win32.Registry]::GetValue('HKEY_LOCAL_MACHINE\SOFTWARE\ExamLabStrictPreparation','Status',$null)
+@@ -35,4 +49,9 @@ function Read-Phase {
+     if ($state.RunId -cne $RunId.ToString('N') -or $state.GuestSid -cne $GuestSid -or
+         $state.SessionId -ne $SessionId) { return 'Stop' }
++    $script:fileText = ''
++    if ($state.Phase -ceq 'Files' -and $state.FileProgress) {
++        $age = [long][math]::Floor(([DateTimeOffset]::UtcNow - [DateTimeOffset]::Parse($state.UpdatedUtc)).TotalSeconds)
++        $script:fileText = Get-FileProgressText $state.FileProgress $age
++    }
+     Get-PreparationDisplayPhase $state
+ }
+@@ -80,4 +99,5 @@ function New-PreparationFrame([int]$Width, [int]$Height, [string]$Phase, $Pictur
+         if ($stage -ge 0) {
+             Draw-Line 'Подготовка к зачёту' 'Segoe UI Semibold' 55 0.589 $ink
++            if ($Phase -eq 'Files') { Draw-Line $script:fileText 'Segoe UI' 21 0.746 $ink }
+             Draw-Line $steps[$Phase] 'Segoe UI' 29 0.692 $accent
+             Draw-Line 'Дождитесь разрешения преподавателя' 'Segoe UI' 23 0.906 '#415670'
+@@ -137,5 +157,6 @@ $timer.Add_Tick({
+         $timer.Stop()
+         $form.Close()
+-    } elseif ($phase -cne $script:lastPhase) {
++    } elseif ($phase -cne $script:lastPhase -or $script:fileText -cne $script:lastFileText) {
++        $script:lastFileText = $script:fileText
+         $previous = $form.BackgroundImage
+         $form.BackgroundImage = New-PreparationFrame $form.Width $form.Height $phase $picture
+diff --git a/windows/runtime/modules/StrictGuest.ps1 b/windows/runtime/modules/StrictGuest.ps1
+index 3512e4d..f98325c 100644
+--- a/windows/runtime/modules/StrictGuest.ps1
++++ b/windows/runtime/modules/StrictGuest.ps1
+@@ -18,5 +18,5 @@ function Get-StrictGuestStorage {
+     if ($env:SystemDrive -ine 'C:' -or $system.Count -ne 1 -or
+         $system[0].BootVolume -ne $true -or $system[0].FileSystem -ine 'NTFS') {
+-        throw 'Для экзамена требуется системный том C: NTFS.'
++        throw (New-StrictPolicyViolation 'Для экзамена требуется системный том C: NTFS.')
+     }
+     # Скрытые разделы EFI и восстановления без путей в файловой системе
+@@ -29,10 +29,10 @@ function Get-StrictGuestStorage {
+         foreach ($mount in $part.AccessPaths) {
+             if ($mount -and $mount -notmatch '^(?:[a-z]:\\|\\\\\?\\Volume\{[a-f0-9-]+\}\\)\z') {
+-                throw 'Обнаружена вложенная точка подключения тома.'
++                throw (New-StrictPolicyViolation 'Обнаружена вложенная точка подключения тома.')
+             }
+         }
+     }
+     $data = @($volumes | Where-Object { $_.DriveLetter -and $_.DriveLetter -ine 'C:' })
+-    if ($data.Count -gt 1) { throw 'Несколько томов данных. Одна файловая политика не покроет их все.' }
++    if ($data.Count -gt 1) { throw (New-StrictPolicyViolation 'Несколько томов данных. Одна файловая политика не покроет их все.') }
+     $volumeId = $root = ''
+     if ($data.Count) {
+@@ -80,10 +80,10 @@ function Get-StrictUserRoots([string]$GuestSid) {
+             if ($item.LinkType -in 'Junction','SymbolicLink' -and
+                 $item.LinkTarget -in 'C:\ProgramData',"$users\Default") { continue }
+-            throw 'Неизвестная ссылка в каталоге профилей.'
++            throw (New-StrictPolicyViolation 'Неизвестная ссылка в каталоге профилей.')
+         }
+         if ($item.FullName -ieq $public -and $item.PSIsContainer) { $foundPublic = $true; continue }
+         if ($item.Name -in 'Default','desktop.ini') { continue }
+         if ($owners.ContainsKey($item.FullName)) {
+-            if (!$item.PSIsContainer) { throw 'Вместо профиля обнаружен файл.' }
++            if (!$item.PSIsContainer) { throw (New-StrictPolicyViolation 'Вместо профиля обнаружен файл.') }
+             $own = $owners[$item.FullName] -ceq $GuestSid
+             $owners.Remove($item.FullName)
+@@ -95,9 +95,9 @@ function Get-StrictUserRoots([string]$GuestSid) {
+     if ($owners.Count -or !$foundPublic) { throw 'Не найдены каталоги профилей или общая папка.' }
+     foreach ($item in (Get-ChildItem -LiteralPath $public -Force -ErrorAction Stop | Sort-Object Name)) {
+-        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Ссылка в общей папке.' }
++        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw (New-StrictPolicyViolation 'Ссылка в общей папке.') }
+         if ($item.Name -ieq 'desktop.ini' -and !$item.PSIsContainer) { continue }
+         if ($item.Name -ieq 'Desktop' -and $item.PSIsContainer) {
+             foreach ($entry in (Get-ChildItem -LiteralPath $item.FullName -Force -ErrorAction Stop | Sort-Object Name)) {
+-                if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Ссылка на общем рабочем столе.' }
++                if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw (New-StrictPolicyViolation 'Ссылка на общем рабочем столе.') }
+                 if (!$entry.PSIsContainer -and $entry.Name -in 'desktop.ini','ExamLab - IDEA.lnk','ExamLab - Moodle.lnk') { continue }
+                 $entry.FullName
+@@ -118,5 +118,5 @@ function Get-StrictSystemDataRoots {
+             if ($item.Name -ieq 'Documents and Settings' -and $item.LinkType -eq 'Junction' -and
+                 $item.LinkTarget -ieq 'C:\Users') { continue }
+-            throw 'Неизвестная ссылка в корне системного диска.'
++            throw (New-StrictPolicyViolation 'Неизвестная ссылка в корне системного диска.')
+         }
+         if ($item.PSIsContainer -and $item.Name -in $reserved) { continue }
+@@ -131,5 +131,5 @@ function Get-StrictSystemDataRoots {
+ function Get-StrictWritableProgramData([string[]]$KnownRoots) {
+     $base = 'C:\ProgramData'
+-    if ($env:ProgramData -ine $base) { throw 'Изменено расположение ProgramData.' }
++    if ($env:ProgramData -ine $base) { throw (New-StrictPolicyViolation 'Изменено расположение ProgramData.') }
+     $reserved = @('Microsoft','Microsoft OneDrive','USOShared','USOPrivate','Windows','WindowsHolographicDevices',
+         'Windows Defender','Microsoft Defender','Intel','NVIDIA Corporation','Realtek','Boot Camp',
+@@ -143,5 +143,5 @@ function Get-StrictWritableProgramData([string[]]$KnownRoots) {
+                 $item.LinkTarget -ieq $base -or
+                 $item.LinkTarget -match '^C:\\(?:Users\\Public|ProgramData\\Microsoft\\Windows)\\[^.]+\z')) { continue }
+-            throw 'Неизвестная ссылка в ProgramData.'
++            throw (New-StrictPolicyViolation 'Неизвестная ссылка в ProgramData.')
+         }
+         if ($item.FullName -in $KnownRoots -or ($item.PSIsContainer -and $item.Name -in $reserved)) { continue }
+@@ -426,9 +426,10 @@ function Assert-StrictGuest($Assignment, $Target, [switch]$Apply, $FilePoll) {
+             # поэтому команды контроллера обрабатывает лишь основной цикл.
+             $progress = {
++                param($Counters)
+                 try {
+                     if (!(& $sameConsole) -or !(& $validate)) { throw 'Изменился вход перед проверкой файлов.' }
+-                    Set-PreparationProgress $expectedTarget Files
++                    Set-PreparationProgress $expectedTarget Files $Counters
+                     if ($FilePoll) {
+-                        Invoke-ExamLabFileProgress $FilePoll $expectedTarget
++                        Invoke-ExamLabFileProgress $FilePoll $expectedTarget $Counters
+                         if (!(& $sameConsole) -or !(& $validate)) { throw 'Изменился вход во время опроса.' }
+                     }
+diff --git a/windows/runtime/modules/StrictPreparation.ps1 b/windows/runtime/modules/StrictPreparation.ps1
+index ee26bca..8d57816 100644
+--- a/windows/runtime/modules/StrictPreparation.ps1
++++ b/windows/runtime/modules/StrictPreparation.ps1
+@@ -101,5 +101,5 @@ function Start-StrictPreparation($Guest) {
+ }
+
+-function Set-PreparationProgress($Guest, [string]$Phase) {
++function Set-PreparationProgress($Guest, [string]$Phase, $Counters=$null) {
+     $state = Read-StrictPreparation
+     if ((Test-PreparationBinding $state $Guest) -and $state.Phase -notin 'Login','Work') {
+@@ -107,4 +107,5 @@ function Set-PreparationProgress($Guest, [string]$Phase) {
+         # подтверждённый переход к Login или Work снимает экран.
+         if ($state.Phase -eq 'Error' -and $Phase -notin 'Files','Login','Work') { return }
++        $state | Add-Member -NotePropertyName FileProgress -NotePropertyValue $Counters -Force
+         Write-StrictPreparation $state $Phase
+     }

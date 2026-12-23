@@ -85,6 +85,13 @@ if (Get-ExamLabGuestIssue $o 'guest-present') {throw 'ready with issue'}
             catch {if ($_.Exception.Message -notmatch 'изменились назначение') {throw}}
         }
         if ($script:requests -ne 3) {throw 'Лишние запросы при отказе'}
+        function Invoke-ControllerRequest { throw $fault }
+        foreach ($fault in 'controller-unreachable','http-502','http-503','http-504') {
+            Invoke-ExamLabFileProgress $poll $target @{stage='apply';done=4;total=5;seconds=66}
+        }
+        $fault='http-403'
+        try { Invoke-ExamLabFileProgress $poll $target; throw 'Пропущен отказ' }
+        catch { if ($_.Exception.Message -cne $fault) { throw } }
 
         # Отказ через шесть минут не наследует старую отметку готовности.
         function Assert-SafePath {}
@@ -93,6 +100,7 @@ if (Get-ExamLabGuestIssue $o 'guest-present') {throw 'ready with issue'}
         function Get-ExamLabActiveGuest { @{Logon=@{Sid='guest';SessionId=4;AuthenticationId=72};Status='GuestCandidate'} }
         function Get-ControllerGuestSessionId { 'sample' }
         function Read-Context { @{Config=@{OrdinaryAccounts=@([pscustomobject]@{Sid='ordinary'})}} }
+        function Confirm-ExamLabGuestProofOwner {}
         function Confirm-StrictObservation { $script:clock='2026-12-22T11:06:15.000Z'; throw 'ACL' }
         $lockFile=[IO.Path]::GetTempFileName()
         try {
@@ -138,3 +146,33 @@ if (Get-ExamLabGuestIssue $o 'guest-present') {throw 'ready with issue'}
     Set-PreparationProgress $state Files
     if ($state.Phase -ne 'Files') { throw 'Зависшее сообщение об ошибке' }
 }
+
+& {
+    $script:LtiClientLoaded=$true
+    $script:DataRoot=$PSScriptRoot
+    $script:cleaned=0
+    function Clear-StrictGuest { $script:cleaned++; if ($fault -eq 'acl') { throw 'acl' } }
+    function Clear-ExamLabGuestBrowserPolicies([switch]$All) { if (!$All) { throw 'partial' } }
+    function Clear-ExamLabLtiProofsUnderLock([string]$BootUtc,[switch]$GuestAbsent) { if (!$GuestAbsent) { throw 'proof' } }
+    function Get-ChildItem { if ($fault -eq 'proof') { 'proof' } }
+    function Test-ControllerNoGuestSession { $fault -ne 'wts' }
+    foreach ($fault in 'wts','acl','proof') {
+        try { Clear-ExamLabExitedGuest 'boot'; throw 'Нет отказа' }
+        catch { if ($_.Exception.Message -eq 'Нет отказа') { throw } }
+    }
+    $fault=''
+    Clear-ExamLabExitedGuest 'boot'
+    function Read-StrictFileState { @{GuestSid='a'} }
+    function Read-StrictAppsState { @{GuestSid='a'} }
+    Clear-PreviousStrictGuest @{Name='Guest';Logon=@{Sid='a'}}
+    Clear-PreviousStrictGuest @{Name='Guest';Logon=@{Sid='b'}}
+    function Clear-ExamLabLtiProofsUnderLock {}
+    function Get-ChildItem { @{FullName='proof'} }
+    function Read-ExamLabLtiProof { 'former' }
+    function Test-ExamLabLtiProofOwner($Proof,$Guest) { $Proof -eq $Guest.GuestSessionId }
+    Confirm-ExamLabGuestProofOwner @{BootUtc='b';GuestSessionId='former'}
+    try { Confirm-ExamLabGuestProofOwner @{BootUtc='b';GuestSessionId='new'}; throw 'Пропущен сертификат' }
+    catch { if ($_.Exception.Message -notlike 'Не подтверждена очистка*') { throw } }
+    if ($script:cleaned -ne 4) { throw 'Неверное число очисток' }
+}
+'PASS Выход Guest, отказ WTS, незавершённая очистка и быстрый повторный вход.'

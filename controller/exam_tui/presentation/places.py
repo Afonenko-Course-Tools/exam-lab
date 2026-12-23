@@ -45,10 +45,6 @@ def visible_guest_exit(row, *, manual=False):
     return None
 
 
-def visible_submission(row, *, manual=False):
-    return row["submitted"] and (manual or row.get("submissionSource") == "lti")
-
-
 def place_label(row):
     row = row or {}
     computer, admin = row.get("computerName"), row.get("adminName")
@@ -230,6 +226,21 @@ def place_guidance(row, exam_id, *, brief=False, owner=False, manual=False):
             ), RED
         if alert["status"] == "expired":
             return label("Снятие истекло", "Истёк срок команды снятия тревоги.", RED)
+    progress = row.get("fileProgress")
+    if progress and row["examId"] == exam_id:
+        stage = {"scan": "Обход", "apply": "Запреты", "verify": "Сверка",
+                 "retry": "Повтор сверки", "rollback": "Снятие запретов"}.get(progress["stage"])
+        if stage:
+            done, total = progress["done"], progress["total"]
+            count = str(done)
+            if total:
+                approx = "≈" if progress["stage"] in ("verify", "retry") else ""
+                count = f"{done}/{total} ({approx}{min(99, done * 100 // total)}%)"
+            stale = progress["stale"] or row["connection"] != "fresh"
+            age = progress["age"]
+            prefix = "Устарело · " if stale else ""
+            short = f"{prefix}{stage} {count} · {age} с назад"
+            return label(short, f"{short}. С начала подготовки файлов {progress['seconds']} с. Допуска пока нет.", YELLOW)
     if waiting_for_exam(row):
         age = row["connectionAgeSeconds"]
         return label(
@@ -276,14 +287,12 @@ def place_guidance(row, exam_id, *, brief=False, owner=False, manual=False):
         return label("Ждём отчёт", "Ожидается отчёт о режиме.", YELLOW)
     if identity_refusal := IDENTITY_REFUSAL.get(row.get("sessionIdentityStatus")):
         return label(*identity_refusal, RED)
-    if visible_submission(row, manual=manual):
-        if row.get("canReturnToNormal"):
-            return label("Вернуть режим", "Guest вышел. Доступен обычный режим.", GREEN)
-        return label(
-            "Дождаться выхода", "Дождитесь подтверждения выхода Guest.", YELLOW
-        )
     student = place_student(row, manual=manual)
+    if row.get("routeIssue"):
+        return label("Нет допуска PL", f"{row['routeIssue']}. Проверьте доступ перед переходом из Moodle.", RED)
     if row.get("networkPhasePending") and row["guestState"] == "present":
+        if row.get("networkAckOverdue"):
+            return label("Нет ответа work", "За 90 с ПК не подтвердил закрытие Moodle. Проверьте сеть и состояние агента.", RED)
         return label(
             "Закрытие Moodle",
             "ПК закрывает Moodle и подтверждает доступ только к PrairieLearn.",
@@ -314,10 +323,6 @@ def place_guidance(row, exam_id, *, brief=False, owner=False, manual=False):
     if row["guestReady"] and student:
         return label(
             "Можно начинать", "Преподаватель сверил Guest. Можно начинать.", GREEN
-        )
-    if row.get("canSubmitAfterExit") and visible_guest_exit(row, manual=manual):
-        return label(
-            "Сверить сдачу", "Guest вышел. Сверьте сдачу в PrairieLearn.", CYAN
         )
     if row["machineReady"]:
         if row["guestState"] == "absent":
@@ -382,13 +387,6 @@ def place_information(row, exam_id, *, compact=False, owner=False, manual=False)
         result.append(f"{guest_separator}{state}")
     elif exam_place:
         result.append(f"{guest_separator}состояние неизвестно")
-    submitted = visible_submission(row, manual=manual)
-    if student or submitted:
-        result.append("\nСверка сдачи · ")
-        if submitted:
-            result.append("преподаватель сверил в PrairieLearn", GREEN)
-        else:
-            result.append("отметки преподавателя пока нет", YELLOW)
     if row["reportStatus"] not in ("blocked", "error"):
         result.append("\n")
         result.append(*place_guidance(row, exam_id, owner=owner, manual=manual))

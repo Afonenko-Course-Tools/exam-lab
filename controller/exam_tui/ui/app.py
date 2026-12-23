@@ -45,7 +45,6 @@ from exam_tui.presentation.places import (
     selected_targets,
     visible_guest_exit,
     visible_report,
-    visible_submission,
 )
 from exam_tui.transport.client import ExamScope, call
 from exam_tui.ui.dialogs import (
@@ -272,10 +271,12 @@ class ExamTUI(App):
                         "guestReady",
                         "guestState",
                         "networkPhasePending",
+                        "networkAckOverdue",
+                        "routeIssue",
+                        "normalTarget",
                         "networkLoginPending",
                         "sessionIdentityStatus",
                         "sessionStudent",
-                        "canSubmitAfterExit",
                         "guestIssue",
                         "alert",
                         "preparationPending",
@@ -723,8 +724,7 @@ class ExamTUI(App):
             fields["targets"] = {
                 device: session
                 for device in selection
-                if visible_submission(self.rows[device], manual=self.manual_placement)
-                and (session := self.rows[device].get("normalTarget"))
+                if (session := self.rows[device].get("normalTarget"))
             }
         scope = self.scope
         self.push_screen(
@@ -768,7 +768,6 @@ class ExamTUI(App):
         if action == "details":
             if not self.manual_placement:
                 last_exit = visible_guest_exit(detail)
-                submitted = visible_submission(detail)
                 is_lti = detail.get("sessionStudentSource") == "lti"
                 guest_ready = detail["guestReady"] and is_lti
                 device = detail["device"]
@@ -783,17 +782,6 @@ class ExamTUI(App):
                         "readiness": {**device["readiness"], "guestReady": guest_ready},
                     },
                     "lastGuestExit": last_exit,
-                    "canSubmitAfterExit": bool(
-                        last_exit and detail["canSubmitAfterExit"]
-                    ),
-                    "submitted": submitted,
-                    "submission": detail["submission"] if submitted else None,
-                    "submissionSource": detail.get("submissionSource")
-                    if submitted
-                    else None,
-                    "normalTarget": detail["normalTarget"] if submitted else None,
-                    "canReturnToNormal": detail["canReturnToNormal"]
-                    and (submitted or detail["normalTarget"] is None),
                 }
             self.push_screen(
                 MessageDialog(
@@ -862,35 +850,16 @@ class ExamTUI(App):
             action = "dismiss"
             title = "Снять текущую тревогу"
             question = f"{device_label} · {alert_label(alert)}\nТекущий Guest · событие {alert['alertId']}"
-        elif action in ("guest", "submit"):
+        elif action == "guest":
             guest = detail["guestObservation"]
-            exited = (
-                action == "submit"
-                and detail.get("canSubmitAfterExit")
-                and visible_guest_exit(detail, manual=self.manual_placement)
-            )
             student = place_student(detail, manual=self.manual_placement)
-            if exited:
-                session = exited
-                name = session["student"]
-            elif guest and guest["state"] == "present" and student:
-                session = guest
-                name = student
-            else:
+            if not guest or guest["state"] != "present" or not student:
                 self.notice("Требуется подтверждённый сеанс Guest", YELLOW)
                 return
-            fields["target"] = {key: session[key] for key in SESSION_FIELDS}
-            place = f"{name} — {device_label}"
-            if action == "guest":
-                title = "Подтвердить место и текущий Guest"
-                question = f"{place}\nМесто сверено, контрольное чтение запрещено, проект доступен, Wazuh готов?"
-                fields["checks"] = ["file", "project", "wazuh"]
-            else:
-                title = "Отметить сверку сдачи"
-                state = "Guest вышел." if exited else "Guest открыт."
-                question = (
-                    f"{place}\n{state} Вы сверили сдачу этого студента в PrairieLearn?"
-                )
+            fields["target"] = {key: guest[key] for key in SESSION_FIELDS}
+            title = "Подтвердить место и текущий Guest"
+            question = f"{student} — {device_label}\nМесто сверено, контрольное чтение запрещено, проект доступен, Wazuh готов?"
+            fields["checks"] = ["file", "project", "wazuh"]
         else:
             return
         self.push_screen(
@@ -939,7 +908,6 @@ class ExamTUI(App):
                 "bind": "Студент назначен",
                 "move": "Студент пересажен",
                 "guest": "Текущий Guest подтверждён",
-                "submit": "Отметка о сверке в PrairieLearn записана.",
                 "dismiss": "Снятие запрошено. Ожидается подтверждение ПК.",
                 "recover-normal": "Обычный режим назначен. Ожидается подтверждение ПК.",
             }

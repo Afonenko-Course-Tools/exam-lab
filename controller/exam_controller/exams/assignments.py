@@ -2,6 +2,7 @@
 
 import json
 import math
+from exam_controller.exams.route import route_decision
 from exam_controller.exams.campaigns import (
     confirmed_report,
     installation_status,
@@ -23,13 +24,9 @@ from exam_controller.devices.registry import (
 from exam_controller.contracts.validation import parse_utc
 from exam_controller.devices.readiness import elapsed_seconds, fresh_observation, observation_age
 from exam_controller.exams.sessions import (
-    campaign_observation,
-    ended_guest_matches,
-    get_lti_binding,
     get_place,
-    read_campaign_guest,
     same_fields,
-    submission_for_place,
+    exit_target,
 )
 
 
@@ -120,11 +117,29 @@ def clock_block(observed, received, now, *, boot_utc=None):
                      "Возможна задержка доставки. Дождитесь нового опроса и обновите список.")
 
 
+def recovery_block(support):
+    if support and support.get("recovery"):
+        if not support["fresh"]:
+            return admission("boot-stale", "Нет свежего опроса", "Последний отчёт о восстановлении устарел.")
+        reason = support["recovery"]["reason"]
+        if reason == "account-restart":
+            return admission("account-restart", "Нужна перезагрузка Windows", "Завершите обновление и проверьте плитки входа.")
+        if reason == "account-manager":
+            return admission("account-manager", "Не подтверждена очистка Guest", "Проверьте службу shpamsvc и профили пользователей.")
+        guest = reason == "previous-guest"
+        return admission("boot-normal-pending",
+                         "На связи, проверяется прежний Guest" if guest else "На связи, восстанавливается обычный режим",
+                         "Дождитесь подтверждения обычного режима. Если ожидание затянулось, проверьте локальный журнал.")
+    return None
+
+
 def normal_admission(db, device_id, active, report, version, now, compatibility):
     boot = db.execute(
         "SELECT * FROM device_boots WHERE device_id = ?", (device_id,)
     ).fetchone()
     support = support_snapshot(db, device_id, now)
+    if block := recovery_block(support):
+        return block
     boot_recent = boot and elapsed_seconds(boot["received_utc"], now) < READINESS_TIMEOUT
     if support:
         clock = clock_block(support.get("observedUtc"), support["receivedUtc"], now,
@@ -213,6 +228,8 @@ def ready_for_assignment(db, device_id, version, now, compatibility=None):
 def exam_admission(db, device_id, active, report, exam_id, version, now, automatic_lti,
                    compatibility=None, *, preview=False):
     """Единственное решение для строки панели и явной команды E в транзакции."""
+    if block := recovery_block(support_snapshot(db, device_id, now)):
+        return block
     if active["mode"] == "exam" and not is_local_cleanup(report):
         if active["examId"] != exam_id:
             return admission("other-exam", "Назначен другой экзамен",
@@ -233,7 +250,7 @@ def exam_admission(db, device_id, active, report, exam_id, version, now, automat
     return normal_admission(db, device_id, active, report, version, now, compatibility)
 
 
-def auto_assign_ready_places(db, now, *, device_id=None, compatibility=None):
+def auto_assign_ready_places(db, now, *, device_id=None, compatibility=None, route_dir=None):
     windows = [
         row
         for row in db.execute(
@@ -245,6 +262,10 @@ def auto_assign_ready_places(db, now, *, device_id=None, compatibility=None):
     if len(windows) != 1:
         return
     window = windows[0]
+    if route_dir is not None and not route_decision(
+        route_dir, window["exam_id"], now, exam_window(db, window["exam_id"], now)["endsUtc"]
+    )["ready"]:
+        return
     devices = (
         [device_id]
         if device_id is not None
@@ -310,20 +331,14 @@ def group_assign(
             if mode == "normal" and local_cleanup and target is not None:
                 raise ValueError("ПК уже локально вышел из экзамена. Обновите список")
             if mode == "normal" and active["mode"] == "exam" and not local_cleanup:
-                place = None if automatic_lti else get_place(db, device_id, exam_id)
-                saved = read_campaign_guest(db, device_id)
-                binding = get_lti_binding(db, saved)
-                submission = submission_for_place(place, binding)
-                if submission is None:
-                    raise ValueError("Сдача не подтверждена")
-                observation = campaign_observation(db, device_id, saved, active, now)
-                if not ended_guest_matches(observation, submission):
+                expected = exit_target(db, device_id, active, now)
+                if expected is None:
                     raise ValueError("Выход Guest не подтверждён")
                 if target is None:
                     raise ValueError(
                         "Выберите подтверждённый сеанс Guest в обновлённой панели"
                     )
-                if not same_fields(target, submission, SESSION_FIELDS):
+                if not same_fields(target, expected, SESSION_FIELDS):
                     raise ValueError(
                         "Сеанс Guest изменился или связь устарела. Обновите список"
                     )

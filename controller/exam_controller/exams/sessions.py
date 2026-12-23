@@ -2,7 +2,7 @@
 
 import json
 from exam_controller.contracts.constants import READINESS_TIMEOUT, SESSION_FIELDS
-from exam_controller.devices.registry import current_assignment, device_row
+from exam_controller.devices.registry import assignment_boot, current_assignment, device_row
 from exam_controller.devices.readiness import (
     device_status,
     fresh_observation,
@@ -97,30 +97,27 @@ def verified_lti(binding):
     return binding is not None and binding["state"] == "verified"
 
 
-def submission_for_place(place, binding):
-    receipt = (
-        binding["submission"]
-        if verified_lti(binding)
-        else (place["submission"] if place and binding is None else None)
+def verified_absence(db, device_id, active, now):
+    """Только последнее подтверждение текущей загрузки и назначения."""
+    observation = campaign_observation(
+        db, device_id, read_campaign_guest(db, device_id), active, now
     )
-    return json.loads(receipt) if receipt else None
+    if not observation or observation["state"] != "absent" or observation["examId"] != active["examId"]:
+        return None
+    device = device_row(db, device_id)
+    if (device["last_seen"] != observation["receivedUtc"]
+            or assignment_boot(db, device_id, active["revision"]) != observation["bootUtc"]
+            or not device_status(db, device, now, READINESS_TIMEOUT)["readiness"]["machineReady"]):
+        return None
+    return observation
 
 
-def can_submit_after_exit(place, observation, binding):
-    last_exit = observation.get("lastGuestExit") if observation else None
-    if not ended_guest_matches(observation, last_exit):
-        return False
-    if binding is not None:
-        return (
-            verified_lti(binding) and binding["closed"] and last_exit["source"] == "lti"
-        )
-    return bool(
-        place
-        and last_exit["source"] == "manual"
-        and observation.get("confirmedStudent")
-        == last_exit["student"]
-        == place["student"]
-    )
+def exit_target(db, device_id, active, now):
+    observation = verified_absence(db, device_id, active, now)
+    if observation and observation["lastGuestSessionId"]:
+        return {"revision": observation["revision"], "bootUtc": observation["bootUtc"],
+                "guestSessionId": observation["lastGuestSessionId"]}
+    return None
 
 
 def selected_guest(db, device, exam_id, target, now):

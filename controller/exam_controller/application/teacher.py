@@ -6,6 +6,7 @@ import sqlite3
 from uuid import uuid4
 from datetime import timedelta
 from exam_controller.contracts import clock
+from exam_controller.exams.route import WINDOW_MINUTES, route_decision
 from exam_controller.exams.alerts import request_acknowledgement
 from exam_controller.exams.campaigns import (
     can_recover_unstarted_exam,
@@ -16,8 +17,6 @@ from exam_controller.exams.campaigns import (
 from exam_controller.contracts.constants import (
     FILE_TRACE_EXAM_PREFIX,
     IDENTIFIER,
-    READINESS_TIMEOUT,
-    SESSION_FIELDS,
     SELECTED_SCOPE,
     TEACHER_ACTIONS,
 )
@@ -39,17 +38,13 @@ from exam_controller.contracts.validation import (
     valid_session_target,
     valid_text,
 )
-from exam_controller.devices.readiness import confirm_guest_locked, device_status
+from exam_controller.devices.readiness import confirm_guest_locked
 from exam_controller.exams.sessions import (
     campaign_observation,
-    can_submit_after_exit,
-    ended_guest_matches,
     get_lti_binding,
     get_place,
     read_campaign_guest,
-    same_fields,
     selected_guest,
-    submission_for_place,
     verified_lti,
     network_work_acknowledged,
 )
@@ -58,7 +53,7 @@ from exam_controller.presentation.readiness import teacher_snapshot
 
 
 def teacher_dispatch(
-    db_path, owner_uid, expected_version, uid, request, *, automatic_lti_exams=(), selected_lti=False, compatibility=None
+    db_path, owner_uid, expected_version, uid, request, *, automatic_lti_exams=(), selected_lti=False, compatibility=None, route_dir=None
 ):
     if not isinstance(request, dict):
         raise ValueError("Недопустимая команда TUI")
@@ -93,6 +88,7 @@ def teacher_dispatch(
             now = clock.utc_now()
             initial = exam_id == SELECTED_SCOPE
             admission_block = None
+            route = None
             if selected:
                 current = current_selected_window(db, now)
                 if action == "list" and initial:
@@ -102,6 +98,14 @@ def teacher_dispatch(
                 if action == "start-exam" or request.get("devices") == "*":
                     raise ValueError("Отметьте нужные ПК и нажмите E")
                 admission_block = selected_admission_block(db, exam_id, now, selected_lti)
+            if automatic_lti and route_dir is not None and action in ("list", "details", "exam", "start-exam"):
+                scope = SELECTED_SCOPE if selected else exam_id
+                route = route_decision(route_dir, scope, now, exam_window(db, exam_id, now)["endsUtc"])
+                if not route["ready"]:
+                    admission_block = admission_block or route
+                    if action in ("exam", "start-exam"):
+                        raise ValueError(admission_block["action"])
+            if selected:
                 if action == "exam":
                     if admission_block:
                         raise ValueError(admission_block["action"])
@@ -124,6 +128,11 @@ def teacher_dispatch(
                 now,
                 automatic_lti=automatic_lti, compatibility=compatibility, admission_block=admission_block,
             )
+            if route and action in ("list", "details"):
+                result["route"] = route
+                for row in result["places"] if action == "list" else [result]:
+                    if route["ready"] and row["examAdmission"]["code"] == "ready":
+                        row["examAdmission"]["action"] += " " + route["reason"]
             if initial and action == "list":
                 result["selectedId"] = exam_id
             if initial and action == "exam":
@@ -141,7 +150,7 @@ def open_window(db, exam_id, now, auto_version):
         """INSERT OR IGNORE INTO exam_windows
            (exam_id, started_utc, ends_utc, ended_utc, auto_version)
            VALUES (?, ?, ?, NULL, ?)""",
-        (exam_id, iso_utc(now), iso_utc(now + timedelta(minutes=200)), auto_version),
+        (exam_id, iso_utc(now), iso_utc(now + timedelta(minutes=WINDOW_MINUTES)), auto_version),
     )
 
 
@@ -261,7 +270,7 @@ def teacher_command(
         if not place or place["student"] != student:
             db.execute(
                 """INSERT INTO exam_places (exam_id, device_id, student) VALUES (?, ?, ?)
-                       ON CONFLICT (exam_id, device_id) DO UPDATE SET student = excluded.student, submission = NULL""",
+                       ON CONFLICT (exam_id, device_id) DO UPDATE SET student = excluded.student""",
                 (exam_id, device_id, student),
             )
             reset_place_confirmation(db, device_id, exam_id)
@@ -277,7 +286,7 @@ def teacher_command(
         if get_place(db, destination, exam_id):
             raise ValueError("На новом месте уже есть студент")
         db.execute(
-            "UPDATE exam_places SET device_id = ?, submission = NULL WHERE device_id = ? AND exam_id = ?",
+            "UPDATE exam_places SET device_id = ? WHERE device_id = ? AND exam_id = ?",
             (destination, device_id, exam_id),
         )
         for moved in (device_id, destination):
@@ -321,32 +330,4 @@ def teacher_command(
                 (json.dumps(observation), device_id),
             )
         return confirmation
-    after_exit = (
-        active["examId"] == exam_id
-        and can_submit_after_exit(place, observation, binding)
-        and ended_guest_matches(observation, target)
-    )
-    if not after_exit:
-        selected_guest(db, device, exam_id, target, now)
-        if observation.get("networkWorkStarted") and not network_work_acknowledged(db, device_id, observation, now):
-            raise ValueError("Ожидается подтверждение закрытия Moodle на ПК")
-        snapshot = device_status(db, device, now, READINESS_TIMEOUT)
-        if (binding is not None and binding["closed"]) or not snapshot["readiness"][
-            "guestReady"
-        ]:
-            raise ValueError("Сначала подтвердите место и текущий сеанс Guest")
-    previous = submission_for_place(place, binding)
-    if previous and same_fields(previous, target, SESSION_FIELDS):
-        return previous
-    receipt = {**target, "confirmedUtc": iso_utc(now), "confirmedByUid": uid}
-    if binding is None:
-        db.execute(
-            "UPDATE exam_places SET submission = ? WHERE device_id = ? AND exam_id = ?",
-            (json.dumps(receipt), device_id, exam_id),
-        )
-    else:
-        db.execute(
-            "UPDATE lti_guest_bindings SET submission = ? WHERE cert_id = ?",
-            (json.dumps(receipt), binding["cert_id"]),
-        )
-    return receipt
+    raise ValueError("Неизвестная команда")

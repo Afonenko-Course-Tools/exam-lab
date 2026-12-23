@@ -3,7 +3,7 @@
 import json
 from exam_controller.contracts import clock
 from exam_controller.exams.campaigns import record_campaign
-from exam_controller.contracts.constants import ASSIGNMENT_FIELDS, READINESS_CLOCK_SKEW
+from exam_controller.contracts.constants import ASSIGNMENT_FIELDS, READINESS_CLOCK_SKEW, READINESS_TIMEOUT
 from exam_controller.devices.registry import (
     assign_locked,
     assignment,
@@ -12,8 +12,8 @@ from exam_controller.devices.registry import (
     current_assignment,
 )
 from exam_controller.contracts.errors import RequestError
-from exam_controller.exams.assignments import auto_assign_ready_places
-from exam_controller.exams.sessions import campaign_observation, read_campaign_guest
+from exam_controller.exams.assignments import auto_assign_ready_places, exam_window
+from exam_controller.exams.sessions import campaign_observation, read_campaign_guest, verified_absence
 from exam_controller.contracts.validation import iso_utc
 from exam_controller.devices.readiness import newer_report, observation_age, record_readiness, read_readiness
 
@@ -34,17 +34,25 @@ def network_phase(db, device_id, active, now):
     }
 
 
-def poll(db, device_id, token, result, readiness=None, client=None, *, compatibility=None):
+def poll(db, device_id, token, result, readiness=None, client=None, *, compatibility=None, route_dir=None):
     db.execute("BEGIN IMMEDIATE")
     device = authenticated_device(db, device_id, token)
     now = clock.utc_now()
     active = current_assignment(db, device_id)
+    recovery = (client or {}).get("support", {}).get("recovery")
+    if recovery:
+        previous = db.execute("SELECT * FROM device_boots WHERE device_id = ?", (device_id,)).fetchone()
+        if (result is not None or readiness is not None or recovery["bootUtc"] > iso_utc(now)
+                or not -READINESS_CLOCK_SKEW <= observation_age(recovery["observedUtc"], now) < READINESS_TIMEOUT
+                or previous and (recovery["bootUtc"], recovery["observedUtc"]) <= (previous["boot_utc"], previous["observed_utc"])):
+            raise RequestError("invalid-recovery")
+    boot = recovery or readiness
     # Допуск часов касается только времени пробы. Будущая загрузка не
     # подтверждает новый сеанс и не вправе отменить текущее назначение.
     boot_confirmed = (
-        readiness is not None
-        and readiness["bootUtc"] <= iso_utc(now)
-        and observation_age(readiness["observedUtc"], now) >= -READINESS_CLOCK_SKEW
+        boot is not None
+        and boot["bootUtc"] <= iso_utc(now)
+        and observation_age(boot["observedUtc"], now) >= -READINESS_CLOCK_SKEW
     )
     if boot_confirmed:
         db.execute(
@@ -52,7 +60,7 @@ def poll(db, device_id, token, result, readiness=None, client=None, *, compatibi
             ON CONFLICT(device_id) DO UPDATE SET boot_utc=excluded.boot_utc,
                 observed_utc=excluded.observed_utc, received_utc=excluded.received_utc
             WHERE (excluded.boot_utc, excluded.observed_utc) > (device_boots.boot_utc, device_boots.observed_utc)""",
-            (device_id, readiness["bootUtc"], readiness["observedUtc"], iso_utc(now)),
+            (device_id, boot["bootUtc"], boot["observedUtc"], iso_utc(now)),
         )
     # Подтверждение новой загрузки закрывает и неполученное старое назначение.
     if boot_confirmed and active["mode"] == "exam":
@@ -60,7 +68,7 @@ def poll(db, device_id, token, result, readiness=None, client=None, *, compatibi
         current_boot = db.execute(
             "SELECT boot_utc FROM device_boots WHERE device_id = ?", (device_id,)
         ).fetchone()
-        if current_boot and bound != current_boot["boot_utc"]:
+        if recovery or (current_boot and bound != current_boot["boot_utc"]):
             db.execute(
                 "UPDATE lti_guest_bindings SET closed = 1 WHERE device_id = ? AND closed = 0",
                 (device_id,),
@@ -94,7 +102,7 @@ def poll(db, device_id, token, result, readiness=None, client=None, *, compatibi
         "UPDATE devices SET last_seen = ?, latest_report = ?, last_applied = ? WHERE device_id = ?",
         (iso_utc(now), latest_report, last_applied, device_id),
     )
-    record_readiness(
+    accepted = record_readiness(
         db,
         device_id,
         active,
@@ -105,7 +113,12 @@ def poll(db, device_id, token, result, readiness=None, client=None, *, compatibi
         client=client,
     )
     command = record_campaign(db, device_id, client, result, readiness, active, now)
-    auto_assign_ready_places(db, now, device_id=device_id, compatibility=compatibility)
+    if (accepted and active["mode"] == "exam" and client and client["guestState"] == "absent"
+            and exam_window(db, active["examId"], now)["state"] == "ended"
+            and verified_absence(db, device_id, active, now)):
+        assign_locked(db, device_id, None)
+    elif not recovery:
+        auto_assign_ready_places(db, now, device_id=device_id, compatibility=compatibility, route_dir=route_dir)
     active = current_assignment(db, device_id)
     response = {"deviceId": device_id, **active}
     if command:

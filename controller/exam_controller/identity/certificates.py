@@ -19,6 +19,7 @@ from exam_controller.contracts.constants import (
 )
 from exam_controller.devices.registry import authenticated_device, current_assignment
 from exam_controller.contracts.errors import CertificateUnavailable, RequestError
+from exam_controller.exams.route import route_decision
 from exam_controller.exams.assignments import exam_window, require_exam_window, selected_window
 from exam_controller.contracts.validation import (
     iso_utc,
@@ -350,14 +351,14 @@ def revoke_lti_certificate(db, cert_id):
         raise ValueError("Недопустимый идентификатор сертификата")
     db.execute("BEGIN IMMEDIATE")
     result = db.execute(
-        "UPDATE lti_guest_bindings SET state = 'revoked', submission = NULL WHERE cert_id = ?",
+        "UPDATE lti_guest_bindings SET state = 'revoked' WHERE cert_id = ?",
         (cert_id,),
     )
     if result.rowcount != 1:
         raise ValueError("Сертификат не зарегистрирован")
 
 
-def record_lti_binding(db, payload, now=None, *, automatic_issuance_exams=()):
+def record_lti_binding(db, payload, now=None, *, automatic_issuance_exams=(), route_dir=None):
     if not valid_lti_payload(payload):
         raise RequestError("invalid-lti-binding")
     cert_id, gateway_exam, uid = payload["certId"], payload["examId"], payload["uid"]
@@ -414,10 +415,25 @@ def record_lti_binding(db, payload, now=None, *, automatic_issuance_exams=()):
     ):
         if exam_window(db, exam_id, now)["state"] != "active":
             return HTTPStatus.CONFLICT
+    def route_open():
+        if route_dir is None:
+            return True
+        decision = route_decision(route_dir, gateway_exam, now, exam_window(db, exam_id, now)["endsUtc"], uid)
+        if decision["ready"]:
+            return True
+        observation["routeIssue"] = decision["reason"]
+        db.execute("UPDATE device_campaign SET guest_observation = ? WHERE device_id = ?",
+                   (json.dumps(observation), device_id))
+        return False
+
     if binding["uid"] == uid:
         if binding["state"] != "verified":
             return HTTPStatus.CONFLICT
         if not observation.get("networkWorkStarted"):
+            if not route_open():
+                return HTTPStatus.SERVICE_UNAVAILABLE
+            observation.pop("routeIssue", None)
+            observation["networkRequestedUtc"] = iso_utc(now)
             observation["networkWorkStarted"] = True
             db.execute(
                 "UPDATE device_campaign SET guest_observation = ? WHERE device_id = ?",
@@ -453,12 +469,16 @@ def record_lti_binding(db, payload, now=None, *, automatic_issuance_exams=()):
             (uid, cert_id),
         )
         db.executemany(
-            "UPDATE lti_guest_bindings SET state = 'conflict', submission = NULL WHERE cert_id = ?",
+            "UPDATE lti_guest_bindings SET state = 'conflict' WHERE cert_id = ?",
             ((affected,) for affected in (cert_id, *conflicts)),
         )
         return HTTPStatus.CONFLICT
     if unresolved:
         return HTTPStatus.CONFLICT
+    if not route_open():
+        return HTTPStatus.SERVICE_UNAVAILABLE
+    observation.pop("routeIssue", None)
+    observation["networkRequestedUtc"] = iso_utc(now)
     db.execute(
         "UPDATE lti_guest_bindings SET uid = ?, student = ?, state = 'verified' WHERE cert_id = ?",
         (uid, payload["student"], cert_id),

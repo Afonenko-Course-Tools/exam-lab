@@ -242,6 +242,14 @@ try {
     Assert-InactiveGuestEvidence $false @($profile) 0
     Assert-InactiveGuestEvidence $false @($profile) 2
     Assert-InactiveGuestEvidence $false @() 1
+    & $module {
+        param($account)
+        if (!(Test-ExamLabInactiveGuestEvidence $account @() 1 -RemovalConfirmed) -or
+            (Test-ExamLabInactiveGuestEvidence $account @() 0 -RemovalConfirmed)) { throw 'Проверка очищенного профиля' }
+        $enabled = $account.PSObject.Copy()
+        $enabled.Enabled = $true
+        if (Test-ExamLabInactiveGuestEvidence $enabled @() 1 -RemovalConfirmed) { throw 'Guest вновь включён' }
+    } $inactive
     Assert-InactiveGuestEvidence $false @($profile,$profile) 1
     $profile.Loaded = $true
     Assert-InactiveGuestEvidence $false @($profile) 1

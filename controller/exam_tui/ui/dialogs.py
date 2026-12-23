@@ -17,8 +17,6 @@ from exam_tui.presentation.places import (
     place_label,
     place_student,
     place_title,
-    visible_guest_exit,
-    visible_submission,
 )
 
 
@@ -128,7 +126,6 @@ class PlaceDialog(Dialog):
         Binding(key, f"choose('{name}')", show=False)
         for key, name in (
             ("1", "guest"),
-            ("2", "submit"),
             ("3", "dismiss-alert"),
             ("4", "recover-normal"),
             ("5", "bind"),
@@ -163,11 +160,6 @@ class PlaceDialog(Dialog):
         guest_confirmable = (
             row["guestState"] == "present" and bool(student) and not pending
         )
-        can_submit = (row["guestReady"] and student and not pending) or (
-            row.get("canSubmitAfterExit")
-            and not pending
-            and visible_guest_exit(row, manual=self.manual)
-        )
         with Vertical(classes="dialog"):
             yield Static(name, classes="dialog-title", markup=False)
             with VerticalScroll(classes="dialog-content"):
@@ -186,13 +178,6 @@ class PlaceDialog(Dialog):
                     "1 Сверить Guest",
                     id="guest",
                     disabled=not (guest_confirmable and row["machineReady"]),
-                )
-                yield Button(
-                    "2 Сдача",
-                    id="submit",
-                    variant="success",
-                    disabled=not can_submit
-                    or visible_submission(row, manual=self.manual),
                 )
                 if self.owner:
                     yield Button(

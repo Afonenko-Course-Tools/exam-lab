@@ -32,7 +32,6 @@ def computer(number, *, blocked=False):
         "reportReason": "normal-sources-confirmed-usb-pending",
         "alert": None,
         "alerts": [],
-        "submitted": False,
         "examAdmission": {
             "ready": not blocked,
             "reason": "ПК отстаёт на 114 с" if blocked else "Можно назначить",

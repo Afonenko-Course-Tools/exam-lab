@@ -4,6 +4,7 @@ $ErrorActionPreference='Stop'
 . "$PSScriptRoot/../../../windows/policies/files/GuestFileDeny.ps1"
 . "$PSScriptRoot/../../../windows/applocker/StrictGuestApps.ps1"
 . "$PSScriptRoot/../../../windows/runtime/modules/StrictPrograms.ps1"
+. "$PSScriptRoot/../../../windows/policies/files/StrictGuestFiles.ps1"
 . "$PSScriptRoot/../../../windows/runtime/modules/StrictGuest.ps1"
 
 $system = [pscustomobject]@{DriveLetter='C:'; DeviceID='os'; FileSystem='NTFS'; BootVolume=$true}

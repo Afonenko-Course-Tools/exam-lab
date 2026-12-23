@@ -238,12 +238,37 @@ def parse_client(obj, readiness):
         raise RequestError("invalid-network-phase")
     if "support" in obj:
         support = obj["support"]
+        if isinstance(support, dict) and "recovery" in support:
+            recovery = support["recovery"]
+            if (
+                readiness is not None or state is not None or obj["alert"] is not None
+                or install is not None or support.get("console") != "unknown"
+                or not isinstance(recovery, dict)
+                or recovery.keys() != {"bootUtc", "observedUtc", "reason"}
+                or recovery["reason"] not in ("previous-guest", "boot-normal-pending", "account-restart", "account-manager")
+                or not valid_utc(recovery["bootUtc"]) or not valid_utc(recovery["observedUtc"])
+                or recovery["bootUtc"] > recovery["observedUtc"]
+            ):
+                raise RequestError("invalid-recovery")
+        if isinstance(support, dict) and "fileProgress" in support:
+            progress = support["fileProgress"]
+            if (
+                support.get("guestIssue") != "files-checking"
+                or not isinstance(progress, dict)
+                or progress.keys() != {"stage", "done", "total", "seconds"}
+                or progress["stage"] not in ("scan", "apply", "verify", "retry", "rollback")
+                or any(type(progress[k]) is not int or not 0 <= progress[k] <= 2**40
+                       for k in ("done", "total", "seconds"))
+                or (progress["stage"] == "scan" and progress["total"])
+                or (progress["stage"] in ("apply", "rollback") and progress["done"] > progress["total"])
+            ):
+                raise RequestError("invalid-file-progress")
         status_fields = {"computerName", "autoLogon", "console"}
         if (
             not isinstance(support, dict)
             or not status_fields
             <= support.keys()
-            <= status_fields | {"sshFingerprint", "adminName", "usersSignedOut", "guestIssue"}
+            <= status_fields | {"sshFingerprint", "adminName", "usersSignedOut", "guestIssue", "fileProgress", "recovery"}
             or (
                 "guestIssue" in support and (
                     support["guestIssue"] not in GUEST_ISSUES
@@ -299,6 +324,8 @@ def parse_poll(payload):
             None,
             parse_client(obj["client"], None) if "client" in obj else None,
         )
+    if isinstance(obj.get("client"), dict) and isinstance(obj["client"].get("support"), dict) and "recovery" in obj["client"]["support"]:
+        raise RequestError("invalid-recovery")
     if not isinstance(result, dict) or result.keys() != RESULT_FIELDS:
         raise RequestError("invalid-result")
     revision = result["revision"]

@@ -17,9 +17,42 @@ function Invoke-ExamLabBootNormal([string]$BootUtc) {
         $normal.OwnSourceNormal -ne $true -or -not $normal.Normal.SourceCleanupCompleted -or
         ($normal.EffectiveMode -cne 'normal' -and -not $readbackPending) -or
         $normal.Normal.Collection.Errors.Count -or $normal.Normal.AutoLogon -cnotin @('NotPending','Restored')) {
-        throw 'Восстановление normal при загрузке не подтверждено.'
+        $failure = [InvalidOperationException]::new('Восстановление normal при загрузке не подтверждено.')
+        if ($normal.IdentityUnconfirmed -and $normal.PSObject.Properties['UnlistedAccounts'] -and
+            @($normal.UnlistedAccounts | Where-Object Name -CMatch $script:SharedPcGuestName).Count) {
+            $failure.Data['PreviousGuest'] = $true
+        }
+        throw $failure
     }
     Write-ControllerJson $path ([ordered]@{ BootUtc=$BootUtc; Completed=$true })
+}
+
+# Самостоятельная попытка связи после локального normal. Не читаем старое
+# назначение, не исполняем ответ и не записываем маркер успешной загрузки.
+function Send-ExamLabRecoveryStatus($BootUtc, $Failure) {
+    $now = Get-ControllerUtc
+    $reason = if ($Failure.Data['PreviousGuest']) { 'previous-guest' } else { 'boot-normal-pending' }
+    $health = [ordered]@{
+        BootUtc=$BootUtc; FirstAttemptUtc=$now; LastAttemptUtc=$now
+        FirstValidContactUtc=$null; LastValidContactUtc=$null; Status='LocalError'; Reason=$reason
+        ActionDetail=$Failure.Message; Readiness=$null; GuestObservation=$null; LtiStatus=$null
+    }
+    $client = $null
+    try {
+        Assert-SafePath $script:ControllerConfigurationFile
+        $config = Read-ControllerConfiguration $script:ControllerConfigurationFile
+        $client = New-ExamLabHttpClient
+        $report = @{
+            installation=$null; guestState=$null; alert=$null
+            support=@{computerName=$env:COMPUTERNAME; autoLogon='unknown'; console='unknown'
+                recovery=@{bootUtc=$BootUtc; observedUtc=$now; reason=$reason}}
+        }
+        $null = Invoke-ControllerRequest $client $config $null $null -ClientReport $report -ResponseEnvelope
+        $health.FirstValidContactUtc = $health.LastValidContactUtc = Get-ControllerUtc
+    } catch { $health.Status='Unavailable' }
+    finally { if ($client) { $client.Dispose() } }
+    if (Test-ExistingFile $script:ControllerHealthFile) { Assert-SafePath $script:ControllerHealthFile }
+    Write-ControllerJson $script:ControllerHealthFile $health
 }
 
 function Invoke-ExamLabControllerLoop {
@@ -36,6 +69,8 @@ function Invoke-ExamLabControllerLoop {
         try { Invoke-ExamLabBootNormal $bootUtc; break }
         catch {
             Write-Warning ('Локальный normal при загрузке будет повторён: ' + $_.Exception.Message)
+            try { Send-ExamLabRecoveryStatus $bootUtc $_.Exception }
+            catch { Write-Warning 'Отчёт восстановления недоступен.' }
             Start-Sleep -Milliseconds 15000
         }
     }
@@ -76,7 +111,8 @@ function Invoke-ExamLabControllerLoop {
             catch {
                 $health.Status='LocalError'; $health.Reason='boot-normal-pending'
                 $health.ActionDetail=$_.Exception.Message
-                Write-ControllerJson $script:ControllerHealthFile $health
+                try { Send-ExamLabRecoveryStatus $bootUtc $_.Exception }
+                catch { Write-Warning 'Отчёт восстановления недоступен.' }
                 Start-Sleep -Milliseconds 15000
                 continue
             }

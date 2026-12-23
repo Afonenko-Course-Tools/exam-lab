@@ -7,21 +7,21 @@ from exam_controller.contracts import clock
 from exam_controller.exams.alerts import display_alert
 from exam_controller.exams.campaigns import (
     confirmed_report,
+    support_snapshot,
     installation_status,
     is_local_cleanup,
 )
 from exam_controller.contracts.constants import READINESS_TIMEOUT, SESSION_FIELDS
-from exam_controller.exams.assignments import exam_window, exam_admission
-from exam_controller.contracts.validation import iso_utc
+from exam_controller.exams.assignments import exam_window, exam_admission, recovery_block
+from exam_controller.exams.route import ACK_SECONDS
+from exam_controller.contracts.validation import iso_utc, parse_utc
 from exam_controller.devices.readiness import device_status, preparation_pending, readiness_snapshots
 from exam_controller.exams.sessions import (
     campaign_observation,
-    can_submit_after_exit,
-    ended_guest_matches,
     get_lti_binding,
     get_place,
     read_campaign_guest,
-    submission_for_place,
+    exit_target,
     verified_lti,
     network_work_acknowledged,
     network_phase_acknowledged,
@@ -171,28 +171,19 @@ def teacher_snapshot(
             ]
     alerts = [display_alert(row, observation, now) for row in alert_rows]
     report = confirmed_report(db, device_id, active, snapshot["latestReport"], now)
-    submission = submission_for_place(place, binding)
-    eligible_exit = can_submit_after_exit(place, observation, binding)
     session_student = None
-    if observation and (observation["state"] == "present" or eligible_exit):
+    if observation and observation["state"] == "present":
         if binding is None and not automatic_lti:
             session_student = observation.get("confirmedStudent")
-        elif verified_lti(binding) and (
-            eligible_exit
-            or (not binding["closed"] and snapshot["readiness"]["machineReady"])
-        ):
+        elif verified_lti(binding) and not binding["closed"] and snapshot["readiness"]["machineReady"]:
             session_student = binding["student"]
-    normal_target = (
-        {key: submission[key] for key in SESSION_FIELDS}
-        if not is_local_cleanup(report) and ended_guest_matches(observation, submission)
-        else None
-    )
+    normal_target = exit_target(db, device_id, active, now) if intended_exam and not is_local_cleanup(report) else None
     report_status = "pending"
     if snapshot["connection"] != "fresh":
         report_status = "offline"
     elif report:
         report_status = report["outcome"]
-    network_pending = bool(observation and observation.get("networkWorkStarted")
+    network_pending = bool(observation and observation["state"] != "absent" and observation.get("networkWorkStarted")
         and not network_work_acknowledged(db, device_id, observation, now))
     login_pending = bool(observation and observation["state"] == "present"
         and not observation.get("networkWorkStarted")
@@ -209,13 +200,6 @@ def teacher_snapshot(
         and observation["state"] == "present"
         and snapshot["readiness"]["guestReady"]
     )
-    current_boot = db.execute(
-        "SELECT boot_utc FROM device_boots WHERE device_id = ?", (device_id,)
-    ).fetchone()
-    current_submission = bool(
-        submission
-        and (not current_boot or submission.get("bootUtc") == current_boot["boot_utc"])
-    )
     summary = {
         "deviceId": device_id,
         "student": place["student"] if place else None,
@@ -227,7 +211,7 @@ def teacher_snapshot(
         if binding and observation and observation["state"] == "present"
         else None,
         "installation": installation_status(db, device_id, version, now, compatibility),
-        "examAdmission": admission_block or exam_admission(
+        "examAdmission": recovery_block(support_snapshot(db, device_id, now)) or admission_block or exam_admission(
             db, device_id, active, report, exam_id, version, now, automatic_lti, compatibility,
             preview=True,
         ),
@@ -250,10 +234,7 @@ def teacher_snapshot(
         else True,
         "guestState": observation["state"] if observation else None,
         "guestIssue": snapshot["readiness"]["guestIssue"] if observation and observation["state"] == "unknown" else None,
-        "submitted": current_submission,
-        "submissionSource": ("lti" if binding else "manual") if submission else None,
         "lastGuestExit": last_exit,
-        "canSubmitAfterExit": eligible_exit and submission is None,
         "normalTarget": normal_target,
         "canReturnToNormal": bool(
             intended_exam and (is_local_cleanup(report) or normal_target)
@@ -262,6 +243,16 @@ def teacher_snapshot(
         if alerts
         else None,
     }
+    if (admission_block and admission_block["code"] == "route-blocked" and intended_exam
+            and observation and not observation.get("networkWorkStarted") and summary["admissionsOpen"]):
+        summary["routeIssue"] = admission_block["reason"]
+    if observation and observation.get("routeIssue"):
+        summary["routeIssue"] = observation["routeIssue"]
+    if network_pending and observation.get("networkRequestedUtc"):
+        seconds = (now - parse_utc(observation["networkRequestedUtc"])).total_seconds()
+        summary["networkAckOverdue"] = seconds >= ACK_SECONDS
+    if intended_exam and "fileProgress" in snapshot["readiness"]:
+        summary["fileProgress"] = snapshot["readiness"]["fileProgress"]
     if details:
         if automatic_lti:
             snapshot["readiness"]["guestReady"] = guest_ready
@@ -269,7 +260,6 @@ def teacher_snapshot(
             {
                 "device": snapshot,
                 "alerts": alerts,
-                "submission": submission,
                 "guestObservation": {
                     key: observation[key]
                     for key in (

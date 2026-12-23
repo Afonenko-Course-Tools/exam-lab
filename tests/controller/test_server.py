@@ -490,7 +490,7 @@ class ControllerTest(unittest.TestCase):
         self.assertEqual(409, send(request)[0])
         self.assertEqual(409, self.post_lti(self.lti_payload(cert_id, "a", "Студент Moodle")))
 
-    def test_lti_binding_opt_in_exact_exit_submission_and_normal_without_roster(self):
+    def test_lti_binding_opt_in_exact_exit_and_normal_without_roster(self):
         clock = self.clock("2026-11-24T17:00:15.000Z")
         report, first, second, _ = self.lti_seats(clock)
         a = self.lti_payload(self.lti_certificate(first, "01"), "a", "Первый студент LTI")
@@ -519,15 +519,14 @@ class ControllerTest(unittest.TestCase):
         one, two = self.teacher("list")["places"]
         ended = {**first, "student": a["student"], "exitedUtc": iso_utc(clock.return_value), "source": "lti"}
         self.assertEqual(ended, one["lastGuestExit"])
-        self.assertTrue(one["canSubmitAfterExit"])
+        self.assertEqual(first, one["normalTarget"])
+        self.assertIsNone(one["sessionStudent"])
         self.assertTrue(two["guestReady"])
         self.assertEqual(b["student"], two["sessionStudent"])
-        self.teacher("submit", deviceId="pc-01", target=first)
         result = self.teacher("normal", devices="*", targets={"pc-01": first})
         self.assertEqual(["pending", "blocked"], [row["status"] for row in result])
         one, two = self.teacher("list")["places"]
-        self.assertEqual(("normal", ended, True), (one["assignedMode"], one["lastGuestExit"], one["submitted"]))
-        self.assertEqual("lti", one["submissionSource"])
+        self.assertEqual(("normal", ended), (one["assignedMode"], one["lastGuestExit"]))
         self.assertEqual(("exam", b["student"], True), (two["assignedMode"], two["sessionStudent"], two["guestReady"]))
 
     def test_lti_automatic_exam_requires_signed_identity_even_with_legacy_roster(self):
@@ -536,7 +535,6 @@ class ControllerTest(unittest.TestCase):
         checks = ["file", "project", "wazuh"]
         self.teacher("bind", deviceId="pc-01", student="Учебная запись")
         self.teacher("guest", deviceId="pc-01", target=target, checks=checks)
-        self.teacher("submit", deviceId="pc-01", target=target)
 
         def automatic(action, **fields):
             return self.teacher(action, automatic_lti_exams={"exam-a"}, **fields)
@@ -544,15 +542,15 @@ class ControllerTest(unittest.TestCase):
         row = automatic("details", deviceId="pc-01")
         self.assertIsNone(row["student"])
         self.assertIsNone(row["sessionStudent"])
-        self.assertFalse(row["submitted"] or row["guestReady"] or row["device"]["readiness"]["guestReady"])
+        self.assertFalse(row["guestReady"] or row["device"]["readiness"]["guestReady"])
         for action, fields in (("bind", {"student": "Другая запись"}), ("move", {"destination": "pc-02"}),
-                               ("guest", {"target": target, "checks": checks}), ("submit", {"target": target})):
+                               ("guest", {"target": target, "checks": checks})):
             with self.subTest(action=action), self.assertRaisesRegex(ValueError, "Moodle"):
                 automatic(action, deviceId="pc-01", **fields)
 
         clock.return_value += timedelta(seconds=1)
         self.observe_guest(clock, report, target, "absent")
-        result = automatic("normal", devices=["pc-01"], targets={"pc-01": target})
+        result = automatic("normal", devices=["pc-01"], targets={"pc-01": {**target, "guestSessionId": "wrong"}})
         self.assertEqual("blocked", result[0]["status"])
 
         clock.return_value += timedelta(seconds=1)
@@ -602,7 +600,6 @@ class ControllerTest(unittest.TestCase):
         self.server.lti_binding_token = "d" * 64
         self.teacher("bind", deviceId="pc-01", student="Ручная запись")
         self.teacher("guest", deviceId="pc-01", target=first, checks=["file", "project", "wazuh"])
-        self.teacher("submit", deviceId="pc-01", target=first)
         a = self.lti_payload(self.lti_certificate(first, "01"), "a", "Другой студент LTI")
         b = self.lti_payload(self.lti_certificate(second, "02", device_id="pc-02", minutes=1), "b", "Студент LTI")
         clock.return_value += timedelta(seconds=READINESS_TIMEOUT)
@@ -614,7 +611,6 @@ class ControllerTest(unittest.TestCase):
         replaced = self.teacher("details", deviceId="pc-01")
         self.assertEqual(("Другой студент LTI", "Ручная запись"), (replaced["sessionStudent"], replaced["student"]))
         self.assertFalse(replaced["guestReady"])
-        self.assertFalse(replaced["submitted"])
         clock.return_value += timedelta(seconds=20)
         self.observe_guest(clock, report, second, "present", device_id="pc-02", token=second_token)
         self.assertEqual(409, self.post_lti(b))
@@ -652,7 +648,7 @@ class ControllerTest(unittest.TestCase):
         self.assertEqual("revoked", rotated["sessionIdentityStatus"])
         self.assertIsNone(rotated["sessionStudent"])
 
-    def test_submit_after_observed_exit_and_targeted_normal_are_isolated_by_device(self):
+    def test_observed_exit_and_targeted_normal_are_isolated_by_device(self):
         clock = self.clock("2026-11-24T17:00:15.000Z")
         with closing(connect(self.path)) as db, db:
             second_token = register(db, "pc-02")
@@ -673,38 +669,28 @@ class ControllerTest(unittest.TestCase):
         clock.return_value += timedelta(seconds=1)
         self.observe_guest(clock, report, {**first, "guestSessionId": None}, "unknown")
         self.assertIsNone(self.teacher("details", deviceId="pc-01")["lastGuestExit"])
-        with self.assertRaisesRegex(ValueError, "Сеанс Guest изменился"):
-            self.teacher("submit", deviceId="pc-01", target=first)
+        self.assertIsNone(self.teacher("details", deviceId="pc-01")["normalTarget"])
         clock.return_value += timedelta(seconds=1)
         self.observe_guest(clock, report, first, "absent")
         exited = {**first, "student": "Первый Студент", "exitedUtc": iso_utc(clock.return_value), "source": "manual"}
         first_place, second_place = self.teacher("list")["places"]
         self.assertEqual(exited, first_place["lastGuestExit"])
-        self.assertEqual(exited["student"], first_place["sessionStudent"])
-        self.assertEqual("manual", first_place["sessionStudentSource"])
-        self.assertTrue(first_place["canSubmitAfterExit"])
-        self.assertFalse(first_place["canReturnToNormal"])
+        self.assertIsNone(first_place["sessionStudent"])
+        self.assertTrue(first_place["canReturnToNormal"])
         self.assertFalse(first_place["guestReady"])
         self.assertTrue(second_place["guestReady"])
         self.assertEqual("Второй Студент", second_place["sessionStudent"])
         self.assertIsNone(second_place["lastGuestExit"])
         for wrong in ({**first, "revision": 1}, {**first, "bootUtc": "2026-11-24T16:59:00.000Z"}, second):
-            with self.subTest(wrong=wrong), self.assertRaisesRegex(ValueError, "Сеанс Guest изменился"):
-                self.teacher("submit", deviceId="pc-01", target=wrong)
-        with self.assertRaisesRegex(ValueError, "Сеанс Guest изменился"):
-            self.teacher("submit", deviceId="pc-02", target=first)
-        self.teacher("bind", exam_id="exam-b", deviceId="pc-01", student="Первый Студент")
-        with self.assertRaisesRegex(ValueError, "Сеанс Guest изменился"):
-            self.teacher("submit", exam_id="exam-b", deviceId="pc-01", target=first)
+            with self.subTest(wrong=wrong):
+                result = self.teacher("normal", devices=["pc-01"], targets={"pc-01": wrong})
+                self.assertEqual("blocked", result[0]["status"])
+        self.assertEqual("blocked", self.teacher("normal", devices=["pc-02"], targets={"pc-02": first})[0]["status"])
 
         clock.return_value += timedelta(seconds=1)
         self.observe_guest(clock, report, first, "absent")
-        receipt = self.teacher("submit", deviceId="pc-01", target=first)
-        self.assertEqual(receipt, self.teacher("submit", deviceId="pc-01", target=first))
         current = self.teacher("details", deviceId="pc-01")
         self.assertEqual(exited, current["lastGuestExit"])
-        self.assertTrue(current["submitted"])
-        self.assertFalse(current["canSubmitAfterExit"])
         self.assertTrue(current["canReturnToNormal"])
         self.assertEqual(first, current["normalTarget"])
         self.assertIn("обновлённой панели", self.teacher("normal", devices=["pc-01"])[0]["reason"])
@@ -716,7 +702,6 @@ class ControllerTest(unittest.TestCase):
         self.assertIsNone(first_place["normalTarget"])
         self.assertEqual("exam", second_place["assignedMode"])
         self.assertTrue(second_place["guestReady"])
-        self.assertFalse(second_place["submitted"])
         self.assertEqual("unchanged", self.teacher("normal", devices=["pc-01"], targets={"pc-01": first})[0]["status"])
 
     def test_new_guest_boot_staleness_and_seat_changes_invalidate_old_completion(self):
@@ -740,31 +725,24 @@ class ControllerTest(unittest.TestCase):
         stale = self.teacher("details", deviceId="pc-01")
         self.assertEqual(old_exit, stale["lastGuestExit"])
         self.assertEqual(READINESS_TIMEOUT, stale["connectionAgeSeconds"])
-        self.assertFalse(stale["canSubmitAfterExit"])
-        with self.assertRaisesRegex(ValueError, "Сеанс Guest изменился"):
-            self.teacher("submit", deviceId="pc-01", target=target)
+        self.assertIsNone(stale["normalTarget"])
         self.observe_guest(clock, report, target, "absent")
-        self.teacher("submit", deviceId="pc-01", target=target)
 
         replacement = {**target, "guestSessionId": "guest-b"}
         clock.return_value += timedelta(seconds=1)
         self.observe_guest(clock, report, replacement, "unknown")
         unknown = self.teacher("details", deviceId="pc-01")
         self.assertEqual(target["guestSessionId"], unknown["guestObservation"]["lastGuestSessionId"])
-        self.assertFalse(unknown["submitted"])
+        self.assertIsNone(unknown["normalTarget"])
         clock.return_value += timedelta(seconds=1)
         self.observe_guest(clock, report, replacement, "present")
         fresh = self.teacher("details", deviceId="pc-01")
         self.assertEqual(old_exit, fresh["lastGuestExit"])
         self.assertIsNone(fresh["sessionStudent"])
-        self.assertFalse(fresh["submitted"])
         self.assertFalse(fresh["canReturnToNormal"])
         self.teacher("guest", deviceId="pc-01", target=replacement, checks=["file", "project", "wazuh"])
         clock.return_value += timedelta(seconds=1)
         self.observe_guest(clock, report, replacement, "absent")
-        self.teacher("submit", deviceId="pc-01", target=replacement)
-        with self.assertRaisesRegex(ValueError, "Сеанс Guest изменился"):
-            self.teacher("submit", deviceId="pc-01", target=target)
         result = self.teacher("normal", devices=["pc-01"], targets={"pc-01": target})[0]
         self.assertEqual("blocked", result["status"])
         self.assertIn("Сеанс Guest изменился", result["reason"])
@@ -772,9 +750,6 @@ class ControllerTest(unittest.TestCase):
         self.teacher("bind", deviceId="pc-01", student="Учебный Студент")
         self.teacher("move", deviceId="pc-01", destination="pc-02")
         self.teacher("move", deviceId="pc-02", destination="pc-01")
-        with self.assertRaisesRegex(ValueError, "Сеанс Guest изменился"):
-            self.teacher("submit", deviceId="pc-01", target=replacement)
-        self.assertFalse(self.teacher("details", deviceId="pc-01")["canSubmitAfterExit"])
 
         third = {**target, "guestSessionId": "guest-c"}
         clock.return_value += timedelta(seconds=1)
@@ -782,14 +757,11 @@ class ControllerTest(unittest.TestCase):
         self.teacher("guest", deviceId="pc-01", target=third, checks=["file", "project", "wazuh"])
         clock.return_value += timedelta(seconds=1)
         self.observe_guest(clock, report, third, "absent")
-        self.teacher("submit", deviceId="pc-01", target=third)
         clock.return_value += timedelta(seconds=1)
         new_boot = iso_utc(clock.return_value)
         self.observe_guest(clock, {**report, "observedUtc": new_boot}, {**third, "bootUtc": new_boot}, "absent")
         rebooted = self.teacher("details", deviceId="pc-01")
         self.assertEqual(third["bootUtc"], rebooted["lastGuestExit"]["bootUtc"])
-        self.assertFalse(rebooted["canSubmitAfterExit"])
-        self.assertFalse(rebooted["submitted"])
         self.assertFalse(rebooted["canReturnToNormal"])
 
     def test_local_normal_recovery_keeps_override_and_closes_old_exam(self):

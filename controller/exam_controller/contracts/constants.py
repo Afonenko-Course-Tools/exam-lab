@@ -159,7 +159,6 @@ TEACHER_ACTIONS = {
     "exam": {"devices"},
     "normal": {"devices"},
     "guest": {"deviceId", "target", "checks"},
-    "submit": {"deviceId", "target"},
     "dismiss": {"deviceId", "target"},
     "recover-normal": {"deviceId", "revision"},
 }

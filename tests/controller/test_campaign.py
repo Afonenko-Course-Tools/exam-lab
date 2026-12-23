@@ -107,6 +107,161 @@ class CampaignTest(TestCase):
         target = {key: alert[key] for key in ("revision", "bootUtc", "guestSessionId", "alertId")}
         return report, alert, target
 
+    def test_closed_window_waits_for_current_clean_exit(self):
+        self.action("start-exam")
+        report = self.applied(self.assign())
+        self.send(report, guest="present", session=self.session)
+        self.action("end-exam")
+        self.assertEqual("exam", self.send(report, guest="absent")["mode"])  # тот же timestamp
+        self.advance(1)
+        self.assertEqual("exam", self.send(report, guest="present", session=self.session)["mode"])
+        self.advance(1)
+        self.assertEqual("exam", self.send(report, guest="unknown")["mode"])
+        self.advance(1)
+        self.assertEqual("normal", self.send(report, guest="absent")["mode"])
+        self.assertIsNone(self.current()["sessionStudent"])
+
+    def test_expired_window_needs_new_readback_even_on_unused_pc(self):
+        self.action("start-exam")
+        assignment = self.assign()
+        result = self.applied(assignment)
+        self.send(result, guest="absent")
+        self.advance(200 * 60)
+        self.assertEqual("exam", self.send()["mode"])
+        self.advance(1)
+        self.assertEqual("normal", self.send(self.applied(assignment), guest="absent")["mode"])
+
+    def test_recovery_only_poll_cancels_exam_and_cannot_grant_access(self):
+        from exam_controller.contracts.errors import RequestError
+
+        result = self.applied(self.assign())
+        self.send(result, guest="present", session=self.session, install=self.installation)
+        self.advance(3)
+        now = iso_utc(self.clock.return_value)
+        recovery = {"bootUtc": now, "observedUtc": now, "reason": "previous-guest"}
+        support = {"computerName": "PC-01", "console": "unknown", "autoLogon": "unknown", "recovery": recovery}
+        self.assertEqual("normal", self.send(guest=None, support=support)["mode"])
+        self.assertEqual("boot-normal-pending", self.current()["examAdmission"]["code"])
+        self.assertFalse(self.current()["machineReady"])
+        with self.assertRaises(RequestError):
+            self.send(guest=None, support=support)
+        with self.assertRaises(RequestError):
+            self.send(result, guest=None, support=support)
+        self.advance(46)
+        self.assertEqual("boot-stale", self.current()["examAdmission"]["code"])
+
+    def test_file_progress_stale_is_visible_but_never_ready(self):
+        from exam_controller.contracts.errors import RequestError
+        from exam_tui.presentation.places import place_guidance
+
+        result = self.applied(self.assign())
+        progress = {"stage": "apply", "done": 724, "total": 792, "seconds": 119}
+        support = {"computerName": "PC-01", "console": "guest-present", "autoLogon": "disabled",
+                   "guestIssue": "files-checking", "fileProgress": progress}
+        data = {"deviceId": "pc-01", "result": result,
+                "client": {"guestState": None, "alert": None, "installation": None, "support": support},
+                "readiness": {"revision": result["revision"], "bootUtc": self.boot,
+                              "observedUtc": iso_utc(self.clock.return_value), "machineReady": False, "guestSessionId": None}}
+        device, report, ready, client = parse_poll(json.dumps(data).encode())
+        with closing(connect(self.path)) as db, db:
+            poll(db, device, self.token, report, ready, client)
+        for seconds in (0, 66):
+            self.advance(seconds)
+            row = self.current()
+            self.assertFalse(row["machineReady"] or row["guestReady"])
+            self.assertEqual(bool(seconds), row["fileProgress"]["stale"])
+            message = str(place_guidance(row, self.exam, owner=True))
+            self.assertIn("724/792", message)
+            self.assertEqual(bool(seconds), "Устарело" in message)
+        for invalid in ({"path": "private"}, {"stage": "error"}, {"done": 793}, {"total": True}):
+            support["fileProgress"] = {**progress, **invalid}
+            with self.assertRaises(RequestError):
+                parse_poll(json.dumps(data).encode())
+
+    def test_route_before_window_and_reentry_with_open_attempt(self):
+        from exam_controller.identity.certificates import bind_lti_certificate, record_lti_binding
+        from exam_controller.devices.polling import network_phase
+
+        directory = self.path.parent
+        path = directory / (self.exam + ".json")
+        now = self.clock.return_value
+        window = {"from": self.boot, "until": iso_utc(now + timedelta(minutes=210))}
+        rule = {**window, "accessAllowed": True, "attemptsLeft": 1, "canResume": False}
+        uid = "gw-" + "b" * 64 + "@example.invalid"
+        target = {"activity": "m", "courseInstance": "ci", "assessment": "a"}
+        data = {"examId": self.exam, "observedUtc": iso_utc(now), "revision": "r", "checkedRevision": "r",
+                "target": target, "checkedTarget": target, "organizationAllowed": True, "completeRoster": True,
+                "publication": window, "enrollment": window, "participants": {}, "assessment": rule,
+                "squid": {"tls": True, "login": 200, "activity": 303, "root": 403}, "bridgeReady": True,
+                "gateway": {"tls": True, "jwks": 200, "keys": 1, "ack": 90, "nginx": 100, "request": 2, "lifetime": 120}}
+
+        def write(**changes):
+            path.write_text(json.dumps({**data, **changes}))
+            path.chmod(0o600)
+
+        def start():
+            return teacher_dispatch(self.path, self.owner, self.version, self.owner,
+                {"action": "start-exam", "version": self.version, "examId": self.exam},
+                automatic_lti_exams={self.exam}, route_dir=directory)
+
+        for invalid in ({"checkedRevision": "old"}, {"bridgeReady": False}, {"completeRoster": False},
+                        {"gateway": {**data["gateway"], "ack": 45}}, {"organizationAllowed": False},
+                        {"enrollment": {**window, "until": iso_utc(now + timedelta(minutes=199))}},
+                        {"publication": {**window, "from": iso_utc(now + timedelta(seconds=1))}},
+                        {"observedUtc": iso_utc(now - timedelta(seconds=45))},
+                        {"assessment": {**rule, "attemptsLeft": 0}}):
+            write(**invalid)
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                start()
+        write()
+        path.chmod(0o644)
+        with self.assertRaises(ValueError):
+            start()
+        path.chmod(0o600)
+        self.assertEqual("active", start()["state"])
+        active = self.assign()
+        report = self.applied(active)
+
+        def post():
+            with closing(connect(self.path)) as db, db:
+                return record_lti_binding(db, payload, self.clock.return_value, route_dir=directory)
+
+        for i in (1, 2):
+            session = f"guest-{i}"
+            self.advance(1)
+            self.send(report, guest="present", session=session)
+            self.assertIsNone(self.current()["sessionStudent"])
+            with closing(connect(self.path)) as db, db:
+                self.assertEqual("login", network_phase(db, "pc-01", active, self.clock.return_value)["phase"])
+                cert = "a" * 64 + f":0{i}"
+                bind_lti_certificate(db, cert, self.exam, "pc-01",
+                    {"revision": active["revision"], "bootUtc": self.boot, "guestSessionId": session}, self.clock.return_value)
+            payload = {"examId": self.exam, "certId": cert, "uid": uid, "student": "Студент LTI"}
+            if i == 2:
+                for person in ({"joined": True}, {"joined": True, "assessment": {**rule, "attemptsLeft": 0}},
+                               {"joined": False, "enrollmentAllowed": False, "assessment": rule}):
+                    write(participants={uid: person})
+                    self.assertEqual(503, post())
+                    self.assertTrue(self.current()["routeIssue"])
+                    self.assertFalse(self.current()["networkPhasePending"])
+                write(participants={uid: {"joined": True, "assessment": {**rule, "attemptsLeft": 0, "canResume": True}}})
+            self.assertEqual(202, post())
+            if i == 2:
+                for seconds in (44, 44, 2):
+                    self.advance(seconds)
+                    self.send(report, guest="present", session=session)
+                self.assertTrue(self.current()["networkAckOverdue"])
+                self.assertTrue(self.current()["networkPhasePending"])
+                self.assertFalse(self.current()["guestReady"])
+            self.advance(1)
+            self.send(report, guest="present", session=session, network_phase="work")
+            self.assertEqual(204, post())
+            self.assertEqual("Студент LTI", self.current()["sessionStudent"])
+            self.advance(1)
+            self.assertEqual("exam", self.send(report, guest="absent")["mode"])
+            self.assertEqual(409, post())
+            self.assertIsNone(self.current()["sessionStudent"])
+
     def test_owner_dismiss_is_bound_to_guest_revision_boot_alert_and_device(self):
         report, alert, target = self.present_alert()
         self.assertEqual("received", self.current()["alert"]["status"])
@@ -252,7 +407,7 @@ class CampaignTest(TestCase):
         with self.assertRaises(RequestError):
             parse_client({**client, "support": {**support, "console": "guest-absent"}}, observed)
 
-    def test_group_keeps_offline_distinct_and_normal_requires_submitted_guest_exit(self):
+    def test_group_keeps_offline_distinct_and_normal_requires_guest_exit(self):
         self.send(install=self.installation)
         self.action("bind", deviceId="pc-01", student="Учебный Студент")
         self.action("bind", deviceId="pc-02", student="Второй Студент")
@@ -269,10 +424,7 @@ class CampaignTest(TestCase):
         self.assertEqual("installed", fifth[0]["installation"]["status"])
         target = {"revision": active["revision"], "bootUtc": self.boot, "guestSessionId": self.session}
         self.assertEqual("blocked", self.action("normal", devices=["pc-01"])[0]["status"])
-        with self.assertRaises(ValueError):
-            self.action("submit", deviceId="pc-01", target=target)
         self.action("guest", deviceId="pc-01", target=target, checks=["file", "project", "wazuh"])
-        self.action("submit", deviceId="pc-01", target=target)
         self.advance(1)
         self.send(report, guest="unknown")
         self.assertEqual("Выход Guest не подтверждён", self.action("normal", devices=["pc-01"])[0]["reason"])
@@ -458,43 +610,6 @@ class CampaignTest(TestCase):
         self.run_tui(teacher, self.teacher)
         self.run_tui(owner)
 
-    def test_tui_manual_submission_check_remains_visible_when_pc_stops_polling(self):
-        self.action("bind", deviceId="pc-01", student="Учебный Студент")
-        active = self.assign()
-        target = {"revision": active["revision"], "bootUtc": self.boot, "guestSessionId": self.session}
-        self.send(self.applied(active), guest="present", session=self.session)
-        self.action("guest", deviceId="pc-01", target=target, checks=["file", "project", "wazuh"])
-
-        async def exercise(app):
-            app.POLL_SECONDS = 60
-            async with app.run_test(size=(57, 18)) as pilot:
-                await app.workers.wait_for_complete()
-                selected = app.query_one("#selected", Static)
-                self.assertIn("Связь с ПК · есть", selected.content.plain)
-                self.assertIn("Отчёт ПК · политики ПК применены", selected.content.plain)
-                self.assertIn("Готовность ПК · есть", selected.content.plain)
-                self.assertIn("Сверка сдачи · отметки преподавателя пока нет", selected.content.plain)
-                self.assertIn("ФИО вручную", selected.content.plain)
-                self.assertEqual("Можно начинать", app.table.get_cell("pc-01", "action").plain)
-                await pilot.press("down")
-                self.assertIn("Связь с ПК · первого опроса ещё не было", selected.content.plain)
-                await pilot.press("up", "enter")
-                await app.workers.wait_for_complete()
-                self.assertTrue(await pilot.click("#submit"))
-                self.assertIsInstance(app.screen, ConfirmDialog)
-                self.assertIn("PrairieLearn", app.screen.message)
-                self.assertTrue(await pilot.click("#confirm"))
-                await app.workers.wait_for_complete()
-                self.assertTrue(self.current()["submitted"])
-                self.advance(READINESS_TIMEOUT)
-                app.action_reload()
-                await app.workers.wait_for_complete()
-                self.assertIn("Связь с ПК · нет свежего опроса", selected.content.plain)
-                self.assertIn("Отчёт ПК · нет свежего результата", selected.content.plain)
-                self.assertIn("Сверка сдачи · преподаватель сверил в PrairieLearn", selected.content.plain)
-
-        self.run_tui(exercise, manual_pilot=True)
-
     def test_tui_automatic_exam_ignores_legacy_manual_student_and_exit(self):
         self.action("bind", deviceId="pc-01", student="Учебный Студент")
         active = self.assign()
@@ -512,7 +627,6 @@ class CampaignTest(TestCase):
                 await pilot.press("enter")
                 await app.workers.wait_for_complete()
                 self.assertTrue(app.screen.query_one("#guest", Button).disabled)
-                self.assertTrue(app.screen.query_one("#submit", Button).disabled)
                 self.assertTrue(await pilot.click("#details"))
                 self.assertNotIn("Учебный Студент", app.screen.query_one("#message", Static).content)
                 await pilot.press("escape")
@@ -524,19 +638,7 @@ class CampaignTest(TestCase):
                 self.assertNotIn("Учебный Студент", app.query_one("#selected", Static).content.plain)
                 await pilot.press("enter")
                 await app.workers.wait_for_complete()
-                self.assertTrue(app.screen.query_one("#submit", Button).disabled)
                 await pilot.press("escape")
-
-                self.action("submit", deviceId="pc-01", target=target)
-                self.assertEqual("manual", self.current()["submissionSource"])
-                app.action_reload()
-                await app.workers.wait_for_complete()
-                self.assertNotEqual("Вернуть режим", app.table.get_cell("pc-01", "action").plain)
-                await pilot.press("n")
-                self.assertTrue(await pilot.click("#confirm"))
-                await app.workers.wait_for_complete()
-                self.assertEqual("blocked", app.screen.results[0]["status"])
-                self.assertEqual("exam", self.current()["assignedMode"])
 
         self.run_tui(exercise)
 
@@ -658,7 +760,6 @@ class CampaignTest(TestCase):
                 await pilot.press("enter")
                 await app.workers.wait_for_complete()
                 self.assertTrue(app.screen.query_one("#guest", Button).disabled)
-                self.assertTrue(app.screen.query_one("#submit", Button).disabled)
 
         self.run_tui(exercise)
 
@@ -674,7 +775,7 @@ class CampaignTest(TestCase):
         commands = []
 
         def observe(request):
-            if request["action"] in ("submit", "normal"):
+            if request["action"] == "normal":
                 commands.append(request)
 
         async def exercise(app):
@@ -684,18 +785,7 @@ class CampaignTest(TestCase):
                 selected = app.query_one("#selected", Static)
                 self.assertIn("Учебный Студент", selected.content.plain)
                 self.assertIn("Guest · вышел", selected.content.plain)
-                self.assertEqual("Сверить сдачу", app.table.get_cell("pc-01", "action").plain)
-
-                await pilot.press("enter")
-                await app.workers.wait_for_complete()
-                self.assertTrue(await pilot.click("#submit"))
-                self.assertIn("Guest вышел", app.screen.message)
-                self.assertIn("PrairieLearn", app.screen.message)
-                self.assertTrue(await pilot.click("#confirm"))
-                await app.workers.wait_for_complete()
-                self.assertEqual(target, commands[-1]["target"])
-                self.assertIn("Сверка сдачи · преподаватель сверил в PrairieLearn", selected.content.plain)
-                self.assertEqual("Вернуть режим", app.table.get_cell("pc-01", "action").plain)
+                self.assertEqual("Можно входить", app.table.get_cell("pc-01", "action").plain)
 
                 await pilot.press("n")
                 self.assertIsInstance(app.screen, ConfirmDialog)
@@ -840,17 +930,16 @@ class CampaignTest(TestCase):
         self.run_tui(teacher, self.teacher, manual_pilot=True)
         self.run_tui(owner, manual_pilot=True)
 
-    def test_changed_guest_invalidates_submission_and_local_normal_can_start_explicit_new_exam(self):
+    def test_changed_guest_invalidates_old_exit_and_local_normal_can_start_explicit_new_exam(self):
         report, _, target = self.present_alert()
         target.pop("alertId")
         self.action("bind", deviceId="pc-01", student="Учебный Студент")
         self.action("guest", deviceId="pc-01", target=target, checks=["file", "project", "wazuh"])
-        self.action("submit", deviceId="pc-01", target=target)
         self.advance(1)
         self.send(report, guest="present", session="new-guest")
         self.advance(1)
         self.send(report, guest="absent")
-        self.assertEqual("Сдача не подтверждена", self.action("normal", devices=["pc-01"])[0]["reason"])
+        self.assertEqual("blocked", self.action("normal", devices=["pc-01"], targets={"pc-01": target})[0]["status"])
         stopped = {**report, "outcome": "overridden", "reason": "local-normal-source-confirmed",
                    "observedUtc": iso_utc(self.clock.return_value)}
         self.send(stopped)

@@ -25,7 +25,6 @@ CREATE TABLE IF NOT EXISTS exam_places (
     exam_id TEXT NOT NULL,
     device_id TEXT NOT NULL REFERENCES devices(device_id),
     student TEXT NOT NULL,
-    submission TEXT,
     PRIMARY KEY (exam_id, device_id)
 );
 CREATE TABLE IF NOT EXISTS device_alerts (
@@ -49,7 +48,6 @@ CREATE TABLE IF NOT EXISTS lti_guest_bindings (
     student TEXT,
     state TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'verified', 'conflict', 'revoked')),
     closed INTEGER NOT NULL DEFAULT 0,
-    submission TEXT,
     UNIQUE (exam_id, device_id, revision, boot_utc, guest_session_id)
 );
 CREATE INDEX IF NOT EXISTS lti_guest_bindings_uid ON lti_guest_bindings (exam_id, uid);

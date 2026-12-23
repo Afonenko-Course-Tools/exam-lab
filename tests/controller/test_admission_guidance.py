@@ -5,8 +5,8 @@ from exam_tui.presentation.places import place_guidance
 class AdmissionGuidanceTest(TestCase):
     def row(self, **fields):
         return dict(connection='fresh', reportReason=None, examId='exam-a', reportStatus='source-applied',
-                    assignedMode='exam', alert=None, sessionIdentityStatus=None, submitted=False,
-                    machineReady=True, guestReady=False, guestState='absent', canSubmitAfterExit=False,
+                    assignedMode='exam', alert=None, sessionIdentityStatus=None,
+                    machineReady=True, guestReady=False, guestState='absent',
                     admissionsOpen=False, **fields)
 
     def test_deadline_closes_absent_and_unverified_guest(self):

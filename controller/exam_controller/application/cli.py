@@ -331,6 +331,7 @@ def main():
                 )
                 if lti_binding_token == teacher_proxy_token:
                     raise ValueError("Для LTI требуется отдельный секрет")
+            route_dir = path.parent / "routes" if args.lti_issuer_directory or args.automatic_lti_exam else None
             lti_issuer = (
                 GuestCertificateIssuer(args.lti_issuer_directory)
                 if args.lti_issuer_directory
@@ -356,7 +357,7 @@ def main():
                         uid,
                         request,
                         automatic_lti_exams=args.automatic_lti_exam,
-                        selected_lti=lti_issuer is not None,
+                        selected_lti=lti_issuer is not None, route_dir=route_dir,
                         compatibility=compatibility,
                     ),
                 )
@@ -365,6 +366,7 @@ def main():
                 teacher,
             ):
                 server.db_path = path
+                server.route_dir = route_dir
                 server.installation_compatibility = compatibility
                 server.lti_binding_token = lti_binding_token
                 server.lti_issuer = lti_issuer
